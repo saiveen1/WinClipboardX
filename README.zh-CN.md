@@ -64,6 +64,8 @@ git push origin refs/tags/v0.4.2
 
 执行示例前，确认本地 `main` 正指向要发布的提交。普通 `main` 推送不会发布。新建的正式标签 `vX.Y.Z` 会触发[发布工作流](.github/workflows/release.yml)：先确认标签提交属于 `main`，再构建 Windows x64 EXE，核对其版本（`X.Y.Z.0`）、依赖和内嵌资源。全部通过后，GitHub Release 才会公开 `WinClipboardX.exe` 和 `SHA256SUMS.txt`，全程不需要剪贴板数据库。下载后可用 `(Get-FileHash .\WinClipboardX.exe -Algorithm SHA256).Hash` 对照校验文件。
 
+如果 CI 在发布前失败，在 `main` 修复工作流后可用原标签补发：`gh workflow run release.yml --ref main -f tag=v0.4.2`。它构建的是原标签的源码，不要移动标签。
+
 ## 验证改动
 
 | 目的 | 命令（在仓库根目录运行） |

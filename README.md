@@ -62,6 +62,8 @@ git push origin refs/tags/v0.4.2
 
 Run the example when local `main` points to the intended release commit. A normal push to `main` does not publish. A new stable `vX.Y.Z` tag triggers the [release workflow](.github/workflows/release.yml): it checks that the tagged commit is on `main`, builds a Windows x64 EXE, and verifies its version (`X.Y.Z.0`), dependencies, and embedded resources. Only then does it publish a GitHub Release with `WinClipboardX.exe` and `SHA256SUMS.txt`. No clipboard database is needed. To verify a download on Windows, compare `(Get-FileHash .\WinClipboardX.exe -Algorithm SHA256).Hash` with the checksum file.
 
+If CI failed before publishing, fix the workflow on `main` and run it from `main` with the existing tag: `gh workflow run release.yml --ref main -f tag=v0.4.2`. This rebuilds the tagged source; do not move the tag.
+
 ## Verify a change
 
 | Purpose | Command (from the repository root) |

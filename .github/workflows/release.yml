@@ -3,15 +3,24 @@ name: Publish Windows x64 release
 on:
   push:
     tags: ['v[0-9]+.[0-9]+.[0-9]+']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing stable tag to publish (e.g. v0.4.1)
+        required: true
+        type: string
+
+env:
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
 
 permissions: {}
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
 jobs:
   build:
-    if: github.event.created && !github.event.deleted
+    if: (github.event_name == 'push' && github.event.created && !github.event.deleted) || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
     runs-on: windows-2022
     timeout-minutes: 30
     permissions:
@@ -21,6 +30,7 @@ jobs:
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || github.sha }}
           fetch-depth: 0
           persist-credentials: false
       - name: Verify tag and main ancestry
@@ -32,13 +42,22 @@ jobs:
           git merge-base --is-ancestor $commit refs/remotes/origin/main
           if ($LASTEXITCODE -ne 0) { throw 'Release tags must point to a commit on main.' }
           "commit=$commit" >> $env:GITHUB_OUTPUT
-          ./scripts/get-portable-version.ps1 -ReleaseTag $env:GITHUB_REF_NAME
+          ./scripts/get-portable-version.ps1 -ReleaseTag $env:RELEASE_TAG
+      - name: Use CMake from a space-free path for native Ninja subbuilds
+        shell: pwsh
+        run: |
+          $root = Split-Path -Parent (Split-Path -Parent (Get-Command cmake.exe -CommandType Application | Select-Object -First 1).Source)
+          $dest = Join-Path $env:RUNNER_TEMP 'release-cmake'
+          if ($dest -match '\s') { throw 'The native build requires a space-free CMake path.' }
+          New-Item -ItemType Directory -Path $dest | Out-Null
+          foreach ($dir in 'bin', 'share') { Copy-Item -LiteralPath (Join-Path $root $dir) -Destination $dest -Recurse }
+          (Join-Path $dest 'bin') >> $env:GITHUB_PATH
       - name: Build and verify portable EXE
         shell: pwsh
         run: |
           $target = g++.exe -dumpmachine
           if ($LASTEXITCODE -ne 0 -or $target -ne 'x86_64-w64-mingw32') { throw 'Expected MinGW-w64 x64 GCC.' }
-          ./scripts/build-portable.ps1 -ReleaseTag $env:GITHUB_REF_NAME -OutputDirectory (Join-Path $env:RUNNER_TEMP 'package')
+          ./scripts/build-portable.ps1 -ReleaseTag $env:RELEASE_TAG -OutputDirectory (Join-Path $env:RUNNER_TEMP 'package')
       - name: Transfer only verified release assets
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
@@ -69,7 +88,7 @@ jobs:
         run: |
           set -euo pipefail
           sha256sum --binary WinClipboardX.exe | cmp - ../SHA256SUMS.txt
-          current=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq .sha)
+          current=$(gh api "repos/$GITHUB_REPOSITORY/commits/$RELEASE_TAG" --jq .sha)
           [[ "$current" == "$BUILD_COMMIT" ]] || { echo 'Tag changed after build.' >&2; exit 1; }
-          gh release create "$GITHUB_REF_NAME" WinClipboardX.exe ../SHA256SUMS.txt \
-            --repo "$GITHUB_REPOSITORY" --verify-tag --title "$GITHUB_REF_NAME" --generate-notes
+          gh release create "$RELEASE_TAG" WinClipboardX.exe ../SHA256SUMS.txt \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --title "$RELEASE_TAG" --generate-notes
