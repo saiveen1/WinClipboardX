@@ -1,0 +1,217 @@
+#include <doctest/doctest.h>
+#include "LegacySchemaFixture.h"
+#include "storage/Database.h"
+#include "storage/DataMaintenance.h"
+#include "storage/Schema.h"
+#include "storage/HistoryRepository.h"
+#include "storage/FavoritesRepository.h"
+#include <filesystem>
+#include <chrono>
+#include <stdexcept>
+#include <vector>
+
+namespace {
+using namespace winclipboardx;
+int scalar(Database& db, const wchar_t* sql) {
+    auto s = db.Prepare(sql); REQUIRE(s.Step()); return s.ColumnInt(0);
+}
+// Freshly owned, generated data only. Never consult the active data-root locator.
+struct FixtureDir {
+    std::filesystem::path path;
+    FixtureDir() : path(std::filesystem::temp_directory_path() /
+        (L"wcx-body-format-" + std::to_wstring(std::chrono::steady_clock::now().time_since_epoch().count()))) {
+        if (!std::filesystem::create_directory(path)) throw std::runtime_error("fixture directory collision");
+    }
+    ~FixtureDir() { std::error_code ec; std::filesystem::remove_all(path, ec); }
+};
+std::wstring sample(size_t n) {
+    std::wstring s(n, L'x');
+    for (size_t p=30; p<n; p+=31) s[p]=L' ';
+    s.replace(253,7,L"ConNect"); s.replace(n-9,8,L"\u5165\u53e3\U0001F642tail"); return s;
+}
+void equalPage(const HistoryQueryPage& a, const HistoryQueryPage& b) {
+    REQUIRE(a.totalCount == b.totalCount); REQUIRE(a.size() == b.size());
+    for (size_t i=0;i<a.size();++i) {
+        CHECK(a[i].id == b[i].id); CHECK(bool(a[i].textContent == b[i].textContent));
+        CHECK(bool(a[i].searchPreview == b[i].searchPreview)); CHECK(a[i].kind == b[i].kind);
+    }
+}
+}
+
+TEST_CASE("body format: migrate v5, compare ordered queries, restore complete history and favorite independently") {
+    using namespace winclipboardx;
+    FixtureDir tmp;
+    const auto path=(tmp.path/L"generated.sqlite").wstring();
+    auto db=Database::OpenFile(path,{DatabaseOpenMode::ReadWriteCreate,false});
+    db->Execute("PRAGMA encoding='UTF-16le'"); test::CreateLegacyV5Fixture(*db);
+    const auto large=sample(150000), medium=sample(4096);
+    const std::vector<std::wstring> terms={L"",L"con",L"conn",L"connect",L"absent",L"\u5165\u53e3",L"c_n%",L"%",L"tail",L"legacy.png"};
+    std::vector<HistoryQueryPage> before;
+    long long id;
+    {
+        HistoryRepository h(*db); FavoritesRepository f(*db);
+        id=h.InsertText(large,L"",false,2); h.InsertText(medium,L"",true,1);
+        h.InsertText(L"short",L"",false,3); h.InsertImage(L"legacy.png",L"",L"img",false,4);
+        f.ToggleFromHistory(h,id,4);
+        // Force LIKE-only answers for the literal, including one across a window boundary.
+        db->Execute("UPDATE history_items SET search_terms='' WHERE item_kind='text'");
+        for (const auto& q:terms) before.push_back(h.ListPage(0,10,q,std::nullopt,512));
+    }
+    db.reset(); const auto originalSize=std::filesystem::file_size(path);
+    db=Database::OpenFile(path); REQUIRE(scalar(*db,L"PRAGMA user_version")==kCurrentSchemaVersion);
+    REQUIRE(scalar(*db,L"SELECT count(*) FROM history_bodies")==1);
+    REQUIRE(scalar(*db,L"SELECT count(*) FROM history_items WHERE typeof(text_z)='blob' AND length(text_z)>0")==1);
+    REQUIRE(scalar(*db,L"SELECT count(*) FROM favorites WHERE text_content IS NULL AND length(text_z)>0")==1);
+    // Measure the actual product upgrade after close/checkpoint, without a test-side VACUUM.
+    db.reset(); CHECK(std::filesystem::file_size(path)<originalSize);
+    db=Database::OpenFile(path); HistoryRepository h(*db); FavoritesRepository f(*db);
+    for (size_t i=0;i<terms.size();++i) equalPage(before[i],h.ListPage(0,10,terms[i],std::nullopt,512));
+    auto found=h.FindExactText(large); REQUIRE(found); CHECK(found->id==id);
+    auto full=h.LoadSharedPreviewText(id); REQUIRE(full); CHECK(bool(*full==large));
+    auto fav=f.GetBySourceHistoryId(id); REQUIRE(fav); CHECK(bool(fav->textContent==large));
+    { auto writer=db->Clone(); auto q=writer->Prepare(L"UPDATE history_items SET text_content=? WHERE id=?");
+      q.Bind(1, std::wstring(145000,L'y')+L" newword"); q.Bind(2,id); q.Execute(); }
+    const auto changed=h.ListPage(0,10,L"newword"); REQUIRE(changed.size()==1); CHECK(changed[0].id==id);
+    CHECK(scalar(*db,L"SELECT wc_p32_possible(bits,wc_p32_need('connect',(SELECT spec FROM history_body_dictionary))) "
+                     L"FROM history_body_screen WHERE doc=(SELECT doc FROM history_bodies)")==0);
+    const auto old=h.ListPage(0,10,L"connect"); REQUIRE(old.size()==1); CHECK(old[0].id!=id);
+    { auto q=db->Prepare(L"UPDATE history_items SET text_content=? WHERE id=?"); q.Bind(1,large); q.Bind(2,id); q.Execute(); }
+    auto backup=(tmp.path/L"export.sqlite").wstring(); db->BackupToFile(backup);
+    { auto copy=Database::OpenForInspection(backup); auto item=HistoryRepository(*copy).GetById(id);
+      REQUIRE(item); CHECK(bool(item->textContent==large)); }
+    CHECK(h.DeleteById(id)); CHECK(scalar(*db,L"SELECT count(*) FROM history_bodies")==0);
+    REQUIRE(f.GetById(fav->id)); CHECK(bool(f.GetById(fav->id)->textContent==large));
+    CHECK_FALSE(db->Prepare(L"PRAGMA foreign_key_check").Step());
+    db->Execute("INSERT INTO history_fts(history_fts,rank) VALUES('integrity-check',1)");
+    db->Execute("INSERT INTO favorites_fts(favorites_fts,rank) VALUES('integrity-check',1)");
+}
+
+TEST_CASE("body format: a failed migration rolls back layout, rows and version before clean retry") {
+    using namespace winclipboardx;
+    FixtureDir tmp; auto path=(tmp.path/L"interrupted.sqlite").wstring();
+    auto db=Database::OpenFile(path,{DatabaseOpenMode::ReadWriteCreate,false});
+    test::CreateLegacyV5Fixture(*db);
+    const auto body=sample(140000); HistoryRepository(*db).InsertText(body,L"",false,1);
+    HistoryRepository(*db).InsertText(body,L"",false,2);
+    db->Execute("CREATE TRIGGER inject_failure BEFORE UPDATE ON history_items WHEN OLD.id=2 "
+                "BEGIN SELECT RAISE(ABORT,'fixture migration fault'); END");
+    db.reset(); CHECK_THROWS_AS(Database::OpenFile(path),std::runtime_error);
+    db=Database::OpenFile(path,{DatabaseOpenMode::ReadWrite,false});
+    CHECK(scalar(*db,L"PRAGMA user_version")==5);
+    CHECK(scalar(*db,L"SELECT count(*) FROM pragma_table_info('history_items') WHERE name='text_z'")==0);
+    CHECK(scalar(*db,L"SELECT count(*) FROM sqlite_master WHERE name='history_bodies'")==0);
+    auto match=db->Prepare(L"SELECT count(*) FROM history_items WHERE text_content=?"); match.Bind(1,body);
+    REQUIRE(match.Step()); CHECK(match.ColumnInt(0)==2); match.Reset();
+    db->Execute("DROP TRIGGER inject_failure"); EnsureSchema(*db);
+    CHECK(scalar(*db,L"PRAGMA user_version")==kCurrentSchemaVersion); CHECK(scalar(*db,L"SELECT count(*) FROM history_bodies")==2);
+    const auto merged=DataMaintenanceService(*db).MergeExactTextHistory(); CHECK(merged.removedRows==1);
+    REQUIRE(scalar(*db,L"SELECT count(*) FROM history_bodies")==1);
+    auto survivor=HistoryRepository(*db).FindExactText(body); REQUIRE(survivor); CHECK(bool(survivor->textContent==body));
+    db->Execute(("PRAGMA user_version=" + std::to_string(kCurrentSchemaVersion+1)).c_str());
+    CHECK_THROWS_AS(EnsureSchema(*db),std::runtime_error);
+    CHECK(scalar(*db,L"PRAGMA user_version")==kCurrentSchemaVersion+1);
+}
+
+TEST_CASE("body format: threshold, update, nested rollback, missing and corrupt frames") {
+    using namespace winclipboardx;
+    auto db=Database::OpenInMemory(); HistoryRepository h(*db);
+    const std::wstring boundary(131072,L'a'); const auto id=h.InsertText(boundary,L"",false,10);
+    CHECK(scalar(*db,L"SELECT count(*) FROM history_bodies")==0);
+    const auto update=[&](const std::wstring& s){auto q=db->Prepare(L"UPDATE history_items SET text_content=? WHERE id=?");q.Bind(1,s);q.Bind(2,id);q.Execute();};
+    const auto large=boundary+L'b'; update(large); REQUIRE(scalar(*db,L"SELECT count(*) FROM history_bodies")==1);
+    db->Execute("SAVEPOINT check_body"); update(L"xy"); CHECK(scalar(*db,L"SELECT count(*) FROM history_bodies")==0);
+    db->Execute("ROLLBACK TO check_body; RELEASE check_body"); auto value=h.ReadPreviewText(id); REQUIRE(value); CHECK(bool(*value==large));
+    db->Execute("SAVEPOINT corrupt; UPDATE history_bodies SET frame=x'1234'"); CHECK_THROWS_AS(h.GetById(id),std::runtime_error);
+    db->Execute("ROLLBACK TO corrupt; RELEASE corrupt; SAVEPOINT missing; DELETE FROM history_bodies");
+    CHECK_THROWS_AS(h.GetById(id),std::runtime_error); db->Execute("ROLLBACK TO missing; RELEASE missing");
+    auto nul=sample(4096); nul+=L'\0'; nul+=L"hiddenneedle"; update(nul);
+    auto text=h.ReadPreviewText(id); REQUIRE(text); CHECK(bool(*text==nul));
+    CHECK(scalar(*db,L"SELECT wc_contains(text_z,'hiddenneedle') FROM history_items")==0);
+    update(L"short"); CHECK(scalar(*db,L"SELECT text_z IS NULL AND text_content='short' FROM history_items")==1);
+}
+
+TEST_CASE("body format: legacy unusual storage classes round trip without normalization") {
+    using namespace winclipboardx;
+    for (const auto enc : {"PRAGMA encoding='UTF-8'", "PRAGMA encoding='UTF-16le'", "PRAGMA encoding='UTF-16be'"}) {
+        auto db=Database::OpenInMemory({DatabaseOpenMode::ReadWriteCreate,false});
+        db->Execute(enc); test::CreateLegacyV5Fixture(*db);
+        db->Execute("INSERT INTO history_items(id,item_kind,text_content,dedup_key,order_rank,created_at,updated_at) VALUES"
+            "(1,'text',NULL,'k',0,0,0),(2,'text',x'0000FF','k',0,0,0),(3,'text',CAST(x'FF' AS TEXT)||printf('%01024d',1),'k',0,0,0),"
+            "(4,'text',printf('%02048d',0),'k',0,0,0)");
+        db->Execute("CREATE TEMP TABLE oracle AS SELECT id,typeof(text_content) AS t,hex(CAST(text_content AS BLOB)) AS v FROM history_items");
+        EnsureSchema(*db);
+        CHECK(scalar(*db,L"SELECT count(*) FROM (SELECT id,CASE WHEN text_z IS NULL THEN text_content ELSE wc_unpack(text_z) END AS b FROM history_items) "
+              L"JOIN oracle USING(id) WHERE typeof(b)=t AND hex(CAST(b AS BLOB))=v")==4);
+    }
+}
+
+TEST_CASE("schema 7 preserves sparse favorite FTS hits, stored bytes and triggers through compaction") {
+    using namespace winclipboardx;
+    FixtureDir tmp;
+    const auto path = (tmp.path/L"sparse-v6.sqlite").wstring();
+    auto db = Database::OpenFile(path,{DatabaseOpenMode::ReadWriteCreate,false});
+    test::CreateLegacyV5Fixture(*db);
+    test::MigrateV5FixtureToV6(*db);
+    db->Execute(
+        "INSERT INTO history_items(id,item_kind,dedup_key,order_rank,created_at,updated_at) VALUES(21,'image','key',1,1,1);"
+        "INSERT INTO favorites(rowid,id,title,item_kind,text_content,search_terms,order_rank,created_at,updated_at) VALUES"
+        "(-9,NULL,'a','text',x'00FF','needle',1,1,1),(5,NULL,'b','image',NULL,'needle',3,1,1),"
+        "(11,x'00FF','c','text',printf('%04096d',0),'needle',2,1,1),"
+        "(27,'deleted','d','image',NULL,'needle',4,1,1),(4000000000,'last','e','image',NULL,'other',4,1,1);"
+        "DELETE FROM favorites WHERE rowid=27; UPDATE favorites SET source_history_id=21 WHERE rowid=11");
+    const auto hits = [&](const std::wstring& term) {
+        std::vector<long long> result;
+        auto q = db->Prepare(L"SELECT f.rowid FROM favorites_fts JOIN favorites f ON f.rowid=favorites_fts.rowid "
+            L"WHERE favorites_fts MATCH ? ORDER BY f.order_rank DESC,f.rowid");
+        q.Bind(1,term); while (q.Step()) result.push_back(q.ColumnInt64(0));
+        return result;
+    };
+    const auto frame = [&] {
+        auto q = db->Prepare(L"SELECT hex(text_z) FROM favorites WHERE rowid=11 AND text_content IS NULL");
+        REQUIRE(q.Step()); return q.ColumnText(0);
+    };
+    const auto stored = frame(); REQUIRE_FALSE(stored.empty());
+    const auto before = hits(L"needle"); const std::vector<long long> ordered{5,11,-9}; REQUIRE(before == ordered);
+    const auto fragment = [&] { db->Execute("CREATE TABLE scratch(x); INSERT INTO scratch VALUES(zeroblob(1048576)); DROP TABLE scratch"); };
+    fragment();
+    db.reset(); const auto originalSize = std::filesystem::file_size(path);
+    db = Database::OpenFile(path); // Normal v6 open: migration commits, then VACUUM once despite holes.
+    REQUIRE(scalar(*db,L"PRAGMA user_version") == 7); CHECK(std::filesystem::file_size(path) < originalSize);
+    CHECK_FALSE(CompactBodyStore(*db)); CHECK(hits(L"needle") == before); CHECK(frame() == stored);
+    CHECK(scalar(*db,L"SELECT count(*) FROM favorites WHERE fts_id=rowid AND fts_id IN(-9,5,11,4000000000)")==4);
+    CHECK(scalar(*db,L"SELECT count(*) FROM favorites WHERE id IS NULL")==2);
+    CHECK(scalar(*db,L"SELECT count(*) FROM favorites WHERE rowid=-9 AND text_content IS x'00FF'")==1);
+    CHECK(scalar(*db,L"SELECT count(*) FROM favorites WHERE id IS x'00FF' AND source_history_id=21")==1);
+    CHECK_THROWS_AS(db->Execute("UPDATE favorites SET id=x'00FF' WHERE rowid=5"), std::runtime_error);
+    fragment(); db.reset(); db = Database::OpenFile(path); // A v7 reopen must not consume this opportunity.
+    db->Execute("BEGIN"); CHECK_THROWS_AS(CompactBodyStore(*db),std::runtime_error); db->Execute("ROLLBACK");
+    REQUIRE(CompactBodyStore(*db)); CHECK(hits(L"needle") == before); CHECK(frame() == stored);
+    db->Execute("INSERT INTO favorites(fts_id,id,title,item_kind,text_content,search_terms,order_rank,created_at,updated_at) "
+        "VALUES(61,'new','new','text',printf('%04096d',1),'fresh',0,0,0)");
+    CHECK(hits(L"fresh") == std::vector<long long>{61});
+    CHECK(scalar(*db,L"SELECT text_content IS NULL AND length(text_z)>0 FROM favorites WHERE rowid=61")==1);
+    db->Execute("UPDATE favorites SET fts_id=62 WHERE fts_id=61");
+    CHECK(hits(L"fresh") == std::vector<long long>{62});
+    db->Execute("UPDATE favorites SET search_terms='changed',text_content='short' WHERE rowid=62");
+    CHECK(hits(L"fresh").empty()); CHECK(hits(L"changed") == std::vector<long long>{62});
+    CHECK(scalar(*db,L"SELECT text_z IS NULL AND text_content='short' FROM favorites WHERE fts_id=62")==1);
+    db->Execute("DELETE FROM favorites WHERE fts_id=62; DELETE FROM history_items WHERE id=21");
+    CHECK(hits(L"changed").empty()); CHECK(hits(L"needle") == before);
+    CHECK(scalar(*db,L"SELECT source_history_id IS NULL FROM favorites WHERE rowid=11")==1);
+    db->Execute("INSERT INTO favorites_fts(favorites_fts,rank) VALUES('integrity-check',1)");
+}
+
+TEST_CASE("schema 7 refuses unknown favorite layouts and never compacts implicit favorite rowids") {
+    using namespace winclipboardx;
+    auto db = Database::OpenInMemory({DatabaseOpenMode::ReadWriteCreate,false});
+    test::CreateLegacyV5Fixture(*db);
+    db->Execute("ALTER TABLE favorites ADD COLUMN unrecognized BLOB; "
+        "INSERT INTO favorites(rowid,id,title,item_kind,order_rank,created_at,updated_at,unrecognized) "
+        "VALUES (17,NULL,'a','image',0,0,0,x'00FF')");
+    CHECK_THROWS_AS(EnsureSchema(*db),std::runtime_error);
+    CHECK(scalar(*db,L"PRAGMA user_version")==5);
+    CHECK(scalar(*db,L"SELECT count(*) FROM favorites WHERE rowid=17 AND id IS NULL AND unrecognized IS x'00FF'")==1);
+    db->Execute("PRAGMA user_version=7"); // A forged version alone cannot authorize VACUUM.
+    CHECK_THROWS_AS(EnsureSchema(*db),std::runtime_error);
+    CHECK_THROWS_AS(CompactBodyStore(*db),std::runtime_error);
+}

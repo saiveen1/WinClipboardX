@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+
+checker="$(dirname "$0")/check_commit_message.py"
+common=$(git rev-parse --git-common-dir)
+for python in "$common/../.venv/Scripts/python.exe" "$common/../.venv/bin/python" python3 python; do
+    if command -v "$python" >/dev/null && "$python" -I -B -c 'pass' >/dev/null 2>&1; then
+        exec "$python" -I -B "$checker" "$1"
+    fi
+done
+echo "Commit message check requires Python 3 on PATH or in the main checkout's .venv." >&2
+exit 1

@@ -1,0 +1,126 @@
+#pragma once
+
+#include <chrono>
+#include <memory>
+#include <functional>
+#include <optional>
+#include <string>
+
+struct sqlite3;
+struct sqlite3_stmt;
+
+namespace winclipboardx {
+
+enum class DatabaseOpenMode {
+    ReadWriteCreate,
+    ReadWrite,
+    ReadOnly,
+};
+
+struct DatabaseOpenOptions {
+    DatabaseOpenMode mode = DatabaseOpenMode::ReadWriteCreate;
+    bool ensureSchema = true;
+};
+
+struct DatabaseChangeToken {
+    long long dataVersion = 0;
+    long long totalChanges = 0;
+    unsigned long long connectionSerial = 0; // SQLite counters alone are not comparable across open handles.
+
+    bool operator==(const DatabaseChangeToken& other) const noexcept {
+        return connectionSerial == other.connectionSerial && dataVersion == other.dataVersion && totalChanges == other.totalChanges;
+    }
+};
+
+class Database {
+    struct InspectionFiles;
+
+public:
+    class Statement {
+    public:
+        Statement(Statement&& other) noexcept;
+        Statement& operator=(Statement&& other) noexcept;
+        ~Statement();
+
+        Statement(const Statement&) = delete;
+        Statement& operator=(const Statement&) = delete;
+
+        void Bind(int index, const std::wstring& value);
+        void Bind(int index, std::nullptr_t);
+        void Bind(int index, long long value);
+        void Bind(int index, int value);
+        void Bind(int index, bool value);
+
+        bool Step();
+        void Execute();
+        int ExecuteChanges(); // Number of rows directly affected by this DML statement.
+        void Reset();
+
+        std::wstring ColumnText(int index) const;
+        long long ColumnInt64(int index) const;
+        int ColumnInt(int index) const;
+
+    private:
+        friend class Database;
+
+        Statement(const Database& db, sqlite3_stmt* handle);
+
+        sqlite3* databaseHandle_{nullptr};
+        sqlite3_stmt* handle_{nullptr};
+        std::shared_ptr<InspectionFiles> inspection_;
+    };
+
+    ~Database();
+    Database(Database&& other) noexcept;
+    Database& operator=(Database&& other) noexcept;
+
+    Database(const Database&) = delete;
+    Database& operator=(const Database&) = delete;
+
+    static std::unique_ptr<Database> OpenFile(
+        const std::wstring& path,
+        DatabaseOpenOptions options = {});
+    // Refuses a store unless it can read without modifying the main file or its sidecars.
+    static std::unique_ptr<Database> OpenForInspection(const std::wstring& path);
+    static std::unique_ptr<Database> OpenInMemory(DatabaseOpenOptions options = {});
+
+    std::unique_ptr<Database> Clone(
+        DatabaseOpenOptions options = {DatabaseOpenMode::ReadWrite, false}) const;
+
+    Statement Prepare(const std::wstring& sql) const;
+    std::optional<int> HistoryTextByteCount(long long id) const; // Read the storage size without materializing the field.
+    // The caller pins the read snapshot. Nullopt means use native SQLite column decoding instead.
+    std::optional<std::wstring> TryReadLargeHistoryText(long long id, std::chrono::steady_clock::time_point* loadStart) const;
+    std::wstring TryHistoryProjectionPrefix(long long id, int chars, const std::wstring& query,
+                                            const std::wstring& encoding, bool* largeBody = nullptr) const;
+    void Execute(const char* sql) const;
+    long long LastInsertRowId() const;
+    DatabaseChangeToken ChangeToken() const;
+    bool IsAutocommit() const;
+    void SetCancellationCheck(std::function<bool()> check);
+    bool IsCancellationRequested() const noexcept;
+    void BackupToFile(const std::wstring& path) const;
+    const std::wstring& ConnectionLocation() const noexcept;
+    bool UsesUriLocation() const noexcept;
+
+private:
+    static std::unique_ptr<Database> OpenAndInitialize(
+        const std::wstring& location,
+        const char* failureContext,
+        const DatabaseOpenOptions& options,
+        bool uriLocation,
+        std::shared_ptr<InspectionFiles> inspection = {});
+
+    Database(sqlite3* handle, std::wstring location, bool uriLocation);
+    void Close() noexcept;
+    static int CheckCancellation(void* context) noexcept;
+
+    sqlite3* handle_{nullptr};
+    unsigned long long connectionSerial_ = 0;
+    std::wstring location_{};
+    bool uriLocation_ = false;
+    std::function<bool()> cancellationCheck_;
+    std::shared_ptr<InspectionFiles> inspection_;
+};
+
+}  // namespace winclipboardx

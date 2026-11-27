@@ -1,0 +1,311 @@
+#include "storage/BodyCodec.h"
+
+#include <algorithm>
+#include <array>
+#include <cstring>
+#include <memory>
+#include <new>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <type_traits>
+#include <vector>
+
+#include <zstd.h>
+
+namespace winclipboardx {
+namespace {
+static_assert(sizeof(wchar_t) == 2, "Body frames contain Windows UTF-16LE");
+constexpr size_t kMaxBytes = 1'000'000'000; // Same value limit as P40, before allocation.
+constexpr size_t kMaxWindow = 8 * 1024 * 1024; // More than the level-3 encoder needs.
+constexpr int kMaxPrefix = 4096;
+
+void Require(bool ok, const char* error) { if (!ok) throw std::runtime_error(error); }
+template<class T> T Symbol(HMODULE dll, const char* name) {
+    const auto proc = GetProcAddress(dll, name);
+    Require(proc != nullptr, "Required body codec API is unavailable");
+    return reinterpret_cast<T>(proc);
+}
+
+#define Z(name) ZSTD_##name
+using InputBuffer = ZSTD_inBuffer;
+using OutputBuffer = ZSTD_outBuffer;
+constexpr auto kLevel = ZSTD_c_compressionLevel, kSize = ZSTD_c_contentSizeFlag, kChecksum = ZSTD_c_checksumFlag;
+
+size_t Checked(size_t result) {
+    Require(!Z(isError)(result), "Body frame codec error");
+    return result;
+}
+struct Frame { const unsigned char* p; size_t n; };
+size_t RawSize(Frame frame) {
+    Require(frame.p && frame.n >= 6 && frame.n <= kMaxBytes && !std::memcmp(frame.p, "\x28\xb5\x2f\xfd", 4) &&
+            (frame.p[4] & 0x1f) == 4, "Invalid body frame header"); // checksum required, no dictionary/reserved bits
+    const auto raw = Z(getFrameContentSize)(frame.p, frame.n);
+    Require(raw <= kMaxBytes && !(raw & 1), "Invalid UTF-16 body frame size"); // includes unknown/error sentinels
+    const auto base = 1ULL << (10 + (frame.p[5] >> 3));
+    const auto window = (frame.p[4] & 0x20) ? raw : base + (base / 8) * (frame.p[5] & 7);
+    Require(window <= kMaxWindow, "Body frame window exceeds codec limit");
+    Require(Checked(Z(findFrameCompressedSize)(frame.p, frame.n)) == frame.n, "Trailing or truncated body frame");
+    return static_cast<size_t>(raw);
+}
+
+// Distinguish unrepresentable legacy TEXT from engine, memory and frame integrity errors.
+struct InvalidText : std::runtime_error { using std::runtime_error::runtime_error; };
+void RequireText(bool ok, const char* error) { if (!ok) throw InvalidText(error); }
+
+// Preserve all Unicode scalars (including BOM and embedded NUL); reject isolated surrogate units.
+// A pending high surrogate may straddle streamed output chunks.
+template<class Visit> void Scalars(std::wstring_view text, wchar_t& high, Visit visit) {
+    for (wchar_t c : text) {
+        if (high) {
+            RequireText(c >= 0xdc00 && c <= 0xdfff, "Invalid UTF-16 body");
+            visit(high, c);
+            high = 0;
+        } else if (c >= 0xd800 && c <= 0xdbff) {
+            high = c;
+        } else {
+            RequireText(c < 0xdc00 || c > 0xdfff, "Invalid UTF-16 body");
+            visit(c, 0);
+        }
+    }
+}
+void Validate(std::wstring_view text) {
+    wchar_t high = 0;
+    Scalars(text, high, [](wchar_t, wchar_t) {});
+    RequireText(!high, "Invalid trailing UTF-16 surrogate");
+}
+std::vector<unsigned char> Pack(std::wstring_view text, size_t sourceBytes) {
+    const size_t bytes = text.size() * 2;
+    RequireText(bytes <= kMaxBytes, "Body text exceeds codec limit");
+    Validate(text);
+    if (!bytes) return {};
+    using Context = std::remove_pointer_t<decltype(Z(createCCtx)())>;
+    auto deleter = Z(freeCCtx);
+    std::unique_ptr<Context, decltype(deleter)> ctx(Z(createCCtx)(), deleter);
+    if (!ctx) throw std::bad_alloc();
+    Checked(Z(CCtx_setParameter)(ctx.get(), kLevel, 3));
+    Checked(Z(CCtx_setParameter)(ctx.get(), kSize, 1));
+    Checked(Z(CCtx_setParameter)(ctx.get(), kChecksum, 1));
+    std::vector<unsigned char> frame(Checked(Z(compressBound)(bytes)));
+    const auto used = Checked(Z(compress2)(ctx.get(), frame.data(), frame.size(), text.data(), bytes));
+    if (used >= std::min(bytes, sourceBytes)) return {};
+    frame.resize(used);
+    return frame;
+}
+std::wstring Unpack(Frame frame) {
+    const size_t n = RawSize(frame);
+    std::wstring out(n / 2, L'\0');
+    Require(Checked(Z(decompress)(out.data(), n, frame.p, frame.n)) == n, "Body frame size mismatch");
+    Validate(out);
+    return out;
+}
+std::wstring Prefix(Frame frame, int chars) {
+    const size_t expected = RawSize(frame);
+    using Stream = std::remove_pointer_t<decltype(Z(createDStream)())>;
+    auto deleter = Z(freeDStream);
+    std::unique_ptr<Stream, decltype(deleter)> stream(Z(createDStream)(), deleter);
+    if (!stream) throw std::bad_alloc();
+    Checked(Z(initDStream)(stream.get()));
+    InputBuffer src{frame.p, frame.n, 0};
+    std::array<wchar_t, 16 * 1024> scratch;
+    auto* bytes = reinterpret_cast<unsigned char*>(scratch.data());
+    std::wstring out;
+    size_t total = 0, carry = 0;
+    wchar_t high = 0;
+    for (;;) {
+        const size_t prev = src.pos;
+        OutputBuffer dst{bytes + carry, sizeof(scratch) - carry, 0};
+        const auto left = Checked(Z(decompressStream)(stream.get(), &dst, &src));
+        Require(dst.pos <= expected - total, "Body frame expands past declared size");
+        total += dst.pos;
+        const size_t used = carry + dst.pos;
+        Scalars({scratch.data(), used / 2}, high, [&](wchar_t first, wchar_t low) {
+            if (!first) chars = 0; // SQLite substr/length stop at the first NUL.
+            if (chars) { out += first; if (low) out += low; --chars; }
+        });
+        carry = used % 2;
+        if (carry) bytes[0] = bytes[used - 1];
+        if (!left) break;
+        Require(prev != src.pos || dst.pos, "Stalled body frame decoder");
+    }
+    Require(src.pos == src.size && total == expected && !carry && !high, "Incomplete UTF-16 body frame");
+    return out;
+}
+#undef Z
+
+wchar_t Fold(wchar_t c) { return c >= L'A' && c <= L'Z' ? static_cast<wchar_t>(c + 32) : c; }
+bool Contains(std::wstring_view body, std::wstring_view literal) {
+    Require(!literal.empty() && literal.size() <= 64, "Invalid body search literal length");
+    std::array<wchar_t, 64> word{};
+    std::array<size_t, 128> shift;
+    const auto n = literal.size();
+    shift.fill(n);
+    for (size_t i = 0; i < n; ++i) {
+        const wchar_t c = word[i] = Fold(literal[i]);
+        Require((c >= L'a' && c <= L'z') || (c >= L'0' && c <= L'9'), "Body search requires an ASCII alphanumeric literal");
+        if (i + 1 < n) shift[c] = n - 1 - i;
+    }
+    const size_t length = std::min(body.size(), body.find(L'\0'));
+    for (size_t end = n; end <= length;) {
+        size_t k = n;
+        while (k && Fold(body[end - n + k - 1]) == word[k - 1]) --k;
+        if (!k) return true;
+        const auto last = Fold(body[end - 1]);
+        end += last < 128 ? shift[last] : n;
+    }
+    return false;
+}
+
+// Use only symbols from Database's already selected SQLite implementation. No sqlite import library.
+struct sqlite3_context;
+struct sqlite3_value;
+using Destroy = void (*)(void*);
+using Scalar = void (*)(sqlite3_context*, int, sqlite3_value**);
+struct SqlApi {
+    HMODULE module;
+#define ENTRY(ret, name, sig) ret (__cdecl *name) sig = Symbol<decltype(name)>(module, "sqlite3_" #name)
+    ENTRY(int, create_function_v2, (sqlite3*, const char*, int, int, void*, Scalar, Scalar, void (*)(sqlite3_context*), Destroy));
+    ENTRY(int, value_type, (sqlite3_value*));
+    ENTRY(sqlite3_value*, value_dup, (const sqlite3_value*));
+    ENTRY(void, value_free, (sqlite3_value*));
+    ENTRY(const unsigned char*, value_text, (sqlite3_value*));
+    // Optional since SQLite 3.40; older winsqlite3 also supports lossless packing below.
+    int (*value_encoding)(sqlite3_value*) = reinterpret_cast<decltype(value_encoding)>(GetProcAddress(module, "sqlite3_value_encoding"));
+    ENTRY(const void*, value_text16, (sqlite3_value*));
+    ENTRY(int, value_bytes16, (sqlite3_value*));
+    ENTRY(const void*, value_blob, (sqlite3_value*));
+    ENTRY(int, value_bytes, (sqlite3_value*));
+    ENTRY(long long, value_int64, (sqlite3_value*));
+    ENTRY(void, result_int, (sqlite3_context*, int));
+    ENTRY(void, result_blob, (sqlite3_context*, const void*, int, Destroy));
+    ENTRY(void, result_text16, (sqlite3_context*, const void*, int, Destroy));
+    ENTRY(void, result_error, (sqlite3_context*, const char*, int));
+    ENTRY(void, result_error_nomem, (sqlite3_context*));
+#undef ENTRY
+};
+const SqlApi& Sql(HMODULE module = nullptr) {
+    static const SqlApi api{module}; // First call is registration, before any SQL evaluation.
+    return api;
+}
+std::wstring_view Text(sqlite3_value* value) {
+    const auto& api = Sql();
+    Require(api.value_type(value) == 3, "Body codec requires TEXT");
+    const auto* text = static_cast<const wchar_t*>(api.value_text16(value));
+    if (!text) throw std::bad_alloc();
+    const int bytes = api.value_bytes16(value);
+    RequireText(bytes >= 0 && bytes % 2 == 0, "Invalid SQLite UTF-16 byte count");
+    return {text, static_cast<size_t>(bytes / 2)};
+}
+auto CopyValue(sqlite3_value* value) {
+    const auto& api = Sql();
+    std::unique_ptr<sqlite3_value, decltype(api.value_free)> copy(api.value_dup(value), api.value_free);
+    if (!copy) throw std::bad_alloc();
+    return copy;
+}
+std::vector<unsigned char> PackUtf8(sqlite3_value* value, const char* p, int n) {
+    if (!n) return {};
+    const int units = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, p, n, nullptr, 0);
+    if (!units && GetLastError() != ERROR_NO_UNICODE_TRANSLATION) throw std::runtime_error("UTF-8 conversion failed");
+    RequireText(units > 0 && static_cast<size_t>(units) <= kMaxBytes / 2, "Invalid or oversized UTF-8 body");
+    std::wstring text(static_cast<size_t>(units), L'\0');
+    Require(MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, p, n, text.data(), units) == units, "Invalid UTF-8 body");
+    // Some valid Unicode noncharacters are normalized by older SQLite transcoders.
+    // The native UTF-16 projection must agree too; don't change the logical body.
+    auto projection = CopyValue(value); // Don't normalize a trigger argument when falling back to raw TEXT.
+    RequireText(Text(projection.get()) == std::wstring_view(text), "Lossy SQLite UTF-8 body conversion");
+    return Pack(text, static_cast<size_t>(n));
+}
+std::vector<unsigned char> PackValue(sqlite3_value* value) {
+    const auto& api = Sql();
+    Require(api.value_type(value) == 3, "Body codec requires TEXT");
+    const int enc = api.value_encoding ? api.value_encoding(value) : 0;
+    if (enc == 1) {
+        const auto* p = api.value_text(value);
+        if (!p) throw std::bad_alloc();
+        return PackUtf8(value, reinterpret_cast<const char*>(p), api.value_bytes(value));
+    }
+    // Keep the original bytes before requesting SQLite conversions (which may normalize
+    // malformed UTF-8 or discard an odd trailing UTF-16 byte). Never pack a lossy view.
+    auto original = CopyValue(value);
+    const auto* raw = static_cast<const unsigned char*>(api.value_blob(original.get()));
+    const auto n = api.value_bytes(original.get());
+    if (!raw && n) throw std::bad_alloc();
+    if (!n) return {};
+    if (!enc) {
+        auto asUtf8 = CopyValue(value);
+        const auto* utf8 = api.value_text(asUtf8.get());
+        if (!utf8) throw std::bad_alloc();
+        if (n == api.value_bytes(asUtf8.get()) && !std::memcmp(raw, utf8, n))
+            return PackUtf8(value, reinterpret_cast<const char*>(raw), n);
+    }
+    RequireText(!(n & 1), "Odd UTF-16 body byte count");
+    auto projection = CopyValue(value);
+    const auto wide = Text(projection.get());
+    RequireText(wide.size() == static_cast<size_t>(n / 2), "Lossy UTF-16 body conversion");
+    if (enc == 3 || std::memcmp(wide.data(), raw, n)) {
+        for (size_t i = 0; i < wide.size(); ++i)
+            RequireText(wide[i] == (raw[2*i] << 8 | raw[2*i+1]), "Lossy UTF-16 body conversion");
+    }
+    return Pack(wide, static_cast<size_t>(n));
+}
+Frame Blob(sqlite3_value* value) {
+    const auto& api = Sql();
+    Require(api.value_type(value) == 4, "Body codec requires a non-missing BLOB frame");
+    const auto* p = static_cast<const unsigned char*>(api.value_blob(value));
+    const int n = api.value_bytes(value);
+    Require(p && n > 0, "Missing body frame");
+    return {p, static_cast<size_t>(n)};
+}
+void ReturnText(sqlite3_context* ctx, std::wstring text) {
+    // sqlite3_result_text16 interprets a leading BOM. Escape a literal BOM or swapped BOM as data.
+    if (!text.empty() && (text.front() == 0xfeff || text.front() == 0xfffe)) text.insert(text.begin(), 0xfeff);
+    Sql().result_text16(ctx, text.c_str(), static_cast<int>(2 * text.size()), reinterpret_cast<Destroy>(-1));
+}
+enum class Op { Pack, PackLegacy, Utf16Bytes, Unpack, Contains, Prefix };
+template<Op op> void Evaluate(sqlite3_context* ctx, int, sqlite3_value** argv) noexcept {
+    const auto& api = Sql();
+    try {
+        if constexpr (op == Op::Pack || op == Op::PackLegacy) {
+            const auto frame = PackValue(argv[0]);
+            if (!frame.empty()) api.result_blob(ctx, frame.data(), static_cast<int>(frame.size()), reinterpret_cast<Destroy>(-1));
+            // Unset scalar result is SQL NULL: leave the original SQLite value alone.
+        } else if constexpr (op == Op::Utf16Bytes) {
+            // Text() obtains value_text16 before value_bytes16, so NUL is data, not a terminator.
+            api.result_int(ctx, static_cast<int>(Text(argv[0]).size() * sizeof(wchar_t)));
+        } else if constexpr (op == Op::Unpack) {
+            ReturnText(ctx, Unpack(Blob(argv[0])));
+        } else if constexpr (op == Op::Contains) {
+            const auto word = Text(argv[1]);
+            api.result_int(ctx, Contains(Unpack(Blob(argv[0])), word));
+        } else {
+            Require(api.value_type(argv[1]) == 1, "Body preview length must be INTEGER");
+            const auto chars = api.value_int64(argv[1]);
+            Require(chars >= 0 && chars <= kMaxPrefix, "Body preview length out of range");
+            ReturnText(ctx, Prefix(Blob(argv[0]), static_cast<int>(chars)));
+        }
+    } catch (const std::bad_alloc&) { api.result_error_nomem(ctx); }
+      catch (const InvalidText& e) { if constexpr (op != Op::PackLegacy) api.result_error(ctx, e.what(), -1); }
+      catch (const std::runtime_error& e) { api.result_error(ctx, e.what(), -1); }
+      catch (...) { api.result_error(ctx, "Body codec failed", -1); }
+}
+} // namespace
+
+void RegisterBodyFunctions(sqlite3* db, HMODULE sqliteModule) {
+    const auto& api = Sql(sqliteModule);
+    constexpr int deterministic = 2 | 0x800; // UTF16LE | DETERMINISTIC
+    constexpr int directOnly = 0x80000, innocuous = 0x200000;
+    struct Function { const char* name; int argc, access; Scalar callback; };
+    const Function functions[] = {
+        {"wc_pack", 1, directOnly, Evaluate<Op::Pack>},
+        {"wc_pack_legacy", 1, innocuous, Evaluate<Op::PackLegacy>}, // retains anomalous TEXT verbatim in packing triggers
+        {"wc_utf16_bytes", 1, innocuous, Evaluate<Op::Utf16Bytes>},
+        {"wc_unpack", 1, directOnly, Evaluate<Op::Unpack>},
+        {"wc_contains", 2, directOnly, Evaluate<Op::Contains>},
+        {"wc_prefix", 2, directOnly, Evaluate<Op::Prefix>}
+    };
+    for (const auto& fn : functions) {
+        Require(api.create_function_v2(db, fn.name, fn.argc, deterministic | fn.access, nullptr, fn.callback,
+                                       nullptr, nullptr, nullptr) == 0, "Could not register body codec functions");
+    }
+}
+} // namespace winclipboardx

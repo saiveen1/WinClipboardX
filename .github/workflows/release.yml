@@ -1,0 +1,75 @@
+name: Publish Windows x64 release
+
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+
+permissions: {}
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.event.created && !github.event.deleted
+    runs-on: windows-2022
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      commit: ${{ steps.source.outputs.commit }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify tag and main ancestry
+        id: source
+        shell: pwsh
+        run: |
+          $commit = git rev-parse --verify 'HEAD^{commit}'
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot resolve checked-out commit.' }
+          git merge-base --is-ancestor $commit refs/remotes/origin/main
+          if ($LASTEXITCODE -ne 0) { throw 'Release tags must point to a commit on main.' }
+          "commit=$commit" >> $env:GITHUB_OUTPUT
+          ./scripts/get-portable-version.ps1 -ReleaseTag $env:GITHUB_REF_NAME
+      - name: Build and verify portable EXE
+        shell: pwsh
+        run: |
+          $target = g++.exe -dumpmachine
+          if ($LASTEXITCODE -ne 0 -or $target -ne 'x86_64-w64-mingw32') { throw 'Expected MinGW-w64 x64 GCC.' }
+          ./scripts/build-portable.ps1 -ReleaseTag $env:GITHUB_REF_NAME -OutputDirectory (Join-Path $env:RUNNER_TEMP 'package')
+      - name: Transfer only verified release assets
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: windows-x64
+          path: |
+            ${{ runner.temp }}/package/staging/WinClipboardX.exe
+            ${{ runner.temp }}/package/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: windows-x64
+          path: assets
+      - name: Verify bytes and publish GitHub Release
+        shell: bash
+        working-directory: assets/staging
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_COMMIT: ${{ needs.build.outputs.commit }}
+        run: |
+          set -euo pipefail
+          sha256sum --binary WinClipboardX.exe | cmp - ../SHA256SUMS.txt
+          current=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq .sha)
+          [[ "$current" == "$BUILD_COMMIT" ]] || { echo 'Tag changed after build.' >&2; exit 1; }
+          gh release create "$GITHUB_REF_NAME" WinClipboardX.exe ../SHA256SUMS.txt \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --title "$GITHUB_REF_NAME" --generate-notes

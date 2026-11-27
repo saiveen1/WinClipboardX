@@ -1,0 +1,699 @@
+#include "storage/HistoryRepository.h"
+
+#include "core/SearchNormalizer.h"
+#include "core/ContentFingerprint.h"
+#include "storage/SearchCandidates.h"
+#include "storage/HistoryProjection.h"
+
+#include <algorithm>
+#include <iterator>
+#include <stdexcept>
+#include <string>
+#include <utility>
+
+namespace winclipboardx {
+namespace {
+
+constexpr int kPrefixCandidateLimit = 2048; // 16 KiB of IDs, for narrowing only above the sparse-page limit.
+constexpr size_t kProjectionRows = 64;
+constexpr size_t kProtectedLargeRows = kProjectionRows / 4;
+
+void BindOptionalText(Database::Statement& statement, const int index, const std::wstring& value) {
+    if (value.empty()) {
+        statement.Bind(index, nullptr);
+        return;
+    }
+
+    statement.Bind(index, value);
+}
+
+std::wstring BaseHistoryCountSql() {
+    return L"SELECT COUNT(*) FROM history_items ";
+}
+
+std::wstring TimelineTimeSql(const HistorySortMode mode) {
+    const std::wstring column = mode == HistorySortMode::FirstCaptured ? L"created_at" : L"updated_at";
+    // Legacy imports can store Unix seconds alongside native milliseconds.
+    return L"CASE WHEN " + column + L" BETWEEN 1000000000 AND 9999999999 THEN " +
+        column + L" * 1000 ELSE " + column + L" END";
+}
+
+// A seconds value can only produce a multiple of 1000 inside this normalized interval.
+bool UnambiguousCaptureKey(long long key) {
+    return key < 1000000000000LL || key > 9999999999000LL || key % 1000 != 0;
+}
+
+std::wstring AppendHistoryFilters(
+    bool packed,
+    std::wstring sql,
+    const SearchQueryPlan& queryPlan,
+    const std::optional<ItemKind>& kindFilter,
+    const bool useCjkCandidates,
+    bool hasWhereClause = false, bool asciiBodyPrefilter = false) {
+    if (kindFilter.has_value()) {
+        sql += hasWhereClause ? L"AND item_kind = ? " : L"WHERE item_kind = ? ";
+        hasWhereClause = true;
+    }
+
+    if (useCjkCandidates) {
+        sql += hasWhereClause ? L"AND id IN (" : L"WHERE id IN (";
+        if (kindFilter != ItemKind::Image) {
+            // CROSS JOIN keeps MATCH as the driving scan. Reordering this join
+            // can otherwise run the MATCH expression once per text history row.
+            sql += L"SELECT h.id FROM history_fts CROSS JOIN history_items h ON h.id = history_fts.rowid "
+                L"WHERE history_fts MATCH ? AND h.item_kind = 'text' UNION ALL ";
+        }
+        sql += L"SELECT id FROM history_items "
+            L"WHERE (image_rel_path IS NOT NULL OR thumb_rel_path IS NOT NULL) "
+            L"AND (image_rel_path LIKE ? OR thumb_rel_path LIKE ?)) ";
+    } else if (!queryPlan.normalizedQuery.empty()) {
+        sql += hasWhereClause ? L"AND (" : L"WHERE (";
+        if (kindFilter != ItemKind::Image) {
+            sql += L"(item_kind = 'text' AND (";
+            if (!queryPlan.ftsQuery.empty())
+                sql += L"id IN (SELECT rowid FROM history_fts WHERE history_fts MATCH ?) OR ";
+            sql += BodyMatchSql(queryPlan, packed, BodyStore::History, asciiBodyPrefilter) + L")) OR ";
+        }
+        sql += SearchPathPredicate(queryPlan);
+        sql += L") ";
+    }
+
+    return sql;
+}
+
+void BindHistoryFilters(
+    bool packed,
+    Database::Statement& statement,
+    int& bindIndex,
+    const SearchQueryPlan& queryPlan,
+    const std::optional<ItemKind>& kindFilter,
+    const bool useCjkCandidates, bool asciiBodyPrefilter = false) {
+    if (kindFilter.has_value()) {
+        statement.Bind(bindIndex++, std::wstring(ToStorageValue(*kindFilter)));
+    }
+
+    if (queryPlan.normalizedQuery.empty()) {
+        return;
+    }
+
+    if (useCjkCandidates) {
+        if (kindFilter != ItemKind::Image) {
+            statement.Bind(bindIndex++, queryPlan.ftsQuery);
+        }
+        statement.Bind(bindIndex++, queryPlan.likePattern);
+        statement.Bind(bindIndex++, queryPlan.likePattern);
+        return;
+    }
+
+    if (kindFilter != ItemKind::Image) {
+        if (!queryPlan.ftsQuery.empty()) statement.Bind(bindIndex++, queryPlan.ftsQuery);
+        BindBodyMatch(statement, bindIndex, queryPlan, packed, asciiBodyPrefilter);
+    }
+    statement.Bind(bindIndex++, queryPlan.likePattern);
+    statement.Bind(bindIndex++, queryPlan.likePattern);
+}
+
+Database::Statement ExactTextLookup(Database& db, bool packed, std::wstring select, const FingerprintedText& text) {
+    auto statement = db.Prepare(select +
+        L"WHERE item_kind = 'text' AND dedup_key = ? AND " + LogicalBodySql(packed, BodyStore::History) + L" = ? COLLATE BINARY "
+        L"ORDER BY is_pinned DESC, updated_at DESC, id DESC LIMIT 1");
+    statement.Bind(1, text.key);
+    statement.Bind(2, text.body);
+    return statement;
+}
+
+std::optional<std::wstring> ReadPreviewColumn(Database& db, bool packed, long long id,
+    HistoryPreviewReadTimings* timings, HistoryPreviewReadTimings::Clock::time_point began) {
+    using Clock = HistoryPreviewReadTimings::Clock;
+    auto row = db.Prepare(L"SELECT item_kind, " + ProjectBodySql(packed, BodyStore::History, 0) +
+        L" FROM history_items WHERE id=?");
+    row.Bind(1, id);
+    if (!row.Step() || ItemKindFromStorage(row.ColumnText(0)) != ItemKind::Text) return std::nullopt;
+    const auto selected = timings ? Clock::now() : Clock::time_point{};
+    auto text = row.ColumnText(1);
+    if (timings) *timings = {HistoryPreviewReadTimings::Path::Column, selected - began, Clock::now() - selected};
+    return text;
+}
+
+}  // namespace
+
+HistoryRepository::HistoryRepository(Database& db, HistoryPageTimings* timings)
+    : db_(db), timings_(timings) {}
+
+long long HistoryRepository::InsertText(
+    const std::wstring& text,
+    const std::wstring& /*dedupKey*/,
+    const bool pinned,
+    const long long timestamp) {
+    return InsertText(FingerprintedText(text), pinned, timestamp);
+}
+
+long long HistoryRepository::InsertText(const FingerprintedText& text, const bool pinned, const long long timestamp) {
+    auto insert = db_.Prepare(
+        L"INSERT INTO history_items ("
+        L"item_kind, text_content, image_rel_path, thumb_rel_path, legacy_content_type, source_app, "
+        L"dedup_key, search_terms, is_pinned, paste_count, order_rank, created_at, updated_at, "
+        L"imported_legacy_id, imported_legacy_uuid"
+        L") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)");
+    insert.Bind(1, std::wstring(ToStorageValue(ItemKind::Text)));
+    insert.Bind(2, text.body);
+    insert.Bind(3, nullptr);
+    insert.Bind(4, nullptr);
+    insert.Bind(5, nullptr);
+    insert.Bind(6, nullptr);
+    insert.Bind(7, text.key);
+    insert.Bind(8, SearchNormalizer::BuildIndexTerms(text.body));
+    insert.Bind(9, pinned);
+    insert.Bind(10, timestamp);
+    insert.Bind(11, timestamp);
+    insert.Bind(12, timestamp);
+    insert.Bind(13, nullptr);
+    insert.Bind(14, nullptr);
+    insert.Execute();
+    return db_.LastInsertRowId();
+}
+
+std::optional<HistoryItem> HistoryRepository::FindExactText(const std::wstring& text) const {
+    const auto snapshot = PinPageSnapshot(db_);
+    const bool packed = HasPackedBodies(db_);
+    auto match = ExactTextLookup(db_, packed, HistorySelectSql(packed, 0), FingerprintedText(text));
+    if (!match.Step()) return std::nullopt;
+    return ReadHistoryItem(match);
+}
+
+std::optional<long long> HistoryRepository::FindExactTextId(const FingerprintedText& text) const {
+    const auto snapshot = PinPageSnapshot(db_);
+    auto match = ExactTextLookup(db_, HasPackedBodies(db_), L"SELECT id FROM history_items ", text);
+    if (!match.Step()) return std::nullopt;
+    return match.ColumnInt64(0);
+}
+
+std::optional<std::wstring> HistoryRepository::ReadPreviewText(const long long id, HistoryPreviewReadTimings* timings) const {
+    using Clock = HistoryPreviewReadTimings::Clock;
+    if (timings) *timings = {};
+    const auto began = timings ? Clock::now() : Clock::time_point{};
+    const auto snapshot = PinPageSnapshot(db_);
+    return ReadPreviewColumn(db_, HasPackedBodies(db_), id, timings, began);
+}
+
+std::shared_ptr<const std::wstring> HistoryRepository::LoadSharedPreviewText(const long long id, HistoryPreviewReadTimings* timings) const {
+    if (timings) *timings = {};
+    const auto snapshot = PinPageSnapshot(db_); // Validate the token and, on a miss, read the text in the same snapshot.
+    if (db_.IsCancellationRequested()) throw std::runtime_error("History preview read cancelled");
+    const bool canReuse = db_.IsAutocommit();
+    const auto token = canReuse ? db_.ChangeToken() : DatabaseChangeToken{};
+    if (canReuse && lastPreview_.id == id && lastPreview_.token == token) {
+        if (auto body = lastPreview_.body.lock()) {
+            if (timings) timings->path = HistoryPreviewReadTimings::Path::Reused;
+            return body;
+        }
+    }
+    lastPreview_ = {};
+    using Clock = HistoryPreviewReadTimings::Clock;
+    const auto began = timings ? Clock::now() : Clock::time_point{};
+    auto loadStart = began;
+    const bool packed = HasPackedBodies(db_);
+    bool raw = !packed;
+    if (packed) {
+        auto marker = db_.Prepare(L"SELECT text_z IS NULL FROM history_items WHERE id=?");
+        marker.Bind(1, id);
+        if (!marker.Step()) return {};
+        raw = marker.ColumnInt(0) != 0;
+    }
+    auto text = raw ? db_.TryReadLargeHistoryText(id, timings ? &loadStart : nullptr) : std::optional<std::wstring>{};
+    if (text) {
+        if (timings) *timings = {HistoryPreviewReadTimings::Path::IncrementalUtf16le, loadStart - began, Clock::now() - loadStart};
+    } else {
+        if (db_.IsCancellationRequested()) throw std::runtime_error("History preview read cancelled");
+        text = ReadPreviewColumn(db_, packed, id, timings, began);
+    }
+    if (!text) return {};
+    auto body = std::make_shared<const std::wstring>(std::move(*text));
+    // Reuse only large bodies still owned by a consumer; never keep clipboard text alive for another query.
+    if (canReuse && body->size() > 64 * 1024 / sizeof(wchar_t)) lastPreview_ = {token, id, body};
+    return body;
+}
+
+void HistoryRepository::RefreshCapturedText(const long long id, const long long timestamp) {
+    auto statement = db_.Prepare(
+        L"UPDATE history_items SET order_rank = ?, updated_at = ? WHERE id = ? AND item_kind = 'text'");
+    statement.Bind(1, timestamp);
+    statement.Bind(2, timestamp);
+    statement.Bind(3, id);
+    statement.Execute();
+}
+
+long long HistoryRepository::InsertImage(
+    const std::wstring& imageRelPath,
+    const std::wstring& thumbRelPath,
+    const std::wstring& dedupKey,
+    const bool pinned,
+    const long long timestamp) {
+    auto insert = db_.Prepare(
+        L"INSERT INTO history_items ("
+        L"item_kind, text_content, image_rel_path, thumb_rel_path, legacy_content_type, source_app, "
+        L"dedup_key, search_terms, is_pinned, paste_count, order_rank, created_at, updated_at, "
+        L"imported_legacy_id, imported_legacy_uuid"
+        L") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)");
+    insert.Bind(1, std::wstring(ToStorageValue(ItemKind::Image)));
+    insert.Bind(2, nullptr);
+    BindOptionalText(insert, 3, imageRelPath);
+    BindOptionalText(insert, 4, thumbRelPath);
+    insert.Bind(5, nullptr);
+    insert.Bind(6, nullptr);
+    insert.Bind(7, dedupKey);
+    insert.Bind(8, std::wstring());
+    insert.Bind(9, pinned);
+    insert.Bind(10, timestamp);
+    insert.Bind(11, timestamp);
+    insert.Bind(12, timestamp);
+    insert.Bind(13, nullptr);
+    insert.Bind(14, nullptr);
+    insert.Execute();
+    return db_.LastInsertRowId();
+}
+
+std::optional<long long> HistoryRepository::RefreshRecentImage(const std::wstring& dedupKey,
+    const std::wstring& imageRelPath, const std::wstring& thumbRelPath,
+    const unsigned int window, const long long timestamp) {
+    // The bounded window is the current displayed history, not a cache of recyclable row IDs.
+    auto recent = db_.Prepare(
+        L"SELECT id FROM (SELECT id, item_kind, dedup_key, is_pinned, order_rank, updated_at FROM history_items "
+        L"ORDER BY is_pinned DESC, order_rank DESC, updated_at DESC, id DESC LIMIT ?) "
+        L"WHERE item_kind = 'image' AND dedup_key = ? "
+        L"ORDER BY is_pinned DESC, order_rank DESC, updated_at DESC, id DESC LIMIT 1");
+    recent.Bind(1, static_cast<long long>(window));
+    recent.Bind(2, dedupKey);
+    if (!recent.Step()) return std::nullopt;
+    const auto id = recent.ColumnInt64(0);
+    auto update = db_.Prepare(L"UPDATE history_items SET image_rel_path=?, thumb_rel_path=?, "
+        L"order_rank=?, updated_at=? WHERE id=?");
+    BindOptionalText(update, 1, imageRelPath);
+    BindOptionalText(update, 2, thumbRelPath);
+    update.Bind(3, timestamp);
+    update.Bind(4, timestamp);
+    update.Bind(5, id);
+    update.Execute();
+    return id;
+}
+
+HistoryQueryPage HistoryRepository::ListPage(
+    const int offset,
+    const int limit,
+    const std::wstring& query,
+    const std::optional<ItemKind> kindFilter,
+    const int textPreviewLength,
+    const HistorySortMode sortMode) const {
+    if (timings_) {
+        *timings_ = {};
+        timings_->began = std::chrono::steady_clock::now();
+    }
+    const auto queryPlan = SearchNormalizer::BuildQueryPlan(query);
+    const auto snapshot = PinPageSnapshot(db_);
+    const bool packed = HasPackedBodies(db_);
+    const bool canCache = db_.IsAutocommit();
+    const auto token = canCache ? db_.ChangeToken() : DatabaseChangeToken{};
+    if (!canCache || !countCache_ || !(countCache_->token == token) || projectionLength_ != textPreviewLength) {
+        projections_.clear();
+        largeProjections_.clear();
+        projectionLength_ = textPreviewLength;
+    }
+    if (timings_) timings_->snapshotReady = std::chrono::steady_clock::now();
+    // A count read inside a transaction must not survive a later rollback.
+    if (!canCache) {
+        countCache_.reset();
+    }
+    HistoryQueryPage page;
+    bool useCjkCandidates = false;
+    std::vector<long long> collectedIds;
+    if (countCache_.has_value() && countCache_->token == token &&
+        countCache_->query == queryPlan.normalizedQuery && countCache_->kindFilter == kindFilter) {
+        if (timings_) timings_->countPath = HistoryPageTimings::CountPath::ExactCache;
+        page.totalCount = countCache_->totalCount;
+        useCjkCandidates = countCache_->useCjkCandidates;
+    } else {
+        const bool retainPrefix = canCache && queryPlan.normalizedQuery.size() >= 3 && IsAsciiSearchWord(queryPlan.normalizedQuery);
+        const int retainLimit = retainPrefix ? kPrefixCandidateLimit : kSparsePageIdLimit;
+        const auto canScreenBody = [&] {
+            if (!retainPrefix || kindFilter || queryPlan.normalizedQuery.size() > 64) return false;
+            auto encoding = db_.Prepare(L"PRAGMA main.encoding");
+            return encoding.Step() && encoding.ColumnText(0) == L"UTF-16le";
+        };
+        bool asciiBodyPrefilter = false;
+        if (canCache && countCache_ && countCache_->token == token &&
+            countCache_->kindFilter == kindFilter &&
+            countCache_->matchedIds.size() == static_cast<size_t>(countCache_->totalCount) &&
+            IsAsciiWordExtension(countCache_->query, queryPlan.normalizedQuery)) {
+            if (timings_) {
+                timings_->countPath = HistoryPageTimings::CountPath::Narrow;
+                timings_->candidateCount = countCache_->totalCount;
+            }
+            if (!countCache_->matchedIds.empty()) {
+                // A medium prefix can still leave large non-FTS bodies to transcode for LIKE.
+                asciiBodyPrefilter = countCache_->totalCount > kSparsePageIdLimit && canScreenBody() &&
+                                     !HasBroadFtsMatches(db_, queryPlan, L"history_fts");
+                auto sql = AppendMatchedRowIds(L"SELECT id FROM history_items NOT INDEXED ", L"id", countCache_->matchedIds);
+                auto statement = db_.Prepare(AppendHistoryFilters(packed, std::move(sql), queryPlan, kindFilter, false, true, asciiBodyPrefilter));
+                int bind = 1;
+                BindHistoryFilters(packed, statement, bind, queryPlan, kindFilter, false, asciiBodyPrefilter);
+                ReadSearchMatches(statement, page.totalCount, collectedIds, retainLimit);
+            }
+        } else {
+            const bool broadFts = kindFilter != ItemKind::Image && HasBroadFtsMatches(db_, queryPlan, L"history_fts");
+            useCjkCandidates = !broadFts && CanUseCjkFtsCandidates(queryPlan);
+            const bool searching = !queryPlan.normalizedQuery.empty();
+            // Keep the original broad-page plan; only enumerate a medium prefix if its FTS set fits.
+            const bool collectIds = searching && (!broadFts || kindFilter.has_value() ||
+                (retainPrefix && !HasBroadFtsMatches(db_, queryPlan, L"history_fts", retainLimit)));
+            std::wstring countSql = collectIds ? L"SELECT id FROM history_items " : BaseHistoryCountSql();
+            asciiBodyPrefilter = collectIds && canScreenBody();
+            // Enumerated ASCII prefixes need body fields, but their IDs need no display ordering.
+            if (searching && !useCjkCandidates)
+                countSql += (broadFts && !asciiBodyPrefilter) || kindFilter ? L"INDEXED BY idx_history_items_kind_order " : L"NOT INDEXED ";
+            auto countStatement = db_.Prepare(AppendHistoryFilters(
+                packed, countSql, queryPlan, kindFilter, useCjkCandidates, false, asciiBodyPrefilter));
+            int countBindIndex = 1;
+            BindHistoryFilters(packed, countStatement, countBindIndex, queryPlan, kindFilter, useCjkCandidates, asciiBodyPrefilter);
+            if (collectIds) {
+                ReadSearchMatches(countStatement, page.totalCount, collectedIds, retainLimit);
+            } else if (countStatement.Step()) {
+                page.totalCount = countStatement.ColumnInt(0);
+            }
+        }
+        if (timings_) timings_->asciiBodyPrefilter = asciiBodyPrefilter;
+        if (canCache) {
+            countCache_ = CountCache{token, queryPlan.normalizedQuery, kindFilter, page.totalCount, useCjkCandidates, std::move(collectedIds)};
+        }
+    }
+    if (timings_) timings_->countReady = std::chrono::steady_clock::now();
+    if (page.totalCount == 0 || offset >= page.totalCount || limit == 0) {
+        return page;
+    }
+
+    const auto& matchedIds = canCache ? countCache_->matchedIds : collectedIds;
+    const bool sparsePage = !matchedIds.empty() && matchedIds.size() <= kSparsePageIdLimit;
+    const auto protect = [&](std::list<HistoryItem>::iterator row) {
+        largeProjections_.splice(largeProjections_.end(), projections_, row);
+        if (largeProjections_.size() > kProtectedLargeRows)
+            projections_.splice(projections_.end(), largeProjections_, largeProjections_.begin());
+    };
+    const auto cachedRow = [&](long long id, bool largeBody) -> const HistoryItem* {
+        const auto matches = [id](const HistoryItem& item) { return item.id == id; };
+        const auto large = std::find_if(largeProjections_.begin(), largeProjections_.end(), matches);
+        if (large != largeProjections_.end()) {
+            largeProjections_.splice(largeProjections_.end(), largeProjections_, large);
+            return &*large;
+        }
+        const auto row = std::find_if(projections_.begin(), projections_.end(), matches);
+        if (row == projections_.end()) return nullptr;
+        if (largeBody) protect(row);
+        return &*row; // Splicing preserves the row, without copying its fields.
+    };
+    // Ordinary prefetch must not evict every expensive projection. Both lists share the original cap.
+    const auto remember = [&](const HistoryItem& item, bool largeBody = false) {
+        if (!canCache || textPreviewLength <= 0 || item.textContent.size() < static_cast<size_t>(textPreviewLength) ||
+            item.textContent.size() + item.imageRelPath.size() + item.thumbRelPath.size() + item.legacyContentType.size() +
+            item.sourceApp.size() + item.importedLegacyUuid.size() + item.searchPreview.size() > 8192 ||
+            cachedRow(item.id, largeBody)) return;
+        if (projections_.size() + largeProjections_.size() == kProjectionRows) projections_.pop_front();
+        projections_.push_back(item);
+        projections_.back().searchPreview.clear(); // Every query computes its own excerpt.
+        if (largeBody) protect(std::prev(projections_.end()));
+    };
+    const bool includeSearchPreview = !queryPlan.normalizedQuery.empty();
+    const auto order = sortMode == HistorySortMode::ListOrder
+        ? std::wstring(L"is_pinned DESC, order_rank DESC, updated_at DESC, id DESC")
+        : TimelineTimeSql(sortMode) + L" DESC, id DESC";
+    // Keep medium ID sets out of the SQL text; project only the rows that survive LIMIT.
+    const bool filteredPage = matchedIds.size() > kSparsePageIdLimit && sortMode == HistorySortMode::ListOrder &&
+                              limit <= kSparsePageIdLimit;
+    if ((sparsePage || filteredPage) && textPreviewLength > 0 && limit > 0) {
+        const bool orderKeysAvailable = sortMode == HistorySortMode::ListOrder && matchedIds.size() > static_cast<size_t>(limit);
+        const std::wstring selectIds = orderKeysAvailable ? L"SELECT id,is_pinned,order_rank,updated_at FROM history_items "
+                                                          : L"SELECT id FROM history_items ";
+        const auto idSql = filteredPage ? AppendHistoryFilters(packed, selectIds, queryPlan, kindFilter, useCjkCandidates)
+                                        : AppendMatchedRowIds(selectIds, orderKeysAvailable ? L"+id" : L"id", matchedIds);
+        auto ordered = db_.Prepare(idSql + L"ORDER BY " + order + L" LIMIT ? OFFSET ?");
+        int bind = 1;
+        if (filteredPage) BindHistoryFilters(packed, ordered, bind, queryPlan, kindFilter, useCjkCandidates);
+        ordered.Bind(bind++, limit);
+        ordered.Bind(bind, offset);
+        auto encoding = db_.Prepare(L"PRAGMA main.encoding");
+        const auto storeEncoding = encoding.Step() ? encoding.ColumnText(0) : std::wstring{};
+        const auto body = L"CASE WHEN ?2 IS NOT NULL AND typeof(text_content)='text' THEN ?2 ELSE text_content END";
+        auto full = db_.Prepare(HistorySelectSql(packed, textPreviewLength, queryPlan.normalizedQuery, body) + L"WHERE id=?3");
+        const auto previewBody = LogicalBodySql(packed, BodyStore::History, body);
+        auto excerpt = db_.Prepare(L"SELECT " + SearchPreviewSql({previewBody.c_str(), L"image_rel_path", L"thumb_rel_path"},
+            queryPlan.normalizedQuery) + L" FROM history_items WHERE id=?3");
+        bool checkedTimeIndex = false;
+        std::optional<Database::Statement> timeProof, indexedFull;
+        const auto verifiedCapture = [&](long long id, long long rank, long long updated) -> std::optional<long long> {
+            const bool useRank = UnambiguousCaptureKey(rank), useUpdated = UnambiguousCaptureKey(updated);
+            if (!useRank && !useUpdated) return {};
+            if (!checkedTimeIndex) {
+                checkedTimeIndex = true;
+                auto index = db_.Prepare(L"SELECT 1 FROM main.sqlite_master WHERE type='index' AND "
+                    L"tbl_name='history_items' AND name='idx_history_first_captured'");
+                if (index.Step()) {
+                    const auto key = TimelineTimeSql(HistorySortMode::FirstCaptured);
+                    timeProof.emplace(db_.Prepare(L"SELECT " + key + L" FROM history_items INDEXED BY idx_history_first_captured "
+                        L"WHERE " + key + L" IN (?1,?2) AND id=?3 AND typeof(created_at)='integer'"));
+                }
+            }
+            if (!timeProof) return {};
+            if (useRank) timeProof->Bind(1, rank); else timeProof->Bind(1, nullptr);
+            if (useUpdated && updated != rank) timeProof->Bind(2, updated); else timeProof->Bind(2, nullptr);
+            timeProof->Bind(3, id);
+            std::optional<long long> value;
+            if (timeProof->Step()) value = timeProof->ColumnInt64(0);
+            timeProof->Reset();
+            return value;
+        };
+        using Clock = std::chrono::steady_clock;
+        Clock::time_point segment{};
+        if (timings_) {
+            segment = Clock::now();
+            timings_->sparse.measured = true;
+            timings_->sparse.filteredOrder = filteredPage;
+            timings_->sparse.setup = segment - timings_->countReady;
+        }
+        while (ordered.Step()) {
+            if (db_.IsCancellationRequested()) throw std::runtime_error("History page read cancelled");
+            const auto id = ordered.ColumnInt64(0);
+            if (timings_) {
+                const auto now = Clock::now();
+                timings_->sparse.orderedIds += now - segment;
+                segment = now;
+            }
+            bool largeBody = false;
+            const auto prefix = db_.TryHistoryProjectionPrefix(
+                id, textPreviewLength, queryPlan.normalizedQuery, storeEncoding, &largeBody);
+            const auto prefixEnd = timings_ ? Clock::now() : Clock::time_point{};
+            const auto* cached = cachedRow(id, largeBody);
+            const bool fromCache = cached != nullptr;
+            HistoryPageTimings::SparseRowTimings* rowTiming = nullptr;
+            if (timings_) {
+                const auto now = Clock::now();
+                auto& sparse = timings_->sparse;
+                rowTiming = fromCache ? (largeBody ? &sparse.cachedLarge : &sparse.cachedOther)
+                                     : (largeBody ? &sparse.fullLarge : &sparse.fullOther);
+                ++rowTiming->rows;
+                if (!prefix.empty()) ++rowTiming->acceptedPrefixes;
+                rowTiming->prefix += prefixEnd - segment;
+                rowTiming->cacheReset += now - prefixEnd;
+                segment = now;
+            }
+            std::optional<long long> capture;
+            if (orderKeysAvailable && largeBody && !fromCache) {
+                capture = verifiedCapture(id, ordered.ColumnInt64(2), ordered.ColumnInt64(3));
+                if (capture && !indexedFull)
+                    indexedFull.emplace(db_.Prepare(HistorySelectSql(packed, textPreviewLength, queryPlan.normalizedQuery, body, true) + L"WHERE id=?3"));
+            }
+            auto& row = fromCache ? excerpt : (capture ? *indexedFull : full);
+            if (capture) {
+                row.Bind(4, ordered.ColumnInt(1));
+                row.Bind(5, ordered.ColumnInt64(2));
+                row.Bind(6, *capture);
+                row.Bind(7, ordered.ColumnInt64(3));
+                if (timings_) ++timings_->sparse.verifiedCreatedRows;
+            }
+            row.Bind(1, queryPlan.normalizedQuery);
+            if (!prefix.empty()) row.Bind(2, prefix);
+            else row.Bind(2, nullptr);
+            row.Bind(3, id);
+            if (!row.Step()) throw std::runtime_error("History row missing in pinned snapshot");
+            if (timings_) {
+                const auto now = Clock::now();
+                rowTiming->boundStep += now - segment;
+                segment = now;
+            }
+            if (!fromCache) {
+                page.items.push_back(ReadHistoryItem(row));
+            } else {
+                page.items.push_back(*cached);
+                page.items.back().searchPreview = row.ColumnText(0);
+            }
+            if (timings_) {
+                const auto now = Clock::now();
+                rowTiming->materialize += now - segment;
+                segment = now;
+            }
+            if (!fromCache) remember(page.items.back(), largeBody);
+            row.Reset();
+            if (timings_) {
+                const auto now = Clock::now();
+                rowTiming->cacheReset += now - segment;
+                segment = now;
+            }
+        }
+        if (timings_) {
+            timings_->sparse.orderedIds += Clock::now() - segment;
+            timings_->sparse.pageRows = page.items.size();
+        }
+        return page;
+    }
+    auto select = HistorySelectSql(packed, textPreviewLength, queryPlan.normalizedQuery);
+    auto dataSql = sparsePage ? AppendMatchedRowIds(std::move(select), L"id", matchedIds)
+                              : AppendHistoryFilters(packed, std::move(select), queryPlan, kindFilter, useCjkCandidates);
+    dataSql += L"ORDER BY " + order + L" LIMIT ? OFFSET ?";
+    auto dataStatement = db_.Prepare(dataSql);
+    int dataBindIndex = 1;
+    if (includeSearchPreview) dataStatement.Bind(dataBindIndex++, queryPlan.normalizedQuery);
+    if (!sparsePage) BindHistoryFilters(packed, dataStatement, dataBindIndex, queryPlan, kindFilter, useCjkCandidates);
+    dataStatement.Bind(dataBindIndex++, limit);
+    dataStatement.Bind(dataBindIndex, offset);
+
+    while (dataStatement.Step()) {
+        page.items.push_back(ReadHistoryItem(dataStatement));
+        remember(page.items.back());
+    }
+
+    return page;
+}
+
+std::optional<int> HistoryRepository::FindIndex(
+    const long long id, const std::wstring& query, const std::optional<ItemKind> kindFilter,
+    const HistorySortMode sortMode) const {
+    const auto plan = SearchNormalizer::BuildQueryPlan(query);
+    const auto snapshot = PinPageSnapshot(db_);
+    const bool packed = HasPackedBodies(db_);
+    const bool candidates = CanUseCjkFtsCandidates(plan) &&
+        (kindFilter == ItemKind::Image || !HasBroadFtsMatches(db_, plan, L"history_fts"));
+    const auto conjunction = kindFilter || !plan.normalizedQuery.empty() ? L"AND " : L"WHERE ";
+    if (sortMode != HistorySortMode::ListOrder) {
+        const auto time = TimelineTimeSql(sortMode);
+        auto target = db_.Prepare(AppendHistoryFilters(
+            packed, L"SELECT " + time + L" FROM history_items ", plan, kindFilter, candidates) + conjunction + L"id = ?");
+        int bind = 1;
+        BindHistoryFilters(packed, target, bind, plan, kindFilter, candidates);
+        target.Bind(bind, id);
+        if (!target.Step()) return std::nullopt;
+        auto count = db_.Prepare(AppendHistoryFilters(packed, BaseHistoryCountSql(), plan, kindFilter, candidates) +
+            conjunction + L"(" + time + L", id) > (?, ?)");
+        bind = 1;
+        BindHistoryFilters(packed, count, bind, plan, kindFilter, candidates);
+        count.Bind(bind++, target.ColumnInt64(0));
+        count.Bind(bind, id);
+        if (!count.Step()) return std::nullopt;
+        return count.ColumnInt(0);
+    }
+    auto target = db_.Prepare(AppendHistoryFilters(
+        packed, L"SELECT is_pinned, order_rank, updated_at FROM history_items ", plan, kindFilter, candidates) +
+        conjunction + L"id = ?");
+    int bind = 1;
+    BindHistoryFilters(packed, target, bind, plan, kindFilter, candidates);
+    target.Bind(bind, id);
+    if (!target.Step()) return std::nullopt;
+    auto count = db_.Prepare(AppendHistoryFilters(packed, BaseHistoryCountSql(), plan, kindFilter, candidates) +
+        conjunction + L"(is_pinned, order_rank, updated_at, id) > (?, ?, ?, ?)");
+    bind = 1;
+    BindHistoryFilters(packed, count, bind, plan, kindFilter, candidates);
+    count.Bind(bind++, target.ColumnInt(0));
+    count.Bind(bind++, target.ColumnInt64(1));
+    count.Bind(bind++, target.ColumnInt64(2));
+    count.Bind(bind, id);
+    if (!count.Step()) return std::nullopt;
+    return count.ColumnInt(0);
+}
+
+std::optional<HistoryItem> HistoryRepository::SetPinned(const long long id, const bool pinned, const long long now) {
+    auto statement = db_.Prepare(
+        L"UPDATE history_items "
+        L"SET is_pinned = ?, order_rank = ?, updated_at = ? "
+        L"WHERE id = ?");
+    statement.Bind(1, pinned);
+    statement.Bind(2, now);
+    statement.Bind(3, now);
+    statement.Bind(4, id);
+    statement.Execute();
+
+    return GetById(id);
+}
+
+std::optional<HistoryItem> HistoryRepository::TogglePinned(const long long id, const long long now) {
+    // ReadHistoryItem uses ColumnInt (a 32-bit SQLite conversion), including for non-boolean values.
+    auto statement = db_.Prepare(
+        L"UPDATE history_items SET is_pinned = CASE WHEN (CAST(is_pinned AS INTEGER) & 4294967295) = 0 "
+        L"THEN 1 ELSE 0 END, order_rank = ?, updated_at = ? WHERE id = ?");
+    statement.Bind(1, now);
+    statement.Bind(2, now);
+    statement.Bind(3, id);
+    if (statement.ExecuteChanges() == 0) return std::nullopt;
+    return GetById(id);
+}
+
+void HistoryRepository::TrimToLimit(const unsigned int limit) {
+    if (limit == 0U) {
+        return;
+    }
+
+    // At a steady limit, visit the few oldest rows, not an OFFSET of every retained row.
+    auto statement = db_.Prepare(
+        L"DELETE FROM history_items "
+        L"WHERE id IN ("
+        L"    SELECT id FROM history_items "
+        L"    ORDER BY is_pinned ASC, order_rank ASC, updated_at ASC, id ASC "
+        L"    LIMIT max(0, (SELECT COUNT(*) FROM history_items) - ?)"
+        L")");
+    statement.Bind(1, static_cast<long long>(limit));
+    statement.Execute();
+}
+
+bool HistoryRepository::DeleteById(const long long id) {
+    auto statement = db_.Prepare(L"DELETE FROM history_items WHERE id = ?");
+    statement.Bind(1, id);
+    return statement.ExecuteChanges() > 0;
+}
+
+void HistoryRepository::MoveToTop(const long long id, const long long timestamp) {
+    auto statement = db_.Prepare(
+        L"UPDATE history_items "
+        L"SET paste_count = paste_count + 1, order_rank = ?, updated_at = ? "
+        L"WHERE id = ?");
+    statement.Bind(1, timestamp);
+    statement.Bind(2, timestamp);
+    statement.Bind(3, id);
+    statement.Execute();
+}
+
+void HistoryRepository::IncrementPasteCount(const long long id, const long long timestamp) {
+    auto statement = db_.Prepare(
+        L"UPDATE history_items "
+        L"SET paste_count = paste_count + 1, updated_at = ? "
+        L"WHERE id = ?");
+    statement.Bind(1, timestamp);
+    statement.Bind(2, id);
+    statement.Execute();
+}
+
+std::optional<HistoryItem> HistoryRepository::GetById(const long long id) const {
+    const auto snapshot = PinPageSnapshot(db_);
+    auto statement = db_.Prepare(HistorySelectSql(HasPackedBodies(db_), 0) + L"WHERE id = ?");
+    statement.Bind(1, id);
+    if (!statement.Step()) {
+        return std::nullopt;
+    }
+    return ReadHistoryItem(statement);
+}
+
+}  // namespace winclipboardx

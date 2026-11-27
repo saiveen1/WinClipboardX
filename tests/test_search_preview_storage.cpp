@@ -1,0 +1,589 @@
+#include <doctest/doctest.h>
+
+#include "LegacySchemaFixture.h"
+#include "ReferenceSearchPreview.h"
+#include "storage/Database.h"
+#include "storage/Schema.h"
+#include "storage/HistoryRepository.h"
+#include "storage/FavoritesRepository.h"
+
+#include <string>
+#include <vector>
+
+namespace {
+using namespace winclipboardx;
+
+struct PreviewRepositoryFixture {
+    std::unique_ptr<Database> database = Database::OpenInMemory();
+    HistoryRepository history{*database};
+    FavoritesRepository favorites{*database};
+
+    long long Insert(const std::wstring& text, const std::wstring& id, long long timestamp = 100) {
+        const auto historyId = history.InsertText(text, L"test:" + id, false, timestamp);
+        favorites.InsertText(id, L"Shared heading", L"Original note", text, L"Work", timestamp);
+        return historyId;
+    }
+};
+
+size_t UnicodeLength(const std::wstring& value) {
+    size_t length = 0;
+    for (size_t index = 0; index < value.size(); ++index) {
+        const auto character = static_cast<unsigned int>(value[index]);
+        if (character >= 0xD800 && character <= 0xDBFF) {
+            REQUIRE(index + 1 < value.size());
+            const auto following = static_cast<unsigned int>(value[++index]);
+            REQUIRE(following >= 0xDC00);
+            REQUIRE(following <= 0xDFFF);
+        } else {
+            CHECK_FALSE((character >= 0xDC00 && character <= 0xDFFF));
+        }
+        ++length;
+    }
+    return length;
+}
+
+void CheckContext(const std::wstring& preview, const std::wstring& match,
+                  const bool leadingEllipsis, const bool trailingEllipsis) {
+    REQUIRE_FALSE(preview.empty());
+    CHECK(preview.find(match) != std::wstring::npos);
+    CHECK(UnicodeLength(preview) <= 222);
+    CHECK((preview.front() == L'…') == leadingEllipsis);
+    CHECK((preview.back() == L'…') == trailingEllipsis);
+}
+} // namespace
+
+TEST_CASE("repository search projects deep body context separately from bounded list text and full stored content") {
+    PreviewRepositoryFixture fixture;
+    const std::wstring text = L"Shared heading\n" + std::wstring(12000, L'x') +
+        L"\n附近 糖果 苹果 " + std::wstring(1000, L'z');
+    const auto id = fixture.Insert(text, L"deep-body");
+    const auto history = fixture.history.ListPage(0, 10, L"糖果", std::nullopt, 512);
+    const auto favorites = fixture.favorites.SearchPage(0, 10, L"糖果", L"Work", FavoriteSortMode::RecentUpdated, 512);
+    REQUIRE(history.size() == 1);
+    REQUIRE(favorites.size() == 1);
+    CHECK(history.totalCount == 1);
+    CHECK(favorites.totalCount == 1);
+    CheckContext(history.front().searchPreview, L"糖果 苹果", true, true);
+    CheckContext(favorites.front().searchPreview, L"糖果 苹果", true, true);
+    CHECK(history.front().textContent == text.substr(0, 512));
+    CHECK(favorites.front().textContent == text.substr(0, 512));
+    CHECK(history.front().textContent.find(L"糖果") == std::wstring::npos);
+    CHECK(favorites.front().textContent.find(L"糖果") == std::wstring::npos);
+    const auto storedHistory = fixture.history.GetById(id);
+    const auto storedFavorite = fixture.favorites.GetById(L"deep-body");
+    REQUIRE(storedHistory.has_value());
+    REQUIRE(storedFavorite.has_value());
+    CHECK(storedHistory->textContent == text);
+    CHECK(storedFavorite->textContent == text);
+    CHECK(storedHistory->searchPreview.empty());
+    CHECK(storedFavorite->searchPreview.empty());
+    const auto ordinaryHistory = fixture.history.ListPage(0, 10, L"", std::nullopt, 512);
+    const auto ordinaryFavorites = fixture.favorites.SearchPage(0, 10, L"", L"Work", FavoriteSortMode::RecentUpdated, 512);
+    REQUIRE(ordinaryHistory.size() == 1);
+    REQUIRE(ordinaryFavorites.size() == 1);
+    CHECK(ordinaryHistory.front().searchPreview.empty());
+    CHECK(ordinaryFavorites.front().searchPreview.empty());
+}
+
+TEST_CASE("repository search context handles ASCII case beginning end and supplementary Unicode boundaries") {
+    PreviewRepositoryFixture fixture;
+    std::wstring text;
+    std::wstring query;
+    std::wstring matchedText;
+    bool leadingEllipsis = false;
+    bool trailingEllipsis = false;
+    SUBCASE("near start retains original ASCII case and appends an ellipsis") {
+        text = L"CaNdY start\n" + std::wstring(400, L'x');
+        query = L"CANDY"; matchedText = L"CaNdY";
+        trailingEllipsis = true;
+    }
+    SUBCASE("near end keeps the match and has only a leading ellipsis") {
+        text = L"Shared heading\n" + std::wstring(12000, L'x') + L"\n尾部糖果";
+        query = matchedText = L"糖果";
+        leadingEllipsis = true;
+    }
+    SUBCASE("second line matches without truncation at the newline") {
+        text = L"Heading\n糖果 苹果";
+        query = matchedText = L"糖果";
+    }
+    SUBCASE("emoji before and inside context remain complete UTF16 pairs") {
+        std::wstring emojiRun;
+        for (int index = 0; index < 260; ++index) emojiRun += L"\U0001F36C";
+        text = L"Shared heading\n" + std::wstring(12000, L'x') + emojiRun + L"糖果" + emojiRun;
+        query = matchedText = L"糖果";
+        leadingEllipsis = trailingEllipsis = true;
+    }
+    fixture.Insert(text, L"boundary");
+    const auto history = fixture.history.ListPage(0, 10, query, std::nullopt, 512);
+    const auto favorites = fixture.favorites.SearchPage(0, 10, query, L"", FavoriteSortMode::RecentUpdated, 512);
+    REQUIRE(history.size() == 1);
+    REQUIRE(favorites.size() == 1);
+    CheckContext(history.front().searchPreview, matchedText, leadingEllipsis, trailingEllipsis);
+    CheckContext(favorites.front().searchPreview, matchedText, leadingEllipsis, trailingEllipsis);
+}
+
+TEST_CASE("repository snippet parameters treat SQL quotes as literal query data") {
+    PreviewRepositoryFixture fixture;
+    const std::wstring query = L"' OR 1=1 --";
+    const std::wstring text = L"Shared heading\n" + std::wstring(12000, L'x') + L" literal " + query + L" end";
+    const auto matchingId = fixture.Insert(text, L"quoted");
+    fixture.Insert(L"unrelated ordinary paragraph", L"unrelated", 200);
+    const auto history = fixture.history.ListPage(0, 10, query, std::nullopt, 512);
+    const auto favorites = fixture.favorites.SearchPage(0, 10, query, L"", FavoriteSortMode::RecentUpdated, 512);
+    REQUIRE(history.size() == 1);
+    REQUIRE(favorites.size() == 1);
+    CHECK(history.front().id == matchingId);
+    CHECK(favorites.front().id == L"quoted");
+    CheckContext(history.front().searchPreview, query, true, false);
+    CheckContext(favorites.front().searchPreview, query, true, false);
+    CHECK(fixture.history.ListPage(0, 10, L"").totalCount == 2);
+    CHECK(fixture.favorites.SearchPage(0, 10, L"").totalCount == 2);
+}
+
+TEST_CASE("px1593 bounded large body projection agrees with SQLite at hit and paging boundaries") {
+    auto db = Database::OpenInMemory({DatabaseOpenMode::ReadWriteCreate, false});
+    std::wstring encoding;
+    SUBCASE("UTF-8") { db->Execute("PRAGMA encoding='UTF-8'"); encoding = L"UTF-8"; }
+    SUBCASE("UTF-16le") { db->Execute("PRAGMA encoding='UTF-16le'"); encoding = L"UTF-16le"; }
+    SUBCASE("UTF-16be") { db->Execute("PRAGMA encoding='UTF-16be'"); encoding = L"UTF-16be"; }
+    test::CreateLegacyV5Fixture(*db);
+    auto actual = db->Prepare(L"PRAGMA encoding");
+    REQUIRE(actual.Step());
+    REQUIRE(actual.ColumnText(0) == encoding);
+    HistoryRepository history(*db);
+    // Keep an FTS-only match too: a missing body literal must still try the legacy path fields.
+    auto insert = db->Prepare(L"INSERT INTO history_items(item_kind,text_content,image_rel_path,dedup_key,search_terms,"
+        L"order_rank,created_at,updated_at) VALUES('text',?,'legacy/Needle.png','key','needle',1,1,1)");
+    const std::wstring tail(70000, L'z');
+    for (const auto& body : std::vector<std::wstring>{L"😀NeEdLe" + tail, std::wstring(65535,L'x') + L"😀Needle" + tail,
+            std::wstring(65300,L'x') + L"Needle" + tail, tail, std::wstring(L"x\0Needle",8) + tail}) {
+        insert.Bind(1, body); insert.Execute(); insert.Reset();
+    }
+    CHECK_FALSE(db->TryHistoryProjectionPrefix(1, 512, L"needle", encoding).empty());
+    for (int i = 2; i <= 5; ++i) CHECK(db->TryHistoryProjectionPrefix(i, 512, L"needle", encoding).empty());
+    db->Execute("UPDATE history_items SET text_content=CAST(text_content AS BLOB) WHERE id=4");
+    for (int offset : {0, 2, 4}) {
+        const auto page = history.ListPage(offset, 2, L"needle", {}, 512);
+        auto expected = db->Prepare(L"SELECT id,substr(text_content,1,512)," +
+            test::ReferenceSearchPreviewSql({L"text_content", L"image_rel_path", L"thumb_rel_path"}) +
+            L" FROM history_items ORDER BY id DESC LIMIT 2 OFFSET ?2");
+        expected.Bind(1, std::wstring(L"needle")); expected.Bind(2, offset);
+        CHECK(page.totalCount == 5);
+        size_t i = 0;
+        while (expected.Step()) {
+            REQUIRE(i < page.size());
+            CHECK(page[i].id == expected.ColumnInt64(0));
+            CHECK(page[i].textContent == expected.ColumnText(1));
+            CHECK(page[i].searchPreview == expected.ColumnText(2));
+            ++i;
+        }
+        CHECK(i == page.size());
+    }
+}
+
+TEST_CASE("px1593 clipped metadata follows the snapshot while excerpts follow the query") {
+    auto db = Database::OpenInMemory();
+    HistoryRepository history(*db);
+    const auto id = history.InsertText(L"FIRST" + std::wstring(1500, L'x') + L"SECOND" + std::wstring(70000,L'y'), L"", false, 10);
+    const auto read = [&](const wchar_t* q, int length = 512) {
+        auto page = history.ListPage(0, 1, q, {}, length);
+        REQUIRE(page.totalCount == 1);
+        REQUIRE(page.size() == 1);
+        REQUIRE(page[0].id == id);
+        return page[0];
+    };
+    CHECK(read(L"").searchPreview.empty());
+    CHECK(read(L"first").searchPreview.find(L"FIRST") == 0);
+    CHECK(read(L"second").searchPreview.find(L"SECOND") != std::wstring::npos);
+    auto writer = db->Clone();
+    writer->Execute("UPDATE history_items SET source_app='external',paste_count=7");
+    CHECK(read(L"second").pasteCount == 7);
+    CHECK(read(L"first").sourceApp == L"external");
+    db->Execute("BEGIN");
+    db->Execute("UPDATE history_items SET source_app='temporary',paste_count=9");
+    CHECK(read(L"first").sourceApp == L"temporary");
+    db->Execute("ROLLBACK");
+    CHECK(read(L"second").pasteCount == 7);
+    CHECK(read(L"second", 32).textContent.size() == 32);
+    db->SetCancellationCheck([] { return true; });
+    CHECK_THROWS(history.ListPage(0, 1, L"second", {}, 32));
+    db->SetCancellationCheck({});
+    CHECK(read(L"second", 32).sourceApp == L"external");
+}
+
+TEST_CASE("history projections preserve every field and stable order across search paths and writes") {
+    PreviewRepositoryFixture fixture;
+    auto& db = *fixture.database;
+    const std::vector<std::wstring> bodies{
+        L"broadtoken " + std::wstring(500, L'界') + L"😀" + std::wstring(66000, L'x') + L" Needle 末尾",
+        L"Broadtoken Needle 😀 第二 " + std::wstring(70000, L'y'),
+        L"broadtoken 😀 第三 " + std::wstring(1500, L'z') + L" NEEDLE 尾 " + std::wstring(70000, L'q'),
+        L"broadtoken needle 短文本"};
+    auto insert = db.Prepare(L"INSERT INTO history_items(id,item_kind,text_content,image_rel_path,thumb_rel_path,"
+        L"legacy_content_type,source_app,dedup_key,search_terms,is_pinned,paste_count,order_rank,created_at,updated_at,"
+        L"imported_legacy_id,imported_legacy_uuid) VALUES(?1,'text',?2,"
+        L"'images/Broadtoken-Needle-' || ?1,'thumb/' || ?1,'legacy/' || ?1,'source/' || ?1,"
+        L"CASE WHEN ?1=101 THEN ?2 ELSE 'key-' || ?1 END,'broadtoken needle',"
+        L"CASE WHEN ?1=101 THEN 0 ELSE 1 END,10+?1,"
+        L"CASE WHEN ?1=101 THEN 900 WHEN ?1=104 THEN 41 ELSE 42 END,1700000000000+?1,"
+        L"CASE WHEN ?1=101 THEN 9999 WHEN ?1=102 THEN 299 WHEN ?1=103 THEN 300 ELSE 999 END,"
+        L"CASE WHEN ?1=101 THEN NULL WHEN ?1=102 THEN 0 ELSE 70000+?1 END,'uuid-' || ?1)");
+    for (int index = 0; index < static_cast<int>(bodies.size()); ++index) {
+        insert.Bind(1, 101 + index);
+        insert.Bind(2, bodies[index]);
+        insert.Execute();
+        insert.Reset();
+    }
+    db.Execute("INSERT INTO history_items(id,item_kind,image_rel_path,thumb_rel_path,legacy_content_type,source_app,"
+        "dedup_key,search_terms,is_pinned,paste_count,order_rank,created_at,updated_at,imported_legacy_id,imported_legacy_uuid) "
+        "VALUES(105,'image','images/Broadtoken-Needle.png','thumb/image.png','legacy/image','image-source',"
+        "'image-key','',1,17,42,1700000000105,300,77105,'uuid-image')");
+    // Exactly 513 broad matches cross the existing sparse-page boundary, with only three large bodies.
+    db.Execute("WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<508) "
+        "INSERT INTO history_items(id,item_kind,text_content,dedup_key,search_terms,order_rank,created_at,updated_at) "
+        "SELECT 1000+x,'text','broadtoken filler ' || x,'filler-' || x,'broadtoken',-x,1,1 FROM n");
+
+    const auto checkPage = [&](const std::wstring& query, int offset, int limit, int length,
+                               int total, const std::vector<long long>& ids) {
+        INFO("offset=" << offset << " projection=" << length << " total=" << total);
+        const auto text = length > 0
+            ? L"substr(COALESCE(text_content,''),1," + std::to_wstring(length) + L")"
+            : std::wstring(L"COALESCE(text_content,'')");
+        const auto snippet = query.empty() ? std::wstring(L"''")
+            : test::ReferenceSearchPreviewSql({L"text_content", L"image_rel_path", L"thumb_rel_path"});
+        auto sql = L"SELECT id, item_kind, " + text +
+            L", COALESCE(image_rel_path,''), COALESCE(thumb_rel_path,''), COALESCE(legacy_content_type,''), "
+            L"COALESCE(source_app,''), " + std::wstring(length > 0 ? L"''" : L"COALESCE(dedup_key,'')") +
+            L", is_pinned, paste_count, order_rank, created_at, updated_at, imported_legacy_id, "
+            L"COALESCE(imported_legacy_uuid,''), " + snippet + L", count(*) OVER () FROM history_items ";
+        if (!query.empty()) {
+            sql += L"WHERE (item_kind='text' AND (text_content LIKE ?2 OR id IN "
+                L"(SELECT rowid FROM history_fts WHERE history_fts MATCH ?3))) "
+                L"OR image_rel_path LIKE ?2 OR thumb_rel_path LIKE ?2 ";
+        }
+        sql += L"ORDER BY is_pinned DESC, order_rank DESC, updated_at DESC, id DESC LIMIT ?4 OFFSET ?5";
+        auto reference = db.Prepare(sql);
+        if (!query.empty()) {
+            reference.Bind(1, query);
+            reference.Bind(2, L"%" + query + L"%");
+            reference.Bind(3, query + L"*");
+        }
+        reference.Bind(4, limit);
+        reference.Bind(5, offset);
+        const auto page = fixture.history.ListPage(offset, limit, query, std::nullopt, length);
+        CHECK(page.totalCount == total);
+        REQUIRE(page.size() == ids.size());
+        for (size_t index = 0; index < page.size(); ++index) {
+            INFO("row=" << index);
+            REQUIRE(reference.Step());
+            CHECK(reference.ColumnInt(16) == total);
+            CHECK(page[index].id == ids[index]);
+            CHECK(test::HistoryProjectionMatches(reference, page[index]));
+        }
+        CHECK_FALSE(reference.Step());
+        return page;
+    };
+
+    const auto first = checkPage(L"needle", 0, 3, 512, 5, {105, 103, 102});
+    const auto next = checkPage(L"needle", 3, 3, 512, 5, {104, 101});
+    CHECK(first[0].kind == ItemKind::Image);
+    CHECK(first[1].importedLegacyId == 70103);
+    CHECK_FALSE(first[2].importedLegacyId.has_value()); // stored zero
+    CHECK_FALSE(next[1].importedLegacyId.has_value());  // stored NULL
+    CHECK(next[1].dedupKey.empty());
+    CHECK(next[1].textContent == bodies[0].substr(0, 513)); // 512 SQLite scalars include the emoji pair
+    checkPage(L"needle", 0, 5, 512, 5, {105, 103, 102, 104, 101}); // warm sparse page
+    checkPage(L"broadtoken", 0, 5, 512, 513, {105, 103, 102, 104, 101});
+    checkPage(L"broadtoken", 2, 3, 512, 513, {102, 104, 101});
+    checkPage(L"", 0, 5, 512, 513, {105, 103, 102, 104, 101});
+    checkPage(L"needle", 0, 5, 512, 5, {105, 103, 102, 104, 101}); // revisit
+
+    auto writer = db.Clone();
+    REQUIRE(writer);
+    writer->Execute("UPDATE history_items SET text_content='writer Broadtoken Needle ' || text_content, "
+        "image_rel_path='writer/Broadtoken-Needle.png', thumb_rel_path='writer/thumb.png', "
+        "legacy_content_type='writer-legacy', source_app='writer-source', dedup_key='writer-key', "
+        "is_pinned=0, paste_count=77, order_rank=9999, created_at=1700000099999, updated_at=7777, "
+        "imported_legacy_id=NULL, imported_legacy_uuid='writer-uuid' WHERE id=103");
+    const auto changed = checkPage(L"needle", 0, 5, 512, 5, {105, 102, 104, 103, 101});
+    CHECK(changed[3].sourceApp == L"writer-source");
+    CHECK(changed[3].pasteCount == 77);
+    CHECK_FALSE(changed[3].importedLegacyId.has_value());
+    CHECK(changed[3].textContent.find(L"writer Broadtoken Needle ") == 0);
+    checkPage(L"broadtoken", 0, 5, 512, 513, {105, 102, 104, 103, 101});
+    checkPage(L"needle", 0, 5, 512, 5, {105, 102, 104, 103, 101});
+
+    const auto full = checkPage(L"needle", 0, 5, 0, 5, {105, 102, 104, 103, 101});
+    CHECK(full[4].textContent == bodies[0]);
+    CHECK(full[4].dedupKey == bodies[0]);
+    CHECK(full[3].dedupKey == L"writer-key");
+    checkPage(L"needle", 0, 5, -1, 5, {105, 102, 104, 103, 101});
+}
+
+TEST_CASE("large projected rows survive ordinary prefetch within a bounded protected share") {
+    auto db = Database::OpenInMemory();
+    db->Execute("WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<17) "
+        "INSERT INTO history_items(id,item_kind,text_content,dedup_key,search_terms,is_pinned,order_rank,created_at,updated_at) "
+        "SELECT x,'text','marble orbit '||printf('%070000d',x),'k','marble orbit',1,x,x,x FROM n");
+    db->Execute("WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<80) "
+        "INSERT INTO history_items(item_kind,text_content,dedup_key,search_terms,order_rank,created_at,updated_at) "
+        "SELECT 'text','filler '||printf('%0600d',x),'k','filler',x,x,x FROM n");
+    HistoryPageTimings timing;
+    HistoryRepository history(*db, &timing);
+    SUBCASE("first classified on a miss") {}
+    SUBCASE("first classified after an unfiltered page") {
+        REQUIRE(history.ListPage(0, 17, L"", {}, 512).size() == 17);
+    }
+    REQUIRE(history.ListPage(0, 17, L"marble", {}, 512).size() == 17);
+    REQUIRE(timing.sparse.fullLarge.rows + timing.sparse.cachedLarge.rows == 17);
+    REQUIRE(history.ListPage(0, 80, L"filler", {}, 512).size() == 80);
+    // At saturation the last 48 ordinary rows fit alongside the 16 protected rows.
+    REQUIRE(history.ListPage(32, 1, L"filler", {}, 512).size() == 1);
+    CHECK(timing.sparse.cachedOther.rows == 1);
+    REQUIRE(history.ListPage(31, 1, L"filler", {}, 512).size() == 1);
+    CHECK(timing.sparse.fullOther.rows == 1);
+    const auto touched = history.ListPage(1, 1, L"orbit", {}, 512);
+    REQUIRE(touched.size() == 1);
+    CHECK(touched.front().id == 16);
+    CHECK(timing.sparse.cachedLarge.rows == 1); // Refresh the oldest protected row.
+
+    // ID 1 was admitted last; the oldest of 17 must eventually yield to the 16-row share.
+    const auto kept = history.ListPage(16, 1, L"orbit", {}, 512);
+    REQUIRE(kept.size() == 1);
+    CHECK(kept.front().id == 1);
+    CHECK(kept.front().searchPreview.find(L"orbit") != std::wstring::npos);
+    CHECK(timing.sparse.cachedLarge.rows == 1);
+    const auto evicted = history.ListPage(0, 1, L"orbit", {}, 512);
+    REQUIRE(evicted.size() == 1);
+    CHECK(evicted.front().id == 17);
+    CHECK(timing.sparse.fullLarge.rows == 1);
+    REQUIRE(history.ListPage(0, 80, L"filler", {}, 512).size() == 80);
+    REQUIRE(history.ListPage(1, 1, L"orbit", {}, 512).size() == 1);
+    CHECK(timing.sparse.cachedLarge.rows == 1); // The refreshed ID 16 outlived the promotion of ID 17.
+
+    auto writer = db->Clone();
+    writer->Execute("UPDATE history_items SET source_app='changed',paste_count=9 WHERE id=1");
+    const auto fresh = history.ListPage(16, 1, L"orbit", {}, 512);
+    REQUIRE(fresh.size() == 1);
+    CHECK(fresh.front().sourceApp == L"changed");
+    CHECK(fresh.front().pasteCount == 9);
+    CHECK(timing.sparse.fullLarge.rows == 1);
+}
+
+TEST_CASE("cold sparse history projections verify created values without changing ordered metadata") {
+    auto db = Database::OpenInMemory({DatabaseOpenMode::ReadWriteCreate, false});
+    db->Execute("PRAGMA encoding='UTF-8'");
+    EnsureSchema(*db);
+    db->Execute(
+        "WITH cases(id,pinned,rank_value,created,updated) AS (VALUES "
+        "(101,1,800,1700000000123,1700000000123)," // updated key
+        "(102,1,1700000000456,1700000000456,42)," // rank key
+        "(103,1,700,1700000000,1700000000000),"
+        "(104,1,700,1700000000000,1700000000000),"
+        "(105,1,600,1700000000.125,1700000000125),"
+        "(106,1,600,1700000000789,4500),"
+        "(107,1,400,1700000000881,1700000000123),"
+        "(108,0,300,1000000000,1000000000000),"
+        "(109,0,300,1000000000000,1000000000000),"
+        "(110,0,200,9999999999,9999999999000),"
+        "(111,0,200,9999999999000,9999999999000),"
+        "(112,0,100,999999999000,999999999000),"
+        "(113,0,20000000000000,10000000000000,10000000000000),"
+        "(114,0,50,1700000000999,1700000000999)) "
+        "INSERT INTO history_items(id,item_kind,text_content,image_rel_path,thumb_rel_path,"
+        "legacy_content_type,source_app,dedup_key,search_terms,is_pinned,paste_count,order_rank,"
+        "created_at,updated_at,imported_legacy_id,imported_legacy_uuid) "
+        "SELECT id,'text',CASE WHEN id=101 THEN printf('%070000d',id) || ' coldneedle' "
+        "WHEN id=114 THEN 'coldneedle ' || printf('%065525d',id) "
+        "ELSE 'coldneedle ' || printf('%070000d',id) END,"
+        "'images/' || id,'thumb/' || id,'legacy/' || id,'source/' || id,'key/' || id,"
+        "'coldneedle',pinned,id-90,rank_value,created,updated,80000+id,'uuid/' || id FROM cases");
+
+    struct ExpectedRow { const char* scenario; long long id, created; bool verified; };
+    const std::vector<ExpectedRow> expected{
+        {"rank key", 102, 1700000000456LL, true},
+        {"updated key, deep match", 101, 1700000000123LL, true},
+        {"ambiguous milliseconds", 104, 1700000000000LL, false},
+        {"ambiguous seconds", 103, 1700000000LL, false},
+        {"fractional seconds", 105, 1700000000LL, false},
+        {"no matching candidate", 106, 1700000000789LL, false},
+        {"candidate belongs to another ID", 107, 1700000000881LL, false},
+        {"above ambiguous range", 113, 10000000000000LL, true},
+        {"lower boundary milliseconds", 109, 1000000000000LL, false},
+        {"lower boundary seconds", 108, 1000000000LL, false},
+        {"upper boundary milliseconds", 111, 9999999999000LL, false},
+        {"upper boundary seconds", 110, 9999999999LL, false},
+        {"below ambiguous range", 112, 999999999000LL, true},
+        {"exactly 64 KiB", 114, 1700000000999LL, false},
+    };
+
+    {
+        auto plan = db->Prepare(L"EXPLAIN QUERY PLAN SELECT id,is_pinned,order_rank,updated_at FROM history_items "
+            L"WHERE +id IN (101,102,103,104,105,106,107,108,109,110,111,112,113,114) "
+            L"ORDER BY is_pinned DESC,order_rank DESC,updated_at DESC,id DESC LIMIT 1");
+        bool orderedScan = false;
+        while (plan.Step()) {
+            const auto detail = plan.ColumnText(3);
+            orderedScan |= detail.find(L"SCAN") != detail.npos && detail.find(L"idx_history_items_order") != detail.npos;
+        }
+        CHECK(orderedScan);
+    }
+    {
+        auto size = db->Prepare(L"SELECT length(CAST(text_content AS BLOB)) FROM history_items WHERE id=114");
+        REQUIRE(size.Step());
+        CHECK(size.ColumnInt(0) == 64 * 1024);
+    }
+    {
+        auto fractional = db->Prepare(L"SELECT typeof(created_at), "
+            L"(CASE WHEN created_at BETWEEN 1000000000 AND 9999999999 THEN created_at*1000 ELSE created_at END) = updated_at, "
+            L"CAST((CASE WHEN created_at BETWEEN 1000000000 AND 9999999999 THEN created_at*1000 ELSE created_at END) AS INTEGER) "
+            L"FROM history_items WHERE id=105");
+        REQUIRE(fractional.Step());
+        CHECK(fractional.ColumnText(0) == L"real");
+        CHECK(fractional.ColumnInt(1) == 1);
+        CHECK(fractional.ColumnInt64(2) == 1700000000125LL);
+    }
+    {
+        auto collisions = db->Prepare(L"SELECT count(*) FROM history_items a JOIN history_items b ON b.id=a.id+1 "
+            L"WHERE a.id IN (103,108,110) AND typeof(a.created_at)='integer' AND typeof(b.created_at)='integer' "
+            L"AND a.created_at<>b.created_at AND "
+            L"(CASE WHEN a.created_at BETWEEN 1000000000 AND 9999999999 THEN a.created_at*1000 ELSE a.created_at END)="
+            L"(CASE WHEN b.created_at BETWEEN 1000000000 AND 9999999999 THEN b.created_at*1000 ELSE b.created_at END) "
+            L"AND a.updated_at=b.updated_at");
+        REQUIRE(collisions.Step());
+        CHECK(collisions.ColumnInt(0) == 3);
+        auto otherId = db->Prepare(L"SELECT h.updated_at=o.created_at AND h.created_at<>o.created_at "
+            L"FROM history_items h JOIN history_items o ON o.id=101 WHERE h.id=107");
+        REQUIRE(otherId.Step());
+        CHECK(otherId.ColumnInt(0) == 1);
+    }
+
+    const auto checkRow = [&](int offset, const ExpectedRow& row, bool indexPresent) {
+        INFO("scenario=" << row.scenario << " offset=" << offset << " index=" << indexPresent);
+        HistoryPageTimings timing;
+        HistoryRepository history(*db, &timing); // Each target is an uncached page.
+        const auto page = history.ListPage(offset, 1, L"coldneedle", std::nullopt, 512, HistorySortMode::ListOrder);
+        CHECK(page.totalCount == static_cast<int>(expected.size()));
+        REQUIRE(page.size() == 1);
+        CHECK(timing.sparse.measured);
+        CHECK_FALSE(timing.sparse.filteredOrder);
+        CHECK(timing.sparse.pageRows == 1);
+        CHECK(timing.sparse.fullLarge.rows == static_cast<size_t>(row.id != 114));
+        CHECK(timing.sparse.fullOther.rows == static_cast<size_t>(row.id == 114));
+        CHECK(timing.sparse.cachedLarge.rows == 0);
+        CHECK(timing.sparse.verifiedCreatedRows == static_cast<size_t>(indexPresent && row.verified));
+        CHECK(page.front().id == row.id);
+        CHECK(page.front().createdAt == row.created);
+        CHECK(page.front().pasteCount == row.id - 90);
+        CHECK(page.front().legacyContentType == L"legacy/" + std::to_wstring(row.id));
+        CHECK(page.front().sourceApp == L"source/" + std::to_wstring(row.id));
+        REQUIRE(page.front().importedLegacyId.has_value());
+        CHECK(*page.front().importedLegacyId == 80000 + row.id);
+        CHECK(page.front().importedLegacyUuid == L"uuid/" + std::to_wstring(row.id));
+
+        auto reference = db->Prepare(L"SELECT id,item_kind,substr(COALESCE(text_content,''),1,512), "
+            L"COALESCE(image_rel_path,''),COALESCE(thumb_rel_path,''),COALESCE(legacy_content_type,''), "
+            L"COALESCE(source_app,''),'',is_pinned,paste_count,order_rank,created_at,updated_at, "
+            L"imported_legacy_id,COALESCE(imported_legacy_uuid,''), " +
+            test::ReferenceSearchPreviewSql({L"text_content", L"image_rel_path", L"thumb_rel_path"}) +
+            L" FROM history_items WHERE item_kind='text' AND text_content LIKE ?2 "
+            L"ORDER BY is_pinned DESC,order_rank DESC,updated_at DESC,id DESC LIMIT 1 OFFSET ?3");
+        reference.Bind(1, std::wstring(L"coldneedle"));
+        reference.Bind(2, std::wstring(L"%coldneedle%"));
+        reference.Bind(3, offset);
+        REQUIRE(reference.Step());
+        CHECK(test::HistoryProjectionMatches(reference, page.front()));
+        CHECK_FALSE(reference.Step());
+    };
+    for (size_t offset = 0; offset < expected.size(); ++offset)
+        checkRow(static_cast<int>(offset), expected[offset], true);
+
+    {
+        HistoryPageTimings timing;
+        HistoryRepository history(*db, &timing);
+        const auto page = history.ListPage(0, 4, L"coldneedle", std::nullopt, 512);
+        REQUIRE(page.size() == 4);
+        CHECK(timing.sparse.fullLarge.rows == 4);
+        CHECK(timing.sparse.verifiedCreatedRows == 2);
+        for (size_t i = 0; i < page.size(); ++i) CHECK(page[i].id == expected[i].id);
+        const auto cached = history.ListPage(1, 1, L"coldneedle", std::nullopt, 512);
+        REQUIRE(cached.size() == 1);
+        CHECK(cached.front().id == expected[1].id);
+        CHECK(cached.front().createdAt == expected[1].created);
+        CHECK(timing.sparse.cachedLarge.rows == 1);
+        CHECK(timing.sparse.verifiedCreatedRows == 0);
+    }
+    {
+        HistoryPageTimings timing;
+        HistoryRepository history(*db, &timing);
+        const auto page = history.ListPage(0, static_cast<int>(expected.size()), L"coldneedle", std::nullopt, 512);
+        REQUIRE(page.size() == expected.size());
+        CHECK(timing.sparse.measured);
+        CHECK(timing.sparse.fullLarge.rows == expected.size() - 1);
+        CHECK(timing.sparse.verifiedCreatedRows == 0); // No ordered cursor keys when matches equal the limit.
+    }
+    {
+        HistoryPageTimings timing;
+        HistoryRepository history(*db, &timing);
+        const auto page = history.ListPage(0, 1, L"coldneedle", std::nullopt, 512, HistorySortMode::FirstCaptured);
+        REQUIRE(page.size() == 1);
+        CHECK(page.front().id == 113);
+        CHECK(page.front().createdAt == 10000000000000LL);
+        CHECK(timing.sparse.fullLarge.rows == 1);
+        CHECK(timing.sparse.verifiedCreatedRows == 0);
+    }
+
+    db->Execute("DROP INDEX idx_history_first_captured");
+    checkRow(0, expected[0], false);
+    checkRow(1, expected[1], false);
+}
+
+TEST_CASE("medium filtered history pages verify large created values without changing SQL projections") {
+    auto db = Database::OpenInMemory({DatabaseOpenMode::ReadWriteCreate, false});
+    db->Execute("PRAGMA encoding='UTF-8'");
+    EnsureSchema(*db);
+    db->Execute("WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<513) "
+        "INSERT INTO history_items(id,item_kind,text_content,image_rel_path,thumb_rel_path,legacy_content_type,"
+        "source_app,dedup_key,search_terms,is_pinned,paste_count,order_rank,created_at,updated_at,"
+        "imported_legacy_id,imported_legacy_uuid) "
+        "SELECT x,'text',CASE WHEN x IN (1,2) THEN 'mediumneedle ' || printf('%070000d',x) "
+        "ELSE 'mediumneedle filler' END,'image/'||x,'thumb/'||x,'legacy/'||x,'source/'||x,"
+        "'key/'||x,'mediumneedle',CASE WHEN x IN (1,2) THEN 1 ELSE 0 END,x,"
+        "CASE x WHEN 1 THEN 1700000000456 WHEN 2 THEN 700 ELSE -x END,"
+        "CASE x WHEN 1 THEN 1700000000456 WHEN 2 THEN 1700000000 ELSE x END,"
+        "CASE x WHEN 1 THEN 42 WHEN 2 THEN 1700000000000 ELSE x END,80000+x,'uuid/'||x FROM n");
+    auto sizes = db->Prepare(L"SELECT count(*) FROM history_items WHERE id IN (1,2) "
+        L"AND length(CAST(text_content AS BLOB))>65536");
+    REQUIRE(sizes.Step());
+    REQUIRE(sizes.ColumnInt(0) == 2);
+
+    HistoryPageTimings timing;
+    HistoryRepository history(*db, &timing);
+    const auto page = history.ListPage(0, 3, L"mediumneedle", std::nullopt, 512, HistorySortMode::ListOrder);
+    REQUIRE(page.totalCount == 513);
+    REQUIRE(page.size() == 3);
+    CHECK(timing.sparse.measured);
+    CHECK(timing.sparse.filteredOrder);
+    CHECK(timing.sparse.fullLarge.rows == 2);
+    CHECK(timing.sparse.verifiedCreatedRows == 1); // Rank proves ID 1; ID 2's seconds key is ambiguous.
+    CHECK(page[0].id == 1);
+    CHECK(page[1].id == 2);
+    CHECK(page[2].id == 3);
+    CHECK(page[0].createdAt == 1700000000456LL);
+    CHECK(page[1].createdAt == 1700000000LL);
+
+    auto reference = db->Prepare(L"SELECT id,item_kind,substr(COALESCE(text_content,''),1,512), "
+        L"COALESCE(image_rel_path,''),COALESCE(thumb_rel_path,''),COALESCE(legacy_content_type,''), "
+        L"COALESCE(source_app,''),'',is_pinned,paste_count,order_rank,created_at,updated_at, "
+        L"imported_legacy_id,COALESCE(imported_legacy_uuid,''), " +
+        test::ReferenceSearchPreviewSql({L"text_content", L"image_rel_path", L"thumb_rel_path"}) +
+        L" FROM history_items WHERE item_kind='text' AND text_content LIKE ?2 "
+        L"ORDER BY is_pinned DESC,order_rank DESC,updated_at DESC,id DESC LIMIT 3");
+    reference.Bind(1, std::wstring(L"mediumneedle"));
+    reference.Bind(2, std::wstring(L"%mediumneedle%"));
+    for (const auto& row : page) {
+        REQUIRE(reference.Step());
+        CHECK(test::HistoryProjectionMatches(reference, row));
+    }
+    CHECK_FALSE(reference.Step());
+}

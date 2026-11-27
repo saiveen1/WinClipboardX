@@ -1,0 +1,70 @@
+#include <doctest/doctest.h>
+
+#include "core/ContentFingerprint.h"
+
+#include <set>
+#include <string>
+#include <vector>
+
+using winclipboardx::ContentFingerprint;
+
+TEST_CASE("content SHA256 matches standard byte test vectors and padding boundaries") {
+    CHECK(ContentFingerprint::Sha256("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    CHECK(ContentFingerprint::Sha256("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    CHECK(ContentFingerprint::Sha256("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq") ==
+        "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
+    CHECK(ContentFingerprint::Sha256(std::string(1000000, 'a')) ==
+        "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
+}
+
+TEST_CASE("text fingerprints use exact UTF8 for CJK and supplementary Unicode") {
+    const auto expected = [](const std::string& utf8) {
+        const auto hash = ContentFingerprint::Sha256(utf8);
+        return L"text:sha256:" + std::wstring(hash.begin(), hash.end());
+    };
+    CHECK(ContentFingerprint::ForText(L"") == expected(""));
+    CHECK(ContentFingerprint::ForText(L"abc") == expected("abc"));
+    CHECK(ContentFingerprint::ForText(L"糖果") == expected("\xe7\xb3\x96\xe6\x9e\x9c"));
+    CHECK(ContentFingerprint::ForText(L"\U0001f600\U00020bb7") == expected("\xf0\x9f\x98\x80\xf0\xa0\xae\xb7"));
+    CHECK(ContentFingerprint::ForText(std::wstring(L"a\0b", 3)) == expected(std::string("a\0b", 3)));
+}
+
+TEST_CASE("text fingerprints never normalize distinct case whitespace or Unicode forms") {
+    const std::vector<std::wstring> distinct{
+        L"abc", L"ABC", L" abc", L"abc ", L"a bc", L"a  bc", L"a\tbc",
+        L"a\nbc", L"a\r\nbc", L"a\rbc", L"ａｂｃ", L"a\u3000bc", L"é", L"e\u0301",
+        std::wstring(L"abc\0", 4), L"", L"\ufffd",
+        std::wstring(1, static_cast<wchar_t>(0xd800)),
+        std::wstring(1, static_cast<wchar_t>(0xd801)),
+        std::wstring(1, static_cast<wchar_t>(0xdc00)),
+    };
+    std::set<std::wstring> keys;
+    for (const auto& text : distinct) {
+        const auto key = ContentFingerprint::ForText(text);
+        CHECK(key.size() == 76);
+        CHECK(key == ContentFingerprint::ForText(text));
+        CHECK(keys.insert(key).second);
+    }
+}
+
+TEST_CASE("large text fingerprints are bounded and include differences past the list preview") {
+    auto first = std::wstring(1024 * 1024, L'糖');
+    auto second = first;
+    second.back() = L'果';
+    CHECK(ContentFingerprint::ForText(first).size() == 76);
+    CHECK(ContentFingerprint::ForText(first) != ContentFingerprint::ForText(second));
+}
+
+TEST_CASE("streamed fingerprints match across UTF8 chunk and surrogate boundaries") {
+    for (const size_t boundary : {4092, 4093, 4094, 4095, 4096, 8193}) {
+        const std::wstring prefix(boundary, L'a');
+        const std::string raw(boundary, 'a');
+        std::wstring text = prefix + L"\U0001f600中";
+        text.push_back(0xd800);
+        text.push_back(L'\0');
+        text.push_back(0xdc00);
+        const auto digest = ContentFingerprint::Sha256(raw + "\xf0\x9f\x98\x80\xe4\xb8\xad\xed\xa0\x80" +
+            std::string(1, '\0') + "\xed\xb0\x80");
+        CHECK(ContentFingerprint::ForText(text) == L"text:sha256:" + std::wstring(digest.begin(), digest.end()));
+    }
+}

@@ -1,0 +1,13 @@
+WinClipboardX 0.4.1 / Windows x64
+
+首次运行前
+本版直接交付 WinClipboardX.exe，无需解压或旁置 DLL。启动后仍使用已配置的数据目录；首次可写打开旧库时会升级至格式 7。
+
+升级与回退
+1. 在旧版中使用数据库导出功能，把升级前的数据库保存到私有位置；确认导出成功。若需回退整个数据目录，也请保留匹配的设置、图片和缩略图。不要在程序运行期间用资源管理器单独复制数据库或 WAL。
+2. 正常退出使用同一数据目录的所有旧实例，保留旧程序并预留事务和整理所需的磁盘空间，然后运行新 EXE。
+3. 格式迁移在同一 SQLite 事务内完成。失败时不要删除数据库、WAL 或 SHM，也不要手改 user_version。已提交的新格式不能靠换回旧 EXE 降级。若要回退，请先正常退出新版，再从升级前的备份恢复到独立目录并用对应旧版打开；升级后新增的记录不在这份备份中。
+
+格式 7 将原有收藏行号固定为整数主键，保留历史、收藏和关联的全文索引。即使旧行号有间断，也可以安全整理压缩后空闲的数据库页。空间回收以关闭数据库后的主文件及边车文件总大小为准，不包括单独保留的回退备份。
+
+Run WinClipboardX.exe directly; zstd is built in. Before opening an existing store, export a private backup, keep matching settings and media, close all instances and leave room for compaction. Format 7 preserves sparse favorite row IDs when reclaiming space. To roll back, close the app and restore the matching old program and its backup; don't edit user_version or delete SQLite sidecars.

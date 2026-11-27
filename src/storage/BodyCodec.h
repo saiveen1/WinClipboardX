@@ -1,0 +1,24 @@
+#pragma once
+
+#include <windows.h>
+
+struct sqlite3;
+
+namespace winclipboardx {
+
+// Only the two packing-trigger helpers, wc_pack_legacy and wc_utf16_bytes,
+// are schema-callable; all other codec functions are DIRECTONLY.
+// wc_pack(TEXT): checked UTF-16LE zstd frame, or NULL unless strictly smaller
+// than both the original TEXT representation and its UTF-16LE representation.
+// wc_pack_legacy(TEXT): same encoder, but returns NULL if a legacy TEXT value is
+// oversized or cannot be represented losslessly. Type, OOM and codec errors still fail.
+// wc_utf16_bytes(TEXT): UTF-16 byte count including embedded NULs, excluding the terminator.
+// wc_unpack(BLOB): the complete checked TEXT, including embedded NULs.
+// wc_contains(BLOB,TEXT): default LIKE '%literal%' for 1..64 ASCII letters/digits.
+// wc_prefix(BLOB,INTEGER): first 0..4096 Unicode scalars up to (excluding) NUL,
+// like substr(text,1,n). Bounded preview output, NOT an integrity shortcut: even
+// for n=0 the entire frame, checksum and UTF-16 stream must validate.
+// Wrong storage classes, missing frames and invalid input are SQL errors.
+void RegisterBodyFunctions(sqlite3* db, HMODULE sqliteModule);
+
+} // namespace winclipboardx

@@ -1,0 +1,655 @@
+#include <doctest/doctest.h>
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <filesystem>
+#include <fstream>
+#include <future>
+#include <mutex>
+#include <ostream>
+#include <stdexcept>
+#include <thread>
+
+#include "ui/AsyncImageCache.h"
+#include "ui/MainWindow.h"
+#include "ui/PreviewWindow.h"
+#include "ui/UiLanguage.h"
+
+namespace {
+using namespace winclipboardx;
+
+struct SyntheticLoader : ClipboardPageLoader {
+    mutable std::vector<std::wstring> queries;
+    std::wstring text = L"synthetic text";
+    int writes = 0;
+    bool failWrites = false;
+    HistoryPageResult LoadHistoryPage(const ClipboardPageRequest& request) const override {
+        queries.push_back(request.query);
+        HistoryPageResult result;
+        result.request = request;
+        if (request.query != L"missing") {
+            result.totalCount = 1;
+            if (request.offset == 0) {
+                HistoryItem item;
+                item.id = 1;
+                item.textContent = text;
+                result.items.push_back(std::move(item));
+            }
+        }
+        return result;
+    }
+    HistoryPageResult LoadImagePage(const ClipboardPageRequest& request) const override { return LoadHistoryPage(request); }
+    FavoritesPageResult LoadFavoritesPage(const ClipboardPageRequest&) const override { return {}; }
+    bool DeleteHistoryItem(long long) override {
+        ++writes;
+        if (failWrites) throw std::runtime_error("database is busy");
+        return true;
+    }
+    bool PasteHistoryItem(long long, bool, long long) override {
+        ++writes;
+        if (failWrites) throw std::runtime_error("database is busy");
+        return true;
+    }
+    FavoriteToggleResult ToggleFavoriteFromHistory(long long, long long) override {
+        ++writes;
+        if (failWrites) throw std::runtime_error("database is busy");
+        return {};
+    }
+};
+
+struct HiddenWindow {
+    SyntheticLoader loader;
+    MainWindowContentModel model{loader};
+    MainWindow window;
+    HWND list = nullptr;
+    explicit HiddenWindow(MainWindowPlatformHooks hooks = {}) : window({}, std::move(hooks)) {
+        INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_LISTVIEW_CLASSES};
+        ::InitCommonControlsEx(&controls);
+        window.SetImagePreviewEnabled(false);
+        REQUIRE(window.Create(::GetModuleHandleW(nullptr)));
+        window.AttachContentModel(&model);
+        list = ::FindWindowExW(window.Handle(), nullptr, WC_LISTVIEWW, nullptr);
+        REQUIRE(list != nullptr);
+    }
+    ~HiddenWindow() { ::DestroyWindow(window.Handle()); }
+};
+
+MainWindowPlatformHooks WithSearchClock(ULONGLONG& tick) {
+    MainWindowPlatformHooks hooks;
+    hooks.searchTickMillis = [&tick] { return tick; };
+    return hooks;
+}
+
+void QueueSearchTimer(HWND hwnd) {
+    REQUIRE(::PostMessageW(hwnd, WM_TIMER, MainWindow::kSearchDebounceTimer, 0));
+}
+
+void PumpWindowMessages(HWND hwnd) {
+    MSG message{};
+    while (::PeekMessageW(&message, hwnd, 0, 0, PM_REMOVE)) ::DispatchMessageW(&message);
+}
+
+struct MemorySurface {
+    HDC dc = ::CreateCompatibleDC(nullptr);
+    HBITMAP bitmap = nullptr;
+    HGDIOBJ previous = nullptr;
+    MemorySurface() {
+        const auto screen = ::GetDC(nullptr);
+        bitmap = ::CreateCompatibleBitmap(screen, 800, 800);
+        ::ReleaseDC(nullptr, screen);
+        previous = ::SelectObject(dc, bitmap);
+    }
+    ~MemorySurface() { ::SelectObject(dc, previous); ::DeleteObject(bitmap); ::DeleteDC(dc); }
+    void Print(HWND control) {
+        RECT rect{}; ::GetClientRect(control, &rect);
+        const auto brush = ::CreateSolidBrush(RGB(255, 0, 255));
+        ::FillRect(dc, &rect, brush); ::DeleteObject(brush);
+        ::SendMessageW(control, WM_PRINTCLIENT, reinterpret_cast<WPARAM>(dc), PRF_CLIENT | PRF_ERASEBKGND);
+    }
+};
+
+void PumpUntil(ULONGLONG deadline) {
+    do {
+        MSG message{};
+        while (::PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+            ::TranslateMessage(&message); ::DispatchMessageW(&message);
+        }
+        ::Sleep(2);
+    } while (::GetTickCount64() < deadline);
+}
+
+struct DecodeGate {
+    std::mutex mutex;
+    std::condition_variable condition;
+    bool released = false;
+    std::atomic<int> calls{0};
+    std::shared_ptr<DecodedImage> Decode(const ImageDecodeRequest&) {
+        ++calls;
+        std::unique_lock<std::mutex> lock(mutex);
+        condition.wait(lock, [this] { return released; });
+        auto image = std::make_shared<DecodedImage>();
+        image->width = image->height = image->sourceWidth = image->sourceHeight = 2;
+        image->pixels.assign(4, 0xffffffff);
+        return image;
+    }
+    void Release() { { std::lock_guard<std::mutex> lock(mutex); released = true; } condition.notify_all(); }
+};
+
+struct PagedLoader : ClipboardPageLoader {
+    std::shared_ptr<std::atomic<int>> calls;
+    explicit PagedLoader(std::shared_ptr<std::atomic<int>> count) : calls(std::move(count)) {}
+    HistoryPageResult LoadHistoryPage(const ClipboardPageRequest& request) const override {
+        ++*calls;
+        HistoryPageResult result;
+        result.request = request;
+        result.totalCount = 500;
+        for (int index = request.offset; index < std::min(500, request.offset + request.limit); ++index) {
+            HistoryItem item;
+            item.id = index + 1;
+            item.textContent = L"Synthetic row " + std::to_wstring(index);
+            result.items.push_back(std::move(item));
+        }
+        return result;
+    }
+    HistoryPageResult LoadImagePage(const ClipboardPageRequest& request) const override { return LoadHistoryPage(request); }
+    FavoritesPageResult LoadFavoritesPage(const ClipboardPageRequest&) const override { return {}; }
+    bool PasteHistoryItem(long long, bool, long long) override { return false; }
+    FavoriteToggleResult ToggleFavoriteFromHistory(long long, long long) override { return {}; }
+};
+
+LRESULT CALLBACK CountNativeListUpdates(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam,
+                                       UINT_PTR, DWORD_PTR context) {
+    if (message == LVM_SETITEMCOUNT) ++*reinterpret_cast<int*>(context);
+    return ::DefSubclassProc(hwnd, message, wParam, lParam);
+}
+}
+
+TEST_CASE("list painting covers empty results and the area below the last row") {
+    HiddenWindow fixture;
+    MemorySurface surface;
+    surface.Print(fixture.list);
+    CHECK(::GetPixel(surface.dc, 25, 180) == RGB(240, 244, 249));
+    fixture.window.SetSearch(L"missing");
+    REQUIRE(ListView_GetItemCount(fixture.list) == 0);
+    surface.Print(fixture.list);
+    CHECK(::GetPixel(surface.dc, 25, 180) == RGB(240, 244, 249));
+    fixture.window.SetSearch(L"");
+    surface.Print(fixture.list);
+    CHECK(::GetPixel(surface.dc, 25, 25) != RGB(255, 0, 255));
+    CHECK(::GetPixel(surface.dc, 25, 180) == RGB(240, 244, 249));
+}
+
+TEST_CASE("native UI windows release owned handles and preserve borrowed platform handles") {
+    HWND mainHandle = nullptr;
+    HWND listHandle = nullptr;
+    HWND previewHandle = nullptr;
+    {
+        MainWindow main;
+        REQUIRE(main.Create(::GetModuleHandleW(nullptr)));
+        mainHandle = main.Handle();
+        listHandle = ::FindWindowExW(mainHandle, nullptr, WC_LISTVIEWW, nullptr);
+        REQUIRE(listHandle != nullptr);
+        CHECK((::GetWindowLongPtrW(listHandle, GWL_STYLE) & LVS_SHAREIMAGELISTS) != 0);
+        PreviewWindow preview;
+        REQUIRE(preview.Create(::GetModuleHandleW(nullptr)));
+        previewHandle = preview.Handle();
+    }
+    CHECK_FALSE(::IsWindow(mainHandle));
+    CHECK_FALSE(::IsWindow(listHandle));
+    CHECK_FALSE(::IsWindow(previewHandle));
+    const auto borrowed = ::CreateWindowExW(0, L"STATIC", L"", WS_POPUP, 0, 0, 20, 20,
+                                           nullptr, nullptr, ::GetModuleHandleW(nullptr), nullptr);
+    REQUIRE(borrowed != nullptr);
+    {
+        MainWindowPlatformHooks hooks;
+        hooks.createWindow = [borrowed](HINSTANCE) { return borrowed; };
+        MainWindow main({}, hooks);
+        REQUIRE(main.Create(::GetModuleHandleW(nullptr)));
+    }
+    CHECK(::IsWindow(borrowed));
+    ::DestroyWindow(borrowed);
+}
+
+TEST_CASE("async list settles across page boundaries without resetting native count or repaint-query loops") {
+    auto calls = std::make_shared<std::atomic<int>>(0);
+    PagedLoader actions(calls);
+    MainWindowContentModel model(actions);
+    MainWindow window;
+    window.SetImagePreviewEnabled(false);
+    REQUIRE(window.Create(::GetModuleHandleW(nullptr)));
+    const auto list = ::FindWindowExW(window.Handle(), nullptr, WC_LISTVIEWW, nullptr);
+    REQUIRE(list != nullptr);
+    int nativeCountUpdates = 0;
+    REQUIRE(::SetWindowSubclass(list, CountNativeListUpdates, 77, reinterpret_cast<DWORD_PTR>(&nativeCountUpdates)));
+    model.EnableAsync([calls] { return std::make_unique<PagedLoader>(calls); },
+        [hwnd = window.Handle()] { ::PostMessageW(hwnd, MainWindow::kContentReadyMessage, 0, 0); });
+    window.AttachContentModel(&model);
+    const auto initialDeadline = ::GetTickCount64() + 3000;
+    while (model.RowCount() == 0 && ::GetTickCount64() < initialDeadline) PumpUntil(::GetTickCount64() + 2);
+    REQUIRE(model.RowCount() == 500);
+    RECT first{};
+    REQUIRE(ListView_GetItemRect(list, 0, &first, LVIR_BOUNDS));
+    const auto rowHeight = first.bottom - first.top;
+    REQUIRE(ListView_EnsureVisible(list, 47, FALSE));
+    ListView_Scroll(list, 0, (47 - ListView_GetTopIndex(list)) * rowHeight);
+    REQUIRE(ListView_GetTopIndex(list) == 47);
+    const auto countUpdatesBeforePages = nativeCountUpdates;
+    MemorySurface surface;
+    const auto deadline = ::GetTickCount64() + 3000;
+    int stableRounds = 0;
+    int lastCalls = calls->load();
+    while (stableRounds < 10 && ::GetTickCount64() < deadline) {
+        surface.Print(list);
+        PumpUntil(::GetTickCount64() + 2);
+        if (!model.IsLoading() && lastCalls == calls->load()) ++stableRounds;
+        else stableRounds = 0;
+        lastCalls = calls->load();
+    }
+    CHECK(stableRounds == 10);
+    CHECK_FALSE(model.IsLoading());
+    CHECK(nativeCountUpdates == countUpdatesBeforePages);
+    CHECK(ListView_GetTopIndex(list) == 47);
+    CHECK(calls->load() <= 8);
+    surface.Print(list);
+    for (int index = 47; index < 54; ++index) {
+        RECT row{};
+        REQUIRE(ListView_GetItemRect(list, index, &row, LVIR_BOUNDS));
+        CHECK(::GetPixel(surface.dc, 25, row.top + 25) != RGB(240, 244, 249));
+    }
+    // A native cache hint including an off-screen selection must not move the
+    // viewport anchor or trigger requests for unrelated pages.
+    const auto settledCalls = calls->load();
+    NMLVCACHEHINT hint{};
+    hint.hdr.hwndFrom = list;
+    hint.hdr.code = LVN_ODCACHEHINT;
+    hint.iFrom = 400; hint.iTo = 450;
+    REQUIRE(window.HandleListDataNotification(reinterpret_cast<LPARAM>(&hint)));
+    for (int round = 0; round < 10; ++round) {
+        surface.Print(list);
+        PumpUntil(::GetTickCount64() + 2);
+    }
+    CHECK(calls->load() == settledCalls);
+    CHECK(ListView_GetTopIndex(list) == 47);
+    model.StopAsync();
+    window.AttachContentModel(nullptr);
+    ::RemoveWindowSubclass(list, CountNativeListUpdates, 77);
+}
+
+TEST_CASE("an isolated search edit reaches the model without a timer tick") {
+    HiddenWindow fixture;
+    const auto edit = ::FindWindowExW(fixture.window.Handle(), nullptr, L"EDIT", nullptr);
+    REQUIRE(edit);
+    ::SetWindowTextW(edit, L"isolated");
+    fixture.window.RouteControlNotification(edit, EN_CHANGE);
+    CHECK(fixture.model.Search().empty());
+    MSG message{};
+    while (::PeekMessageW(&message, fixture.window.Handle(), WM_APP, 0xbfff, PM_REMOVE))
+        ::DispatchMessageW(&message);
+    CHECK(fixture.model.Search() == L"isolated");
+}
+
+TEST_CASE("typing connect echoes immediately and coalesces intermediate prefixes") {
+    ULONGLONG tick = 1000;
+    HiddenWindow fixture(WithSearchClock(tick));
+    const auto hwnd = fixture.window.Handle();
+    fixture.window.SetAutoHideOnFocusLoss(false);
+    fixture.window.ShowPopup();
+    const auto edit = ::FindWindowExW(fixture.window.Handle(), nullptr, L"EDIT", nullptr);
+    REQUIRE(edit);
+    fixture.loader.queries.clear();
+    SUBCASE("starting in the list") {
+        ::SetFocus(fixture.list);
+        REQUIRE(fixture.window.RouteCharacterInput(L'c'));
+        REQUIRE(::GetFocus() == edit);
+    }
+    SUBCASE("starting in the search edit") {
+        ::SetFocus(edit);
+        ::SendMessageW(edit, WM_CHAR, L'c', 0);
+        fixture.window.RouteControlNotification(edit, EN_CHANGE);
+    }
+    const std::wstring word = L"connect";
+    for (size_t i = 0; i < word.size(); ++i) {
+        if (i != 0) {
+            ::SendMessageW(edit, WM_CHAR, word[i], 0);
+            fixture.window.RouteControlNotification(edit, EN_CHANGE);
+        }
+        wchar_t visible[16]{};
+        ::GetWindowTextW(edit, visible, 16);
+        const std::wstring typed(visible);
+        INFO("character " << i + 1 << ", visible=" << std::string(typed.begin(), typed.end()));
+        REQUIRE(typed == word.substr(0, i + 1));
+        PumpWindowMessages(hwnd);
+        CHECK(fixture.loader.queries.empty());
+        const bool last = i + 1 == word.size();
+        tick += last ? 180 : 35;
+        // Even a queued timer waking between keys must respect the latest deadline.
+        QueueSearchTimer(hwnd);
+        PumpWindowMessages(hwnd);
+        if (!last) CHECK(fixture.loader.queries.empty());
+    }
+    CHECK(fixture.model.Search() == word);
+    CHECK(fixture.loader.queries.size() == 1);
+    CHECK(fixture.loader.queries == std::vector<std::wstring>{word});
+}
+
+TEST_CASE("uninterrupted typing coalesces across fast ordinary and slower cadences") {
+    ULONGLONG tick = 1000;
+    UINT gap = 0;
+    SUBCASE("fast burst") { gap = 16; }
+    SUBCASE("ordinary burst") { gap = 35; }
+    SUBCASE("slower burst") { gap = 70; }
+    auto hooks = WithSearchClock(tick);
+    UINT armed = 0;
+    hooks.onSearchScheduled = [&](const std::wstring&, UINT delay) { armed = delay; };
+    HiddenWindow fixture(std::move(hooks));
+    const auto edit = ::FindWindowExW(fixture.window.Handle(), nullptr, L"EDIT", nullptr);
+    REQUIRE(edit);
+    fixture.loader.queries.clear();
+    const std::wstring word = L"keyboard";
+    for (size_t n = 1; n <= word.size(); ++n) {
+        if (n > 1) {
+            tick += gap;
+            fixture.window.DispatchScheduledSearch(true);
+            REQUIRE(fixture.loader.queries.empty());
+        }
+        ::SetWindowTextW(edit, word.substr(0, n).c_str());
+        fixture.window.RouteControlNotification(edit, EN_CHANGE);
+        if (n <= 2) CHECK(armed == 120);
+    }
+    REQUIRE(armed > gap);
+    tick += armed - 1;
+    fixture.window.DispatchScheduledSearch(true);
+    REQUIRE(fixture.loader.queries.empty());
+    ++tick;
+    fixture.window.DispatchScheduledSearch(true);
+    CHECK(fixture.loader.queries == std::vector<std::wstring>{word});
+}
+
+TEST_CASE("a queued isolated search serves appended input without rearming a debounce") {
+    ULONGLONG tick = 1000;
+    UINT armed = 0;
+    auto hooks = WithSearchClock(tick);
+    hooks.onSearchScheduled = [&](const std::wstring&, UINT delay) { armed = delay; };
+    HiddenWindow fixture(std::move(hooks));
+    const auto hwnd = fixture.window.Handle();
+    const auto edit = ::FindWindowExW(hwnd, nullptr, L"EDIT", nullptr);
+    REQUIRE(edit);
+    fixture.loader.queries.clear();
+    const auto type = [&](const wchar_t* text, UINT gap = 0) {
+        tick += gap;
+        ::SetWindowTextW(edit, text);
+        fixture.window.RouteControlNotification(edit, EN_CHANGE);
+    };
+    type(L"c"); type(L"co", 35); type(L"con", 35);
+    type(L"conn", 150); // Isolated edit after a stalled pump. Its next-turn wake is still queued.
+    REQUIRE(armed == 0);
+    SUBCASE("queued suffix is visible next turn with exactly one posted wake and one query") {
+        type(L"conne"); type(L"connec"); type(L"connect");
+        CHECK(armed == 0);
+        fixture.window.DispatchScheduledSearch(true); // A stale timer may not publish anything.
+        REQUIRE(fixture.loader.queries.empty());
+        MSG message{};
+        int posts = 0;
+        while (::PeekMessageW(&message, hwnd, WM_APP, 0xbfff, PM_REMOVE)) {
+            ++posts;
+            ::DispatchMessageW(&message);
+        }
+        CHECK(posts == 1);
+        CHECK(fixture.loader.queries == std::vector<std::wstring>{L"connect"});
+    }
+    SUBCASE("unrelated replacement does not take the queued fast path") {
+        type(L"other");
+        CHECK(armed == 50);
+        PumpWindowMessages(hwnd);
+        CHECK(fixture.loader.queries.empty());
+        tick += armed;
+        fixture.window.DispatchScheduledSearch(true);
+        CHECK(fixture.loader.queries == std::vector<std::wstring>{L"other"});
+    }
+}
+
+TEST_CASE("queued debounce timers distinguish a stalled pump from paused typing") {
+    ULONGLONG tick = 1000;
+    HiddenWindow fixture(WithSearchClock(tick));
+    const auto hwnd = fixture.window.Handle();
+    const auto edit = ::FindWindowExW(hwnd, nullptr, L"EDIT", nullptr);
+    REQUIRE(edit);
+    fixture.loader.queries.clear();
+    const auto type = [&](const wchar_t* text) {
+        ::SetWindowTextW(edit, text);
+        fixture.window.RouteControlNotification(edit, EN_CHANGE);
+    };
+    type(L"c");
+    tick += 120;
+    QueueSearchTimer(hwnd);
+    tick += 180; // The wakeup is queued, but the UI has not dispatched it yet.
+    SUBCASE("a newer edit reaches the control before the stale timer is delivered") {
+        type(L"co");
+        tick += 119;
+        PumpWindowMessages(hwnd);
+        REQUIRE(fixture.loader.queries.empty());
+        ++tick;
+        QueueSearchTimer(hwnd);
+        PumpWindowMessages(hwnd);
+        CHECK(fixture.loader.queries == std::vector<std::wstring>{L"co"});
+    }
+    SUBCASE("slow typing submits paused prefixes and posts the next isolated edit") {
+        PumpWindowMessages(hwnd);
+        REQUIRE(fixture.loader.queries == std::vector<std::wstring>{L"c"});
+        type(L"co");
+        tick += 180;
+        QueueSearchTimer(hwnd);
+        PumpWindowMessages(hwnd);
+        REQUIRE((fixture.loader.queries == std::vector<std::wstring>{L"c", L"co"}));
+        type(L"con");
+        PumpWindowMessages(hwnd); // No timer needed after a genuine pause.
+        CHECK((fixture.loader.queries == std::vector<std::wstring>{L"c", L"co", L"con"}));
+    }
+}
+
+TEST_CASE("pending short search does not paste or delete the previous selection") {
+    HiddenWindow fixture;
+    const auto edit = ::FindWindowExW(fixture.window.Handle(), nullptr, L"EDIT", nullptr);
+    REQUIRE(edit);
+    ::SetWindowTextW(edit, L"c");
+    fixture.window.RouteControlNotification(edit, EN_CHANGE);
+    CHECK_FALSE(fixture.window.DeleteSelectedHistoryItem());
+    CHECK_FALSE(fixture.window.ExecuteSelectedItem(false, 1));
+    CHECK(fixture.window.RouteKeyDown(VK_RETURN, false, 1));
+    CHECK(fixture.model.Search() == L"c");
+    CHECK(fixture.loader.writes == 0);
+}
+
+TEST_CASE("search typing is debounced and returning to the original query cancels pending work") {
+    HiddenWindow fixture;
+    const auto edit = ::FindWindowExW(fixture.window.Handle(), nullptr, L"EDIT", nullptr);
+    REQUIRE(edit != nullptr);
+    fixture.loader.queries.clear();
+    for (const auto* query : {L"n", L"ne", L"needle"}) {
+        ::SetWindowTextW(edit, query);
+        fixture.window.RouteControlNotification(edit, EN_CHANGE);
+    }
+    CHECK(fixture.model.Search().empty());
+    CHECK(fixture.loader.queries.empty());
+    PumpUntil(::GetTickCount64() + 180);
+    CHECK(fixture.model.Search() == L"needle");
+    REQUIRE(!fixture.loader.queries.empty());
+    for (const auto& query : fixture.loader.queries) CHECK(query == L"needle");
+    fixture.loader.queries.clear();
+    ::SetWindowTextW(edit, L"other");
+    fixture.window.RouteControlNotification(edit, EN_CHANGE);
+    ::SetWindowTextW(edit, L"needle");
+    fixture.window.RouteControlNotification(edit, EN_CHANGE);
+    fixture.window.ApplyPendingSearch();
+    CHECK(fixture.loader.queries.empty());
+    CHECK(fixture.model.Search() == L"needle");
+}
+
+TEST_CASE("stale posted search and timer cannot dispatch a superseded edit") {
+    HiddenWindow fixture;
+    const auto edit = ::FindWindowExW(fixture.window.Handle(), nullptr, L"EDIT", nullptr);
+    REQUIRE(edit);
+    fixture.window.SetSearch(L"original");
+    fixture.loader.queries.clear();
+    const auto type = [&](const wchar_t* text) {
+        ::SetWindowTextW(edit, text);
+        fixture.window.RouteControlNotification(edit, EN_CHANGE);
+    };
+    type(L"isolated"); // Posts an immediate dispatch.
+    type(L"x");        // Replaces the post with a short-prefix timer.
+    fixture.window.DispatchScheduledSearch(false);
+    CHECK(fixture.model.Search() == L"original");
+    type(L"");         // Clear should not wait for the old timer.
+    fixture.window.DispatchScheduledSearch(true);
+    CHECK(fixture.loader.queries.empty());
+    fixture.window.DispatchScheduledSearch(false);
+    CHECK(fixture.model.Search().empty());
+    CHECK(fixture.loader.queries == std::vector<std::wstring>{L""});
+}
+
+TEST_CASE("search updates retain list columns and bound displayed text without truncating the model") {
+    HiddenWindow fixture;
+    fixture.loader.text.assign(100000, L'x');
+    fixture.window.SetSearch(L"long");
+    wchar_t title[] = L"column identity";
+    LVCOLUMNW column{}; column.mask = LVCF_TEXT; column.pszText = title;
+    REQUIRE(ListView_SetColumn(fixture.list, 0, &column));
+    fixture.window.SetSearch(L"other");
+    wchar_t storedTitle[64]{};
+    column.pszText = storedTitle; column.cchTextMax = 64;
+    REQUIRE(ListView_GetColumn(fixture.list, 0, &column));
+    CHECK(std::wstring(storedTitle) == L"column identity");
+    wchar_t display[1024]{};
+    NMLVDISPINFOW info{};
+    info.hdr.hwndFrom = fixture.list; info.hdr.code = LVN_GETDISPINFO;
+    info.item.mask = LVIF_TEXT; info.item.iItem = 0;
+    info.item.pszText = display; info.item.cchTextMax = 1024;
+    REQUIRE(fixture.window.HandleListDataNotification(reinterpret_cast<LPARAM>(&info)));
+    CHECK(std::wstring(display).size() <= 512);
+    REQUIRE(fixture.model.ActivePageItemAt(0));
+    CHECK(fixture.model.ActivePageItemAt(0)->textContent.size() == 100000);
+}
+
+TEST_CASE("data maintenance disables row mutations and database contention stays inside action handlers") {
+    HiddenWindow fixture;
+    fixture.window.SetDataActionsEnabled(false);
+    CHECK_FALSE(fixture.window.DeleteSelectedHistoryItem());
+    CHECK_FALSE(fixture.window.ExecuteSelectedItem(false, 1));
+    CHECK_FALSE(fixture.window.ToggleFavoriteOnSelectedHistoryItem(1).has_value());
+    CHECK(fixture.loader.writes == 0);
+    fixture.window.SetSearch(L"still searchable");
+    CHECK(fixture.model.Search() == L"still searchable");
+    fixture.window.SetDataActionsEnabled(true);
+    fixture.loader.failWrites = true;
+    CHECK_FALSE(fixture.window.DeleteSelectedHistoryItem());
+    CHECK_FALSE(fixture.window.ExecuteSelectedItem(false, 1));
+    CHECK_FALSE(fixture.window.ToggleFavoriteOnSelectedHistoryItem(1).has_value());
+    CHECK(fixture.loader.writes == 3);
+    CHECK(fixture.window.ActivityText() == UiText(L"Clipboard data is busy. Please try again.", L"剪贴板数据正在处理中，请稍后重试。"));
+}
+
+TEST_CASE("image cache returns immediately deduplicates pending work and enforces its byte budget") {
+    DecodeGate gate;
+    AsyncImageCache cache(32, [&gate](const ImageDecodeRequest& request) { return gate.Decode(request); });
+    ImageDecodeRequest first{L"first"};
+    CHECK(cache.Request(first, nullptr, 0) == nullptr);
+    for (int index = 0; index < 100; ++index) CHECK(cache.Request(first, nullptr, 0) == nullptr);
+    gate.Release();
+    cache.WaitForIdle();
+    REQUIRE(cache.Request(first, nullptr, 0));
+    CHECK(gate.calls == 1);
+    cache.Request({L"second"}, nullptr, 0); cache.WaitForIdle();
+    cache.Request({L"third"}, nullptr, 0); cache.WaitForIdle();
+    CHECK(cache.ResidentBytes() <= 32);
+    CHECK(cache.Request(first, nullptr, 0) == nullptr);
+    cache.WaitForIdle();
+}
+
+TEST_CASE("image cache suppresses repeated failures and cancels completion posts before window destruction") {
+    std::atomic<int> failures{0};
+    AsyncImageCache failed(32, [&failures](const ImageDecodeRequest&) -> std::shared_ptr<DecodedImage> { ++failures; return {}; });
+    failed.Request({L"missing"}, nullptr, 0); failed.WaitForIdle();
+    for (int index = 0; index < 100; ++index) failed.Request({L"missing"}, nullptr, 0);
+    failed.WaitForIdle();
+    CHECK(failures == 1);
+
+    DecodeGate gate;
+    AsyncImageCache cache(32, [&gate](const ImageDecodeRequest& request) { return gate.Decode(request); });
+    const auto window = ::CreateWindowExW(0, L"STATIC", L"", WS_POPUP, 0, 0, 10, 10, nullptr, nullptr,
+                                           ::GetModuleHandleW(nullptr), nullptr);
+    REQUIRE(window != nullptr);
+    const auto client = AsyncImageCache::NewClientId();
+    cache.Request({L"cancelled"}, window, client);
+    cache.Cancel(client);
+    gate.Release(); cache.WaitForIdle();
+    MSG message{};
+    CHECK(::PeekMessageW(&message, window, kAsyncImageReadyMessage, kAsyncImageReadyMessage, PM_REMOVE) == FALSE);
+    ::DestroyWindow(window);
+}
+
+TEST_CASE("image decoding falls back asynchronously and retains only scaled pixels without an open file") {
+    const auto path = std::filesystem::temp_directory_path() /
+        (L"winclipboardx-cache-" + std::to_wstring(::GetCurrentProcessId()) + L"-" +
+         std::to_wstring(AsyncImageCache::NewClientId()) + L".bmp");
+    BITMAPFILEHEADER fileHeader{};
+    fileHeader.bfType = 0x4d42;
+    fileHeader.bfOffBits = sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER);
+    fileHeader.bfSize = fileHeader.bfOffBits + 16;
+    BITMAPINFOHEADER bitmapHeader{};
+    bitmapHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bitmapHeader.biWidth = 2; bitmapHeader.biHeight = 2;
+    bitmapHeader.biPlanes = 1; bitmapHeader.biBitCount = 32;
+    bitmapHeader.biCompression = BI_RGB;
+    const std::uint32_t pixels[4]{0x00ff0000, 0x00ff0000, 0x00ff0000, 0x00ff0000};
+    {
+        std::ofstream stream(path, std::ios::binary);
+        stream.write(reinterpret_cast<const char*>(&fileHeader), sizeof(fileHeader));
+        stream.write(reinterpret_cast<const char*>(&bitmapHeader), sizeof(bitmapHeader));
+        stream.write(reinterpret_cast<const char*>(pixels), sizeof(pixels));
+    }
+    AsyncImageCache cache;
+    const ImageDecodeRequest request{path.wstring() + L".missing", path.wstring(), L"", 1, 1};
+    CHECK(cache.Request(request, nullptr, 0) == nullptr);
+    cache.WaitForIdle();
+    const auto decoded = cache.Request(request, nullptr, 0);
+    REQUIRE(decoded != nullptr);
+    CHECK(decoded->sourceWidth == 2);
+    CHECK(decoded->sourceHeight == 2);
+    CHECK(decoded->width == 1);
+    CHECK(decoded->height == 1);
+    CHECK(decoded->pixels.size() == 1);
+    CHECK((decoded->pixels.front() & 0x00ffffff) == 0x00ff0000);
+    std::error_code error;
+    CHECK(std::filesystem::remove(path, error));
+    CHECK_FALSE(error);
+    CHECK(cache.Request(request, nullptr, 0) == decoded);
+}
+
+TEST_CASE("prefix count priming runs on the worker without publishing a page") {
+    struct CountingLoader : SyntheticLoader {
+        std::promise<ClipboardPageRequest>& first;
+        std::promise<ClipboardPageRequest>& second;
+        CountingLoader(std::promise<ClipboardPageRequest>& a, std::promise<ClipboardPageRequest>& b) : first(a), second(b) {}
+        HistoryPageResult LoadHistoryPage(const ClipboardPageRequest& r) const override {
+            (r.query == L"conn" ? first : second).set_value(r);
+            return {r, 40, {}};
+        }
+    };
+    std::promise<ClipboardPageRequest> first, second;
+    auto a = first.get_future(), b = second.get_future();
+    std::atomic<int> notifications{0};
+    SyntheticLoader actions;
+    MainWindowContentModel model(actions);
+    model.EnableAsync([&] { return std::make_unique<CountingLoader>(first, second); }, [&] { ++notifications; });
+    model.PrimeSearchCount(L"conn");
+    REQUIRE(a.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+    CHECK(a.get().limit == 0);
+    model.PrimeSearchCount(L"next");
+    REQUIRE(b.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+    CHECK(b.get().limit == 0);
+    model.DrainAsyncResults();
+    CHECK(notifications == 0);
+    CHECK(model.RowCount() == 0);
+    CHECK(model.Search().empty());
+}
