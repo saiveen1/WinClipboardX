@@ -4,7 +4,7 @@ English · [简体中文](README.zh-CN.md)
 
 <img src="resources/app.svg" alt="WinClipboardX clipboard icon" width="64" height="64">
 
-WinClipboardX is a native clipboard history manager for Windows x64. It keeps copied text and images locally. Open its popup to search earlier clips, preview a long entry or an image, and paste the selection back into the app you were using. Pin a history item or save it to Favorites to find it again.
+WinClipboardX is a native clipboard history manager for Windows x64. It keeps copied text and images locally. Open its popup to search earlier clips, preview a long entry or an image, and paste the selection back into the app you were using. Pin items independently in History and Favorites. When editing a favorite, select an existing group from the dropdown or type a new group name.
 
 ## Screenshots
 

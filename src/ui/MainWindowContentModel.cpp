@@ -417,6 +417,7 @@ std::optional<ActivePageItemMetadata> MainWindowContentModel::ActivePageItemAt(c
 
         ActivePageItemMetadata metadata;
         metadata.tab = PopupTab::Favorites;
+        metadata.pinned = item->pinned;
         metadata.kind = item->kind;
         metadata.favoriteId = item->id;
         metadata.title = item->title;
@@ -552,6 +553,12 @@ bool MainWindowContentModel::DeleteHistoryAt(const int index) {
         Refresh();
     }
     return deleted;
+}
+
+bool MainWindowContentModel::SetFavoritePinned(const std::wstring& id, const bool pinned) {
+    if (!controller_.SetFavoritePinned(id, pinned)) return false;
+    Refresh();
+    return true;
 }
 
 bool MainWindowContentModel::DeleteFavoriteAt(const int index) {

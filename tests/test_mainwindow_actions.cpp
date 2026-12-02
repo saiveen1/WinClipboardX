@@ -1726,7 +1726,7 @@ TEST_CASE("main window hover invalidates only the affected rows on a real hwnd")
     ::DestroyWindow(window.Handle());
 }
 
-TEST_CASE("main window routes hovered favorite row actions into edit and delete commands") {
+TEST_CASE("main window routes hovered favorite row actions into pin edit and delete commands") {
     WindowActionFixture fixture;
     fixture.favorites.InsertText(L"fav-1", L"Before", L"Keep me", L"123456", L"All", 100);
 
@@ -1760,7 +1760,17 @@ TEST_CASE("main window routes hovered favorite row actions into edit and delete 
     RECT favoriteRowRect{};
     REQUIRE(ListView_GetItemRect(listHandle, 0, &favoriteRowRect, LVIR_BOUNDS) != FALSE);
 
-    auto editPoint = RowActionPoint(favoriteRowRect, 0, 2);
+    NMITEMACTIVATE pinClick{};
+    pinClick.hdr.hwndFrom = listHandle;
+    pinClick.hdr.code = NM_CLICK;
+    pinClick.iItem = 0;
+    pinClick.ptAction = RowActionPoint(favoriteRowRect, 0, 3);
+    for (const bool expected : {true, false}) {
+        REQUIRE(window.RouteControlNotification(listHandle, NM_CLICK, 250, true, reinterpret_cast<LPARAM>(&pinClick)));
+        CHECK(fixture.model.ActivePageItemAt(0)->pinned == expected);
+    }
+
+    auto editPoint = RowActionPoint(favoriteRowRect, 1, 3);
     ::SendMessageW(listHandle, WM_MOUSEMOVE, 0, MAKELPARAM(editPoint.x, editPoint.y));
     PumpWindowMessages();
 
@@ -1782,7 +1792,7 @@ TEST_CASE("main window routes hovered favorite row actions into edit and delete 
     CHECK(updated->note == L"Edited");
     CHECK(updated->textContent == L"654321");
 
-    auto deletePoint = RowActionPoint(favoriteRowRect, 1, 2);
+    auto deletePoint = RowActionPoint(favoriteRowRect, 2, 3);
     ::SendMessageW(listHandle, WM_MOUSEMOVE, 0, MAKELPARAM(deletePoint.x, deletePoint.y));
     PumpWindowMessages();
 
@@ -2866,6 +2876,8 @@ TEST_CASE("favorite edit targets the original id when a refresh reorders rows du
     window.SwitchTab(winclipboardx::PopupTab::Favorites);
     winclipboardx::FavoriteEditDialog dialog(
         [&](const winclipboardx::FavoriteEditDialogIntent& intent, winclipboardx::FavoriteEditDialogState& state) {
+            REQUIRE(intent.availableGroups.size() == 1);
+            CHECK(intent.availableGroups.front() == L"All");
             CHECK(intent.initialState.textContent == L"full original content");
             fixture.favorites.InsertText(L"new first row", L"Other", L"", L"leave untouched", L"All", 200);
             fixture.model.Refresh();

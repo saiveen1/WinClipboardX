@@ -230,7 +230,16 @@ bool RunNativeFavoriteEditDialog(const FavoriteEditDialogIntent& intent, Favorit
 
     CreateLabel(instance, window, UiText(L"Group", L"分组"), kMargin, row, kInputWidth);
     row += kRowHeight;
-    context.groupEdit = CreateSingleLineEdit(instance, window, kGroupEditId, state.groupName, kMargin, row, kInputWidth);
+    context.groupEdit = ::CreateWindowExW(0, L"COMBOBOX", nullptr,
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWN | CBS_AUTOHSCROLL,
+        kMargin, row, kInputWidth, kRowHeight * 8, window, reinterpret_cast<HMENU>(kGroupEditId), instance, nullptr);
+    for (const auto& group : intent.availableGroups) {
+        ::SendMessageW(context.groupEdit, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(group.c_str()));
+    }
+    const auto selected = ::SendMessageW(context.groupEdit, CB_FINDSTRINGEXACT, -1,
+        reinterpret_cast<LPARAM>(state.groupName.c_str()));
+    if (selected != CB_ERR) ::SendMessageW(context.groupEdit, CB_SETCURSEL, selected, 0);
+    ::SetWindowTextW(context.groupEdit, state.groupName.c_str());
     row += kRowHeight + 10;
 
     if (state.kind == ItemKind::Text) {
@@ -319,8 +328,9 @@ std::optional<FavoriteEditResult> FavoriteEditDialog::ShowModal(
     const std::wstring& note,
     const std::wstring& textContent,
     const std::wstring& groupName,
-    const ItemKind kind) {
-    lastIntent_ = FavoriteEditDialogIntent{ownerWindow, StateFromValues(title, note, textContent, groupName, kind)};
+    const ItemKind kind,
+    std::vector<std::wstring> availableGroups) {
+    lastIntent_ = {ownerWindow, StateFromValues(title, note, textContent, groupName, kind), std::move(availableGroups)};
     hasIntent_ = true;
 
     auto state = lastIntent_.initialState;

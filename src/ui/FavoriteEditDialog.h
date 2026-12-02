@@ -3,6 +3,7 @@
 #include <functional>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include <windows.h>
 
@@ -21,6 +22,7 @@ struct FavoriteEditDialogState {
 struct FavoriteEditDialogIntent {
     HWND ownerWindow = nullptr;
     FavoriteEditDialogState initialState{};
+    std::vector<std::wstring> availableGroups;
 };
 
 struct FavoriteEditResult {
@@ -42,7 +44,8 @@ public:
         const std::wstring& note,
         const std::wstring& textContent = L"",
         const std::wstring& groupName = L"全部",
-        ItemKind kind = ItemKind::Text);
+        ItemKind kind = ItemKind::Text,
+        std::vector<std::wstring> availableGroups = {});
 
     bool HasIntent() const noexcept;
     const FavoriteEditDialogIntent& LastIntent() const noexcept;

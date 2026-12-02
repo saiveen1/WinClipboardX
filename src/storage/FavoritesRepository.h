@@ -34,6 +34,7 @@ public:
         const std::wstring& groupName,
         long long timestamp);
 
+    bool SetPinned(const std::wstring& id, bool pinned);
     bool DeleteById(const std::wstring& id);
     bool UpdateTitleAndNote(
         const std::wstring& id,

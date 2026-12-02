@@ -34,6 +34,29 @@ TEST_CASE("favorite repository updates title note and text while keeping editabl
     CHECK(byText[0].id == L"fav-1");
 }
 
+TEST_CASE("favorite pins precede both sort modes and do not survive deletion") {
+    using namespace winclipboardx;
+    auto db = Database::OpenInMemory();
+    FavoritesRepository favorites(*db);
+    favorites.InsertText(L"old", L"clip", L"", L"", L"Group", 10);
+    favorites.InsertText(L"new", L"clip", L"", L"", L"Group", 20);
+    favorites.IncrementPasteCount(L"new", 30);
+    REQUIRE(favorites.SetPinned(L"old", true));
+    FavoritesRepository reader(*db);
+    for (const auto mode : {FavoriteSortMode::RecentUpdated, FavoriteSortMode::RecentlyUsed}) {
+        const auto page = reader.SearchPage(0, 1, L"clip", L"Group", mode);
+        REQUIRE(page.size() == 1);
+        CHECK(page[0].id == L"old");
+        CHECK(page[0].pinned);
+    }
+    REQUIRE(favorites.SetPinned(L"old", false));
+    REQUIRE(reader.SearchPage(0, 1, L"").front().id == L"new");
+    REQUIRE(favorites.SetPinned(L"old", true));
+    REQUIRE(favorites.DeleteById(L"old"));
+    favorites.InsertText(L"old", L"replacement", L"", L"", L"", 40);
+    CHECK_FALSE(reader.GetById(L"old")->pinned);
+}
+
 TEST_CASE("toggle favorite copies history text into favorites and removes it on the next toggle") {
     auto db = winclipboardx::Database::OpenInMemory();
     winclipboardx::HistoryRepository history(*db);

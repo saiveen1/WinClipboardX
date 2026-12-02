@@ -85,6 +85,7 @@ public:
         const std::optional<std::wstring>& textContent = std::nullopt,
         const std::optional<std::wstring>& groupName = std::nullopt);
     bool DeleteHistoryAt(int index);
+    bool SetFavoritePinned(const std::wstring& id, bool pinned);
     bool DeleteFavoriteAt(int index);
     std::optional<FavoriteToggleResult> ToggleFavoriteFromHistoryAt(int index, long long now);
     std::optional<HistoryItem> TogglePinnedHistoryAt(int index, long long now);

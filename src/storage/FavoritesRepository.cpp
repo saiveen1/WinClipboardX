@@ -32,6 +32,7 @@ FavoriteItem ReadFavoriteItem(Database::Statement& row) {
     item.createdAt = row.ColumnInt64(11);
     item.updatedAt = row.ColumnInt64(12);
     item.searchPreview = row.ColumnText(13);
+    item.pinned = row.ColumnInt(14) != 0;
     return item;
 }
 
@@ -58,7 +59,11 @@ long long CurrentUnixTimestampMillis() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(now).count();
 }
 
-std::wstring BaseFavoriteSelectSql(bool packed, const int textPreviewLength, std::wstring_view previewQuery = {}) {
+bool HasFavoritePins(Database& db) {
+    return db.Prepare(L"SELECT 1 FROM main.sqlite_master WHERE type='table' AND name='favorite_pins'").Step();
+}
+
+std::wstring BaseFavoriteSelectSql(bool packed, bool hasPins, const int textPreviewLength, std::wstring_view previewQuery = {}) {
     const auto project = [textPreviewLength](const wchar_t* column) {
         const auto value = std::wstring(L"COALESCE(") + column + L", '')";
         return textPreviewLength > 0
@@ -71,20 +76,19 @@ std::wstring BaseFavoriteSelectSql(bool packed, const int textPreviewLength, std
         L", item_kind, " + ProjectBodySql(packed, BodyStore::Favorite, textPreviewLength) + L", "
         L"COALESCE(image_rel_path, ''), COALESCE(thumb_rel_path, ''), "
         L"COALESCE(group_name, ''), order_rank, paste_count, created_at, updated_at, " +
-        SearchPreviewSql({previewBody.c_str(), L"note", L"title", L"image_rel_path", L"thumb_rel_path"}, previewQuery) + L" "
-        L"FROM favorites ";
+        SearchPreviewSql({previewBody.c_str(), L"note", L"title", L"image_rel_path", L"thumb_rel_path"}, previewQuery) +
+        (hasPins ? L", EXISTS(SELECT 1 FROM favorite_pins WHERE favorite_id=favorites.id)" : L", 0") +
+        L" AS pinned FROM favorites ";
 }
 
 std::wstring BaseFavoriteCountSql() {
     return L"SELECT COUNT(*) FROM favorites ";
 }
 
-std::wstring OrderByClauseFor(const FavoriteSortMode sortMode) {
-    if (sortMode == FavoriteSortMode::RecentlyUsed) {
-        return L"ORDER BY paste_count DESC, updated_at DESC, order_rank DESC ";
-    }
-
-    return L"ORDER BY updated_at DESC, order_rank DESC ";
+std::wstring OrderByClauseFor(const FavoriteSortMode sortMode, bool hasPins) {
+    std::wstring order = hasPins ? L"ORDER BY pinned DESC, " : L"ORDER BY ";
+    if (sortMode == FavoriteSortMode::RecentlyUsed) order += L"paste_count DESC, ";
+    return order + L"updated_at DESC, order_rank DESC ";
 }
 
 std::wstring AppendFavoriteFilters(
@@ -193,6 +197,21 @@ void FavoritesRepository::InsertText(
     insert.Bind(12, timestamp);
     insert.Bind(13, timestamp);
     insert.Execute();
+}
+
+bool FavoritesRepository::SetPinned(const std::wstring& id, const bool pinned) {
+    // Older stores need no migration or writes to browse their existing favorites.
+    if (pinned) {
+        db_.Execute("CREATE TABLE IF NOT EXISTS favorite_pins (favorite_id TEXT PRIMARY KEY "
+                    "REFERENCES favorites(id) ON DELETE CASCADE) WITHOUT ROWID");
+    } else if (!HasFavoritePins(db_)) {
+        return false;
+    }
+    auto statement = db_.Prepare(pinned
+        ? L"INSERT OR IGNORE INTO favorite_pins SELECT id FROM favorites WHERE id=?"
+        : L"DELETE FROM favorite_pins WHERE favorite_id=?");
+    statement.Bind(1, id);
+    return statement.ExecuteChanges() != 0;
 }
 
 bool FavoritesRepository::DeleteById(const std::wstring& id) {
@@ -389,11 +408,12 @@ FavoritesQueryPage FavoritesRepository::SearchPage(
     }
 
     const bool includeSearchPreview = !queryPlan.normalizedQuery.empty();
-    auto select = BaseFavoriteSelectSql(packed, textPreviewLength, queryPlan.normalizedQuery);
+    const bool hasPins = HasFavoritePins(db_);
+    auto select = BaseFavoriteSelectSql(packed, hasPins, textPreviewLength, queryPlan.normalizedQuery);
     select = matchedIds.empty()
         ? AppendFavoriteFilters(packed, std::move(select), queryPlan, groupFilter, useCjkCandidates)
         : AppendMatchedRowIds(std::move(select), L"rowid", matchedIds);
-    auto dataStatement = db_.Prepare(select + OrderByClauseFor(sortMode) + L"LIMIT ? OFFSET ?");
+    auto dataStatement = db_.Prepare(select + OrderByClauseFor(sortMode, hasPins) + L"LIMIT ? OFFSET ?");
     int dataBindIndex = 1;
     if (includeSearchPreview) dataStatement.Bind(dataBindIndex++, queryPlan.normalizedQuery);
     if (matchedIds.empty()) BindFavoriteFilters(packed, dataStatement, dataBindIndex, queryPlan, groupFilter, useCjkCandidates);
@@ -419,7 +439,7 @@ void FavoritesRepository::IncrementPasteCount(const std::wstring& id, const long
 
 std::optional<FavoriteItem> FavoritesRepository::GetById(const std::wstring& id) const {
     const auto snapshot = PinPageSnapshot(db_);
-    auto statement = db_.Prepare(BaseFavoriteSelectSql(HasPackedBodies(db_), 0) + L"WHERE id = ?");
+    auto statement = db_.Prepare(BaseFavoriteSelectSql(HasPackedBodies(db_), HasFavoritePins(db_), 0) + L"WHERE id = ?");
     statement.Bind(1, id);
     if (!statement.Step()) {
         return std::nullopt;
@@ -429,7 +449,7 @@ std::optional<FavoriteItem> FavoritesRepository::GetById(const std::wstring& id)
 
 std::optional<FavoriteItem> FavoritesRepository::GetBySourceHistoryId(const long long historyId) const {
     const auto snapshot = PinPageSnapshot(db_);
-    auto statement = SelectFavoriteBySource(db_, BaseFavoriteSelectSql(HasPackedBodies(db_), 0), historyId);
+    auto statement = SelectFavoriteBySource(db_, BaseFavoriteSelectSql(HasPackedBodies(db_), HasFavoritePins(db_), 0), historyId);
     if (!statement.Step()) return std::nullopt;
     return ReadFavoriteItem(statement);
 }

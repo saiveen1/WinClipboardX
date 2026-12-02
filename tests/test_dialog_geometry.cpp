@@ -29,6 +29,7 @@ struct DialogGeometryProbe {
     bool hasQuickClipboardControls = false;
     int languageSelection = -1;
     int anchorSelection = -1;
+    int groupSelection = -1;
     bool tabsVerified = false;
     bool controlsHaveFonts = true;
     std::wstring caption;
@@ -94,6 +95,8 @@ struct DialogGeometryProbe {
                 if (activeProbe->capture)
                     activeProbe->captureSucceeded = winclipboardx::test::CaptureUiWindow(hwnd, fileName.c_str());
             }
+            if (activeProbe->groupSelection >= 0)
+                ::SendDlgItemMessageW(hwnd, 1202, CB_SETCURSEL, activeProbe->groupSelection, 0);
             if (activeProbe->languageSelection >= 0)
                 ::SendDlgItemMessageW(hwnd, 1023, CB_SETCURSEL, activeProbe->languageSelection, 0);
             if (activeProbe->anchorSelection >= 0)
@@ -172,9 +175,12 @@ TEST_CASE("native favorite dialogs keep editable content and action buttons insi
             DialogGeometryProbe probe(L"WinClipboardX.FavoriteEditDialog", IDOK);
             probe.capture = true;
             winclipboardx::FavoriteEditDialog dialog;
-            const auto result = dialog.ShowModal(probe.owner, L"Synthetic title", L"Note", L"Synthetic body", L"Group", kind);
+            probe.groupSelection = 1;
+            const auto result = dialog.ShowModal(probe.owner, L"Synthetic title", L"Note", L"Synthetic body", L"Group", kind,
+                {L"Group", L"Other"});
             REQUIRE(result.has_value());
             CHECK(result->title == L"Synthetic title");
+            CHECK(result->groupName == L"Other");
             probe.Check();
         }
     }

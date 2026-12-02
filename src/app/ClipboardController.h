@@ -65,6 +65,7 @@ public:
     virtual bool PasteFavoriteItem(const std::wstring& favoriteId) {
         return false;
     }
+    virtual bool SetFavoritePinned(const std::wstring& favoriteId, bool pinned) { return false; }
     virtual bool DeleteFavoriteItem(const std::wstring& favoriteId) {
         return false;
     }
@@ -96,6 +97,7 @@ public:
     bool DeleteHistoryItem(long long historyId) override;
     bool PasteHistoryItem(long long id, bool moveToTop, long long now) override;
     bool PasteFavoriteItem(const std::wstring& favoriteId) override;
+    bool SetFavoritePinned(const std::wstring& favoriteId, bool pinned) override;
     bool DeleteFavoriteItem(const std::wstring& favoriteId) override;
     FavoriteToggleResult ToggleFavoriteFromHistory(long long historyId, long long now) override;
     std::optional<HistoryItem> TogglePinnedHistoryItem(long long historyId, long long now) override;

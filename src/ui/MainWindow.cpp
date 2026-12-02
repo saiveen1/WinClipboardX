@@ -1082,6 +1082,7 @@ int RowActionId(const RowAction action) {
 std::vector<RowActionButton> BuildRowActionButtons(const RECT& cardRect, const ActivePageItemMetadata& item) {
     std::vector<RowActionButton> buttons;
     if (item.tab == PopupTab::Favorites) {
+        buttons.push_back(RowActionButton{RowAction::TogglePin, {}, UiText(L"Pin", L"置顶"), item.pinned});
         buttons.push_back(RowActionButton{RowAction::EditFavorite, {}, UiText(L"Edit", L"编辑"), false});
         buttons.push_back(RowActionButton{RowAction::DeleteFavorite, {}, UiText(L"Del", L"删除"), false});
     } else if (item.historyId.has_value()) {
@@ -2017,7 +2018,8 @@ std::optional<FavoriteItem> MainWindow::EditSelectedFavorite(FavoriteEditDialog&
         return std::nullopt;
     }
 
-    const auto edit = dialog.ShowModal(hwnd_, item->title, item->note, item->textContent, item->groupName, item->kind);
+    const auto edit = dialog.ShowModal(hwnd_, item->title, item->note, item->textContent, item->groupName, item->kind,
+        contentModel_->AvailableFavoriteGroups());
     if (!edit.has_value()) {
         return std::nullopt;
     }
@@ -2480,7 +2482,18 @@ bool MainWindow::TryHandleListRowActionClick(const NMITEMACTIVATE& notification,
             handled = ToggleFavoriteOnSelectedHistoryItem(now).has_value();
             break;
         case RowAction::TogglePin:
-            handled = TogglePinnedOnSelectedHistoryItem(now).has_value();
+            if (item->favoriteId) {
+                try {
+                    if (BeginDataAction() && contentModel_->SetFavoritePinned(*item->favoriteId, !item->pinned)) {
+                        RefreshContentModel();
+                    }
+                } catch (const std::exception&) {
+                    SetActivityText(DataBusyText());
+                }
+                handled = true;
+            } else {
+                handled = TogglePinnedOnSelectedHistoryItem(now).has_value();
+            }
             break;
         case RowAction::DeleteHistory:
             handled = DeleteSelectedHistoryItem();

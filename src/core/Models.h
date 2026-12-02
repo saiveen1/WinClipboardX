@@ -64,6 +64,7 @@ struct FavoriteItem {
     long long createdAt{};
     long long updatedAt{};
     std::wstring searchPreview;
+    bool pinned{false};
 };
 
 }  // namespace winclipboardx

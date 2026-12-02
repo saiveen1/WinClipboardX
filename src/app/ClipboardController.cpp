@@ -142,6 +142,10 @@ std::optional<HistoryItem> ClipboardController::TogglePinnedHistoryItem(const lo
     return history_.TogglePinned(historyId, now);
 }
 
+bool ClipboardController::SetFavoritePinned(const std::wstring& favoriteId, const bool pinned) {
+    return favorites_.SetPinned(favoriteId, pinned);
+}
+
 std::optional<FavoriteItem> ClipboardController::UpdateFavoriteTitleAndNote(
     const std::wstring& favoriteId,
     const std::wstring& title,
