@@ -73,7 +73,6 @@ struct MainWindowChildControlRequest {
 
 struct MainWindowVisibilityRequest {
     HWND window = nullptr;
-    int showCommand = SW_HIDE;
     HWND insertAfter = nullptr;
     int x = 0;
     int y = 0;
@@ -328,7 +327,7 @@ private:
     HWND ReadFocusWindow(HWND targetWindow) const;
     void CapturePasteTargetWindow();
     void RestorePasteTargetWindow(HWND targetWindow) const;
-    void EmitShowRequest();
+    void EmitShowRequest(bool revealWindow = true);
     void ApplyFocusTarget();
     std::optional<MainWindowTabKeyAction> ResolveTabKeyAction(bool shiftPressed) const;
     bool ApplyTabKeyAction(MainWindowTabKeyAction action);

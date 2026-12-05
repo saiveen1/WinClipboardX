@@ -299,7 +299,6 @@ TEST_CASE("main window exposes Win32-flavored create, child-control, and visibil
 
     REQUIRE(visibilityRequests.size() == 1);
     CHECK(visibilityRequests.back().window == hwnd);
-    CHECK(visibilityRequests.back().showCommand == SW_SHOW);
     CHECK(visibilityRequests.back().insertAfter == HWND_TOPMOST);
     CHECK(visibilityRequests.back().width == 420);
     CHECK(visibilityRequests.back().height == 640);
@@ -322,8 +321,8 @@ TEST_CASE("main window exposes Win32-flavored create, child-control, and visibil
 
     REQUIRE(visibilityRequests.size() == 2);
     CHECK(visibilityRequests.back().window == hwnd);
-    CHECK(visibilityRequests.back().showCommand == SW_HIDE);
     CHECK((visibilityRequests.back().setWindowPosFlags & SWP_HIDEWINDOW) != 0U);
+    CHECK((visibilityRequests.back().setWindowPosFlags & SWP_NOZORDER) != 0U);
     CHECK((visibilityRequests.back().setWindowPosFlags & SWP_NOACTIVATE) != 0U);
     CHECK(hideCallbacks == 1);
     CHECK(window.PlatformState().hideRequestCount == 1);
@@ -396,15 +395,16 @@ TEST_CASE("main window anchors the popup to the cursor monitor before falling ba
     hooks.createChildControl = [searchEdit, listControl](const winclipboardx::MainWindowChildControlRequest& request) {
         return request.className == L"EDIT" ? searchEdit : listControl;
     };
-    hooks.readCursorPosition = []() -> std::optional<POINT> {
-        return POINT{2200, 1000};
+    POINT cursor{2200, 1000};
+    hooks.readCursorPosition = [&cursor] {
+        return std::optional{cursor};
     };
     hooks.resolveWorkAreaForPoint = [](POINT point) -> std::optional<RECT> {
-        if (point.x == 2200 && point.y == 1000) {
+        if (point.x >= 1280) {
             return RECT{1280, 0, 2560, 1440};
         }
 
-        return std::nullopt;
+        return RECT{0, 0, 1280, 1024};
     };
     hooks.resolveWorkArea = [](HWND) {
         return RECT{0, 0, 1280, 1024};
@@ -424,6 +424,25 @@ TEST_CASE("main window anchors the popup to the cursor monitor before falling ba
     REQUIRE(visibilityRequests.size() == 1);
     CHECK(visibilityRequests.back().x == 1708);
     CHECK(visibilityRequests.back().y == 348);
+
+    window.SetRowCount(3);
+    window.SetSelectedIndex(2);
+    REQUIRE(window.PlatformState().lastSearchControlRequest.has_value());
+    const auto& edit = *window.PlatformState().lastSearchControlRequest;
+    cursor = POINT{1708 + edit.x - 1, 348 + edit.y};
+    REQUIRE(window.RoutePointerUp(POINT{edit.x - 1, edit.y}, 0)); // Click the frame, not the native edit.
+    CHECK(window.State().FocusTarget() == winclipboardx::PopupFocusTarget::Search);
+    CHECK(window.State().SelectedIndex() == 2);
+    REQUIRE(window.RouteKeyDown('F', winclipboardx::MainWindowKeyModifiers{false, true}));
+    CHECK(window.State().SelectedIndex() == 2);
+    CHECK(visibilityRequests.size() == 1);
+
+    window.HidePopup();
+    cursor = POINT{900, 900};
+    window.FocusSearch();
+    REQUIRE(visibilityRequests.size() == 3);
+    CHECK(visibilityRequests.back().x == 408);
+    CHECK(visibilityRequests.back().y == 248);
 }
 
 TEST_CASE("main window routes child-control notifications through headless read hooks") {

@@ -704,7 +704,7 @@ void ApplyVisibilityRequest(const MainWindowVisibilityRequest& request) {
         return;
     }
 
-    ::ShowWindow(request.window, request.showCommand);
+    // Do not show the popup at its old position before moving to the new anchor.
     ::SetWindowPos(request.window, request.insertAfter, request.x, request.y, request.width,
                    request.height, request.setWindowPosFlags);
 }
@@ -1670,14 +1670,17 @@ void MainWindow::HidePopup() {
 }
 
 void MainWindow::FocusSearch() {
-    if (contentModel_) contentModel_->SetVisible(true);
     ApplyPendingSearch();
-    const auto currentSearch = state_.Search();
-    if (!state_.IsVisible()) {
-        state_.ToggleVisible();
+    if (state_.IsVisible()) {
+        state_.SetFocusTarget(PopupFocusTarget::Search);
+        EmitShowRequest(false);
+        return;
     }
 
-    state_.SetSearch(currentSearch);
+    if (contentModel_) contentModel_->SetVisible(true);
+    state_.ToggleVisible();
+    state_.SetSelectedIndex(0);
+    state_.SetFocusTarget(PopupFocusTarget::Search);
     RefreshContentModel();
     SyncSelectionFromState();
     SyncSearchControl();
@@ -2700,7 +2703,6 @@ MainWindowChildControlRequest MainWindow::BuildListControlRequest() const {
 MainWindowVisibilityRequest MainWindow::BuildVisibilityRequest(const MainWindowShowRequest& request) const {
     MainWindowVisibilityRequest visibilityRequest;
     visibilityRequest.window = hwnd_;
-    visibilityRequest.showCommand = request.activate ? SW_SHOW : SW_SHOWNOACTIVATE;
     visibilityRequest.insertAfter = HWND_TOPMOST;
     const auto createRequest = platformState_.lastCreateRequest.value_or(BuildCreateRequest(instance_));
     const bool useCursorAnchor =
@@ -2754,8 +2756,7 @@ MainWindowVisibilityRequest MainWindow::BuildVisibilityRequest(const MainWindowS
 MainWindowVisibilityRequest MainWindow::BuildHideRequest() const {
     MainWindowVisibilityRequest request;
     request.window = hwnd_;
-    request.showCommand = SW_HIDE;
-    request.setWindowPosFlags = SWP_NOMOVE | SWP_NOSIZE | SWP_HIDEWINDOW | SWP_NOACTIVATE;
+    request.setWindowPosFlags = SWP_NOZORDER | SWP_NOMOVE | SWP_NOSIZE | SWP_HIDEWINDOW | SWP_NOACTIVATE;
     return request;
 }
 
@@ -3798,7 +3799,7 @@ void MainWindow::RestorePasteTargetWindow(const HWND targetWindow) const {
     }
 }
 
-void MainWindow::EmitShowRequest() {
+void MainWindow::EmitShowRequest(const bool revealWindow) {
     const MainWindowShowRequest request{
         true,
         state_.FocusTarget(),
@@ -3809,23 +3810,24 @@ void MainWindow::EmitShowRequest() {
 
     platformState_.lastShowRequest = request;
     ++platformState_.showRequestCount;
-    CapturePasteTargetWindow();
-
-    if (platformHooks_.showWindow) {
-        platformHooks_.showWindow(hwnd_, request);
-    } else {
-        const auto visibilityRequest = BuildVisibilityRequest(request);
-        if (platformHooks_.applyVisibilityRequest) {
-            platformHooks_.applyVisibilityRequest(visibilityRequest);
+    if (revealWindow) {
+        CapturePasteTargetWindow();
+        if (platformHooks_.showWindow) {
+            platformHooks_.showWindow(hwnd_, request);
         } else {
-            ApplyVisibilityRequest(visibilityRequest);
+            const auto visibilityRequest = BuildVisibilityRequest(request);
+            if (platformHooks_.applyVisibilityRequest) {
+                platformHooks_.applyVisibilityRequest(visibilityRequest);
+            } else {
+                ApplyVisibilityRequest(visibilityRequest);
+            }
         }
-    }
 
-    if (request.activate && hwnd_ != nullptr && ::IsWindow(hwnd_) != FALSE) {
-        ::SetForegroundWindow(hwnd_);
+        if (request.activate && hwnd_ != nullptr && ::IsWindow(hwnd_) != FALSE) {
+            ::SetForegroundWindow(hwnd_);
+        }
+        HideListHeaderWindow(listControl_);
     }
-    HideListHeaderWindow(listControl_);
     ApplyFocusTarget();
 
     if (callbacks_.onShow) {
