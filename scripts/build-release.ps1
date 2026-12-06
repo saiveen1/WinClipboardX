@@ -1,8 +1,15 @@
-param([string]$InstallPrefix)
+[CmdletBinding(DefaultParameterSetName='Install')]
+param([Parameter(ParameterSetName='Install')][string]$InstallPrefix,
+      [Parameter(Mandatory,ParameterSetName='BuildOnly')][switch]$BuildOnly)
 
 $ErrorActionPreference = 'Stop'
 
 $root = Split-Path -Parent $PSScriptRoot
+# Both public local build commands publish the same verified executable.
+if (!$BuildOnly -and !$InstallPrefix) {
+    & (Join-Path $PSScriptRoot 'build-portable.ps1')
+    return
+}
 & (Join-Path $PSScriptRoot 'ensure-build-env.ps1') release WinClipboardX -FinalizeBuild {
     param($buildDirectory)
     $objdumpEntry = Select-String -LiteralPath (Join-Path $buildDirectory 'CMakeCache.txt') -Pattern '^CMAKE_OBJDUMP:FILEPATH=(.+)$'
@@ -14,11 +21,11 @@ $root = Split-Path -Parent $PSScriptRoot
         throw 'Release executable still depends on MinGW runtime DLLs; installation cancelled.'
     }
 
-    $installArgs = @('--install', $buildDirectory, '--component', 'Runtime')
-    if ($InstallPrefix) { $installArgs += @('--prefix', $InstallPrefix) }
+    if ($BuildOnly) { return }
+    $installArgs = @('--install', $buildDirectory, '--component', 'Runtime', '--prefix', $InstallPrefix)
     Invoke-BuildCommand install $cmake $installArgs
 
-    $app = if ($InstallPrefix) { Join-Path $InstallPrefix 'WinClipboardX.exe' } else { Join-Path $root 'out\release\WinClipboardX.exe' }
+    $app = Join-Path $InstallPrefix 'WinClipboardX.exe'
     if (-not (Test-Path -LiteralPath $app)) {
         throw "Release executable was not installed: $app"
     }

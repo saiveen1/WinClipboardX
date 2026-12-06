@@ -4,17 +4,21 @@ $ErrorActionPreference = 'Stop'
 if (-not $IsWindows) { throw 'Portable release packaging requires Windows.' }
 $root = Split-Path -Parent $PSScriptRoot
 $expected = & (Join-Path $PSScriptRoot 'get-portable-version.ps1') -ReleaseTag $ReleaseTag
-$run = if ($OutputDirectory) { [IO.Path]::GetFullPath($OutputDirectory) } else { Join-Path $root ('out/portable/' + [guid]::NewGuid().ToString('N')) }
-$stage = Join-Path $run 'staging'
-if ([IO.Directory]::Exists($run)) { throw 'Portable run directory already exists.' }
-$null = [IO.Directory]::CreateDirectory($stage)
-
-# The regular Release build performs its existing import check before this isolated install.
-& (Join-Path $PSScriptRoot 'build-release.ps1') -InstallPrefix $stage
-$app = Join-Path $stage 'WinClipboardX.exe'
-$items = @(Get-ChildItem -LiteralPath $stage -Force -Recurse)
-if ($items.Count -ne 1 -or $items[0].PSIsContainer -or $items[0].Name -cne 'WinClipboardX.exe') {
-    throw 'Release must contain only WinClipboardX.exe.'
+if ($OutputDirectory) {
+    $run = [IO.Path]::GetFullPath($OutputDirectory)
+    $stage = Join-Path $run 'staging'
+    if (Test-Path -LiteralPath $run) { throw 'Portable run directory already exists.' }
+    $null = [IO.Directory]::CreateDirectory($stage)
+    & (Join-Path $PSScriptRoot 'build-release.ps1') -InstallPrefix $stage
+    $app = Join-Path $stage 'WinClipboardX.exe'
+    $items = @(Get-ChildItem -LiteralPath $stage -Force -Recurse)
+    if ($items.Count -ne 1 -or $items[0].PSIsContainer -or $items[0].Name -cne 'WinClipboardX.exe') {
+        throw 'Release must contain only WinClipboardX.exe.'
+    }
+} else {
+    $run = Join-Path $root 'out/release'
+    & (Join-Path $PSScriptRoot 'build-release.ps1') -BuildOnly
+    $app = Join-Path $root 'out/build/local/release/WinClipboardX.exe'
 }
 $version = [Diagnostics.FileVersionInfo]::GetVersionInfo($app)
 $fixedFile = $version.FileMajorPart, $version.FileMinorPart, $version.FileBuildPart, $version.FilePrivatePart -join '.'
@@ -92,6 +96,12 @@ public static class PortableResourceVerifier {
 [PortableResourceVerifier]::Verify($app, 404, (Join-Path $root 'resources/licenses/nlohmann-json-LICENSE.txt'))
 $report = Join-Path $run 'report.json'
 $hash = (Get-FileHash -LiteralPath $app -Algorithm SHA256).Hash
+if (!$OutputDirectory) {
+    $null = [IO.Directory]::CreateDirectory($run)
+    $daily = Join-Path $run 'WinClipboardX.exe'
+    [IO.File]::Move($app, $daily, $true)
+    $app = $daily
+}
 [IO.File]::WriteAllText((Join-Path $run 'SHA256SUMS.txt'), ($hash.ToLowerInvariant() + " *WinClipboardX.exe`n"), [Text.Encoding]::ASCII)
 @{version=$version.FileVersion; architecture='x64'; sha256=$hash; files=@('WinClipboardX.exe')} |
     ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $report

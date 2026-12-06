@@ -49,7 +49,7 @@ pwsh -NoProfile -File ./scripts/build-release.ps1
 .\out\release\WinClipboardX.exe
 ```
 
-To produce and verify the standalone EXE **without launching it**, use `pwsh -NoProfile -File ./scripts/run-check.ps1 PortableRelease`. It writes the executable and its verification report under `out/portable/<run-id>/`.
+To produce and verify the standalone EXE **without launching it**, use `pwsh -NoProfile -File ./scripts/run-check.ps1 PortableRelease`. It replaces `out/release/WinClipboardX.exe` only after verification and writes `report.json` and `SHA256SUMS.txt` alongside it. Repeated local packaging does not retain extra EXEs. For an isolated release or upgrade candidate, pass a fresh `-OutputDirectory` to `scripts/build-portable.ps1` (use `out/portable/<32-hex-package-id>` for the upgrade tool).
 
 ### Publish a version
 

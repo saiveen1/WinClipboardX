@@ -51,7 +51,7 @@ pwsh -NoProfile -File ./scripts/build-release.ps1
 .\out\release\WinClipboardX.exe
 ```
 
-如果只想生成并验证便携版、不启动程序，运行 `pwsh -NoProfile -File ./scripts/run-check.ps1 PortableRelease`。EXE 和验证报告会写入 `out/portable/<run-id>/`。
+如果只想生成并验证便携版、不启动程序，运行 `pwsh -NoProfile -File ./scripts/run-check.ps1 PortableRelease`。验证通过后才替换 `out/release/WinClipboardX.exe`，并在同目录写入 `report.json` 和 `SHA256SUMS.txt`。重复本地打包不会保留额外的 EXE。需要独立发布包或升级候选包时，给 `scripts/build-portable.ps1` 指定新的 `-OutputDirectory`（升级工具要求 `out/portable/<32 位十六进制包 ID>`）。
 
 ### 发布新版本
 
