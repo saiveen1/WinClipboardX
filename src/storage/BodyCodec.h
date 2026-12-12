@@ -14,6 +14,8 @@ namespace winclipboardx {
 // oversized or cannot be represented losslessly. Type, OOM and codec errors still fail.
 // wc_utf16_bytes(TEXT): UTF-16 byte count including embedded NULs, excluding the terminator.
 // wc_unpack(BLOB): the complete checked TEXT, including embedded NULs.
+// wc_match_window(BLOB,TEXT): checked first-hit context for a normalized preview literal,
+// or NULL on a miss. Unlike LIKE, preview matching can see past an embedded NUL.
 // wc_contains(BLOB,TEXT): default LIKE '%literal%' for 1..64 ASCII letters/digits.
 // wc_prefix(BLOB,INTEGER): first 0..4096 Unicode scalars up to (excluding) NUL,
 // like substr(text,1,n). Bounded preview output, NOT an integrity shortcut: even

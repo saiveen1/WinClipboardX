@@ -1,5 +1,6 @@
 #include <doctest/doctest.h>
 
+#include "LegacySchemaFixture.h"
 #include "storage/Database.h"
 #include "storage/HistoryRepository.h"
 #include "storage/FavoritesRepository.h"
@@ -7,6 +8,7 @@
 #include <chrono>
 #include <filesystem>
 #include <stdexcept>
+#include <type_traits>
 #include <vector>
 
 namespace {
@@ -24,10 +26,13 @@ struct CandidateTestDirectory {
 };
 }
 
-TEST_CASE("px1593 sparse pages return count rows and favorite groups from one WAL snapshot") {
+TEST_CASE_TEMPLATE("px1593 sparse pages return count rows and favorite groups from one WAL snapshot",
+                   Packed, std::false_type, std::true_type) {
     using namespace winclipboardx;
     CandidateTestDirectory directory;
-    auto db = Database::OpenFile((directory.path / L"synthetic.db").wstring());
+    auto db = Database::OpenFile((directory.path / L"synthetic.db").wstring(),
+                                 {DatabaseOpenMode::ReadWriteCreate, Packed::value});
+    if (!Packed::value) test::CreateLegacyV5Fixture(*db);
     db->Execute("PRAGMA journal_mode=WAL");
     db->Execute(
         "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<600) "
@@ -70,11 +75,20 @@ TEST_CASE("px1593 sparse pages return count rows and favorite groups from one WA
     SUBCASE("medium filtered IDs and projected fields share the snapshot across a writer commit") {
         db->Execute("UPDATE history_items SET text_content='noise before '||hex(zeroblob(35000)), "
             "source_app='before',paste_count=3 WHERE id IN (599,600)");
+        // Only a large raw text_content BLOB is classified as fullLarge. Packed rows have no raw column.
+        {
+            auto shape = db->Prepare(Packed::value
+                ? L"SELECT count(*) FROM history_items WHERE id IN (599,600) AND text_content IS NULL AND length(text_z)>0"
+                : L"SELECT count(*) FROM history_items WHERE id IN (599,600) AND length(CAST(text_content AS BLOB))>65536");
+            REQUIRE(shape.Step());
+            REQUIRE(shape.ColumnInt(0) == 2);
+        }
         HistoryPageTimings timing;
         HistoryRepository reader(*db, &timing);
         REQUIRE(reader.ListPage(0, 0, L"noise", {}, 512).totalCount == 600);
         db->SetCancellationCheck([&] {
-            if (!modified && timing.sparse.filteredOrder && timing.sparse.fullLarge.rows != 0) {
+            const auto& projected = Packed::value ? timing.sparse.fullOther : timing.sparse.fullLarge;
+            if (!modified && timing.sparse.filteredOrder && projected.rows == 1) {
                 writer->Execute("UPDATE history_items SET text_content='noise after',source_app='after',paste_count=9 WHERE id=599");
                 modified = true;
             }
@@ -86,12 +100,14 @@ TEST_CASE("px1593 sparse pages return count rows and favorite groups from one WA
         REQUIRE(old.size() == 2);
         CHECK(old[1].id == 599);
         CHECK(old[1].textContent.find(L"noise before") == 0);
+        CHECK(old[1].searchPreview.find(L"noise before") == 0);
         CHECK(old[1].sourceApp == L"before");
         CHECK(old[1].pasteCount == 3);
         const auto next = reader.ListPage(1, 1, L"noise", {}, 512);
         REQUIRE(next.size() == 1);
         CHECK(next.front().id == 599);
         CHECK(next.front().textContent == L"noise after");
+        CHECK(next.front().searchPreview == L"noise after");
         CHECK(next.front().sourceApp == L"after");
         CHECK(next.front().pasteCount == 9);
     }

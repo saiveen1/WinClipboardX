@@ -442,9 +442,8 @@ HistoryQueryPage HistoryRepository::ListPage(
         const auto storeEncoding = encoding.Step() ? encoding.ColumnText(0) : std::wstring{};
         const auto body = L"CASE WHEN ?2 IS NOT NULL AND typeof(text_content)='text' THEN ?2 ELSE text_content END";
         auto full = db_.Prepare(HistorySelectSql(packed, textPreviewLength, queryPlan.normalizedQuery, body) + L"WHERE id=?3");
-        const auto previewBody = LogicalBodySql(packed, BodyStore::History, body);
-        auto excerpt = db_.Prepare(L"SELECT " + SearchPreviewSql({previewBody.c_str(), L"image_rel_path", L"thumb_rel_path"},
-            queryPlan.normalizedQuery) + L" FROM history_items WHERE id=?3");
+        auto excerpt = db_.Prepare(L"SELECT " + HistorySearchPreviewSql(packed, queryPlan.normalizedQuery, body) +
+                                   L" FROM history_items WHERE id=?3");
         bool checkedTimeIndex = false;
         std::optional<Database::Statement> timeProof, indexedFull;
         const auto verifiedCapture = [&](long long id, long long rank, long long updated) -> std::optional<long long> {

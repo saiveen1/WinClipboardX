@@ -5,6 +5,7 @@
 #include "storage/SearchPreview.h"
 
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -67,6 +68,80 @@ TEST_CASE("search preview expression is valid when disabled or given no source c
         REQUIRE(statement.Step());
         CHECK(statement.ColumnText(0).empty());
     }
+}
+
+TEST_CASE("packed preview windows agree with full-field SQLite across encodings and literal boundaries") {
+    for (const auto encoding : {"UTF-8", "UTF-16le", "UTF-16be"}) {
+        INFO(encoding);
+        auto db = Database::OpenInMemory({DatabaseOpenMode::ReadWriteCreate, false});
+        db->Execute((std::string("PRAGMA encoding='") + encoding + "'").c_str());
+        db->Execute("CREATE TABLE cases(original TEXT, text_z BLOB NOT NULL, note TEXT)");
+        auto insert = db->Prepare(L"INSERT INTO cases VALUES(?1, wc_pack(?1), 'note Needle 中文')");
+        const std::wstring pad(65536, L'x');
+        std::wstring emoji;
+        for (int i = 0; i < 240; ++i) emoji += L"🍬";
+        int sample = 0;
+        const auto check = [&](const std::wstring& body, const std::wstring& query) {
+            ++sample;
+            INFO("sample=" << sample);
+            db->Execute("DELETE FROM cases");
+            insert.Bind(1, body);
+            insert.Execute();
+            insert.Reset();
+            const auto actual = SearchPreviewSql({L"NULL", L"note"}, query, L"text_z");
+            const auto expected = test::ReferenceSearchPreviewSql({L"original", L"note"});
+            auto row = db->Prepare(L"SELECT (" + actual + L") IS (" + expected + L") FROM cases");
+            row.Bind(1, query);
+            REQUIRE(row.Step());
+            CHECK(row.ColumnInt(0) == 1);
+        };
+        check(pad + emoji + L"NeEdLe" + emoji + L"needle", L"needle");
+        check(pad + emoji + L"中文🍬" + emoji, L"中文🍬");
+        check(pad + L"\u0161aa\u0161b" + pad, L"a\u0161b"); // 'a' and U+0161 share a shift slot.
+        check(pad + L"\ufeff" + std::wstring(12, L'x') + L"NEEDLE", L"needle");
+        check(pad + L"%%_" + pad, L"%%_");
+        check(pad + std::wstring(300, L'Q') + L"!", std::wstring(300, L'q') + L"!");
+        check(pad + L'\0' + pad + L"NEEDLE", L"needle");
+        check(pad + L'\0' + pad + L"中文", L"中文");
+        check(pad + std::wstring(L"A\0B", 3) + pad, std::wstring(L"a\0b", 3));
+        check(pad, L"needle"); // A miss must fall through to the note.
+        check(pad, L"中文");
+        check(pad + L"\ufffd" + pad, std::wstring(1, static_cast<wchar_t>(0xd800)));
+        check(pad + L"\ufffd" + pad, L"\ufffd");
+        check(pad + L"🍬" + pad, L"🍬");
+    }
+}
+
+TEST_CASE("packed preview returns only the hit window and evaluates the frame once per excerpt") {
+    auto db = Database::OpenInMemory();
+    db->Execute("CREATE TABLE cases(text_z BLOB NOT NULL)");
+    auto insert = db->Prepare(L"INSERT INTO cases VALUES(wc_pack(?))");
+    const auto body = std::wstring(131072, L'x') + L"NeEdLe" + std::wstring(512, L'界');
+    insert.Bind(1, body);
+    insert.Execute();
+    auto sizes = db->Prepare(L"SELECT wc_utf16_bytes(wc_unpack(text_z)), wc_utf16_bytes(wc_match_window(text_z,'needle')), "
+                              L"wc_match_window(text_z,'absent') IS NULL FROM cases");
+    REQUIRE(sizes.Step());
+    CHECK(sizes.ColumnInt(0) == static_cast<int>(2 * body.size()));
+    CHECK(sizes.ColumnInt(1) == 2 * (13 + 221));
+    CHECK(sizes.ColumnInt(2) == 1);
+    const auto calls = [&](const std::wstring& expression, const wchar_t* function) {
+        auto plan = db->Prepare(L"EXPLAIN SELECT " + expression + L" FROM cases");
+        int count = 0;
+        while (plan.Step()) if (plan.ColumnText(5) == function) ++count;
+        return count;
+    };
+    for (const std::wstring query : {L"needle", L"界"}) {
+        const auto before = SearchPreviewSql({L"wc_unpack(text_z)"}, query);
+        const auto after = SearchPreviewSql({L"NULL"}, query, L"text_z");
+        CHECK(calls(before, L"wc_unpack(1)") == (query == L"界" ? 2 : 1));
+        CHECK(calls(after, L"wc_match_window(2)") == 1);
+        CHECK(calls(after, L"wc_unpack(1)") == 0);
+    }
+    // Change the last checksum byte without truncating the frame. The first scalar already matches.
+    auto corrupt = db->Prepare(L"SELECT wc_match_window(CAST(substr(text_z,1,length(text_z)-1) || "
+        L"CASE substr(text_z,-1) WHEN X'00' THEN X'01' ELSE X'00' END AS BLOB), 'x') FROM cases");
+    CHECK_THROWS_AS(corrupt.Step(), std::runtime_error);
 }
 
 TEST_CASE("px1593 folded previews read a deep body once and project only its hit window") {

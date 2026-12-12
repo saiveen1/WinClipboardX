@@ -1,4 +1,5 @@
 #include "storage/BodyCodec.h"
+#include "storage/SearchMatchWindow.h"
 
 #include <algorithm>
 #include <array>
@@ -256,12 +257,27 @@ Frame Blob(sqlite3_value* value) {
     Require(p && n > 0, "Missing body frame");
     return {p, static_cast<size_t>(n)};
 }
-void ReturnText(sqlite3_context* ctx, std::wstring text) {
+void ReturnText(sqlite3_context* ctx, std::wstring_view text) {
     // sqlite3_result_text16 interprets a leading BOM. Escape a literal BOM or swapped BOM as data.
-    if (!text.empty() && (text.front() == 0xfeff || text.front() == 0xfffe)) text.insert(text.begin(), 0xfeff);
-    Sql().result_text16(ctx, text.c_str(), static_cast<int>(2 * text.size()), reinterpret_cast<Destroy>(-1));
+    std::wstring escaped;
+    if (!text.empty() && (text.front() == 0xfeff || text.front() == 0xfffe)) {
+        escaped.reserve(text.size() + 1);
+        escaped += static_cast<wchar_t>(0xfeff);
+        escaped += text;
+        text = escaped;
+    }
+    Sql().result_text16(ctx, text.data(), static_cast<int>(2 * text.size()), reinterpret_cast<Destroy>(-1));
 }
-enum class Op { Pack, PackLegacy, Utf16Bytes, Unpack, Contains, Prefix };
+void ReturnMatchWindow(sqlite3_context* ctx, Frame frame, std::wstring_view literal) {
+    const auto body = Unpack(frame); // Even a hit at the start must validate the entire frame.
+    const auto* first = body.data();
+    const auto* end = first + body.size();
+    const int n = static_cast<int>(literal.size());
+    const auto* hit = FindFoldedHit(first, end, literal.data(), n);
+    if (hit != end) ReturnText(ctx, MatchWindow(first, end, hit, n));
+    // No literal hit: leave the result NULL so metadata and paths remain searchable.
+}
+enum class Op { Pack, PackLegacy, Utf16Bytes, Unpack, MatchWindow, Contains, Prefix };
 template<Op op> void Evaluate(sqlite3_context* ctx, int, sqlite3_value** argv) noexcept {
     const auto& api = Sql();
     try {
@@ -274,6 +290,8 @@ template<Op op> void Evaluate(sqlite3_context* ctx, int, sqlite3_value** argv) n
             api.result_int(ctx, static_cast<int>(Text(argv[0]).size() * sizeof(wchar_t)));
         } else if constexpr (op == Op::Unpack) {
             ReturnText(ctx, Unpack(Blob(argv[0])));
+        } else if constexpr (op == Op::MatchWindow) {
+            ReturnMatchWindow(ctx, Blob(argv[0]), Text(argv[1]));
         } else if constexpr (op == Op::Contains) {
             const auto word = Text(argv[1]);
             api.result_int(ctx, Contains(Unpack(Blob(argv[0])), word));
@@ -300,6 +318,7 @@ void RegisterBodyFunctions(sqlite3* db, HMODULE sqliteModule) {
         {"wc_pack_legacy", 1, innocuous, Evaluate<Op::PackLegacy>}, // retains anomalous TEXT verbatim in packing triggers
         {"wc_utf16_bytes", 1, innocuous, Evaluate<Op::Utf16Bytes>},
         {"wc_unpack", 1, directOnly, Evaluate<Op::Unpack>},
+        {"wc_match_window", 2, directOnly, Evaluate<Op::MatchWindow>},
         {"wc_contains", 2, directOnly, Evaluate<Op::Contains>},
         {"wc_prefix", 2, directOnly, Evaluate<Op::Prefix>}
     };

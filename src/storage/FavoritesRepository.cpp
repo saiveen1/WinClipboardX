@@ -70,13 +70,13 @@ std::wstring BaseFavoriteSelectSql(bool packed, bool hasPins, const int textPrev
             ? L"substr(" + value + L", 1, " + std::to_wstring(textPreviewLength) + L")"
             : value;
     };
-    const auto previewBody = LogicalBodySql(packed, BodyStore::Favorite);
     return
         L"SELECT id, COALESCE(source_history_id, 0), " + project(L"title") + L", " + project(L"note") +
         L", item_kind, " + ProjectBodySql(packed, BodyStore::Favorite, textPreviewLength) + L", "
         L"COALESCE(image_rel_path, ''), COALESCE(thumb_rel_path, ''), "
         L"COALESCE(group_name, ''), order_rank, paste_count, created_at, updated_at, " +
-        SearchPreviewSql({previewBody.c_str(), L"note", L"title", L"image_rel_path", L"thumb_rel_path"}, previewQuery) +
+        SearchPreviewSql({L"text_content", L"note", L"title", L"image_rel_path", L"thumb_rel_path"}, previewQuery,
+                         packed ? BodyFrameSql(BodyStore::Favorite) : nullptr) +
         (hasPins ? L", EXISTS(SELECT 1 FROM favorite_pins WHERE favorite_id=favorites.id)" : L", 0") +
         L" AS pinned FROM favorites ";
 }

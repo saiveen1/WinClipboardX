@@ -3,6 +3,7 @@
 #include "storage/BodyCodec.h"
 #include "storage/BodyScreen.h"
 #include "storage/Schema.h"
+#include "storage/SearchMatchWindow.h"
 
 #include <algorithm>
 #include <cstring>
@@ -163,30 +164,6 @@ struct Api {
 
 const Api& GetApi();
 
-unsigned char FoldAscii(unsigned char ch) noexcept {
-    return ch >= 'A' && ch <= 'Z' ? static_cast<unsigned char>(ch + ('a' - 'A')) : ch;
-}
-
-const char* FindFoldedHit(const char* field, const char* end, const char* literal, int n) noexcept {
-    const auto equal = [](unsigned char a, unsigned char b) { return FoldAscii(a) == b; };
-    if (n > end - field) return end;
-    if (n < 3 || end - field < 4096) return std::search(field, end, literal, literal + n, equal);
-
-    // Horspool: skip impossible starts in large bodies, with a fixed-size table even for long literals.
-    unsigned char shifts[256];
-    const int span = n < 255 ? n : 255;
-    std::fill_n(shifts, 256, static_cast<unsigned char>(span));
-    for (int distance = span - 1; distance > 0; --distance)
-        shifts[static_cast<unsigned char>(literal[n - 1 - distance])] = static_cast<unsigned char>(distance);
-    for (auto p = field; end - p >= n;) {
-        const auto last = FoldAscii(static_cast<unsigned char>(p[n - 1]));
-        if (last == static_cast<unsigned char>(literal[n - 1]) &&
-            std::equal(p, p + n - 1, literal, literal + n - 1, equal)) return p;
-        p += shifts[last];
-    }
-    return end;
-}
-
 bool MayContainFoldedWord(const wchar_t* text, const wchar_t* end, const wchar_t* word, int n) noexcept {
     const auto equal = [](wchar_t a, wchar_t b) { return (a | 0x20) == b; }; // Lowercase ASCII word; LIKE handles false positives.
 #if defined(__SSE2__) || defined(_M_X64)
@@ -241,25 +218,14 @@ void FoldedMatch(sqlite3_context* context, int, sqlite3_value** args) noexcept {
     const auto hit = FindFoldedHit(field, end, literal, n);
     if constexpr (ReturnWindow) {
         if (hit == end) return; // NULL lets COALESCE try the next field.
-        // Keep one extra character on either side so SQLite can still decide both ellipses.
-        auto start = hit;
-        for (int i = 0; i < 13 && start != field; ++i) {
-            do { --start; } while (start != field && (static_cast<unsigned char>(*start) & 0xc0) == 0x80);
-        }
-        // SQLite's substr/length and instr differ at NUL. Keep that prefix for SQLite itself.
-        if (std::memchr(field, 0, static_cast<size_t>(start - field))) start = field;
-        auto stop = hit;
-        for (int i = 0; i < 221 && stop != end; ++i) {
-            do { ++stop; } while (stop != end && (static_cast<unsigned char>(*stop) & 0xc0) == 0x80);
-        }
-        if (stop < hit + n) stop = hit + n; // A long literal must still match in the window.
-        api.result_text(context, start, static_cast<int>(stop - start), SqliteTransient());
+        const auto window = MatchWindow(field, end, hit, n);
+        api.result_text(context, window.data(), static_cast<int>(window.size()), SqliteTransient());
     } else {
         if (!n) { api.result_int(context, 1); return; }
         if (hit == end) { api.result_int(context, 0); return; }
         int position = 1;
         for (auto p = field; p < hit; ++position) {
-            do { ++p; } while (p < hit && (static_cast<unsigned char>(*p) & 0xc0) == 0x80);
+            do { ++p; } while (p < hit && IsContinuation(*p));
         }
         api.result_int(context, position);
     }

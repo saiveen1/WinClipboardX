@@ -29,11 +29,14 @@ inline HistoryItem ReadHistoryItem(Database::Statement& row) {
     return item;
 }
 
+inline std::wstring HistorySearchPreviewSql(bool packed, std::wstring_view query, const wchar_t* body) {
+    return SearchPreviewSql({body, L"image_rel_path", L"thumb_rel_path"}, query,
+                            packed ? BodyFrameSql(BodyStore::History) : nullptr);
+}
+
 inline std::wstring HistorySelectSql(bool packed, int textPreviewLength, std::wstring_view previewQuery = {},
                                     const wchar_t* body = L"text_content", bool indexedMetadata = false) {
     const auto text = ProjectBodySql(packed, BodyStore::History, textPreviewLength, body);
-    // A hit can be beyond the projected text (and even beyond an embedded NUL).
-    const auto previewBody = LogicalBodySql(packed, BodyStore::History, body);
     const auto dedupKey = textPreviewLength > 0 ? L"''" : L"COALESCE(dedup_key, '')";
     const auto metadata = indexedMetadata ? L"?4, paste_count, ?5, ?6, ?7" : L"is_pinned, paste_count, order_rank, created_at, updated_at";
     return
@@ -41,8 +44,7 @@ inline std::wstring HistorySelectSql(bool packed, int textPreviewLength, std::ws
         L"COALESCE(thumb_rel_path, ''), COALESCE(legacy_content_type, ''), COALESCE(source_app, ''), "
         + dedupKey + L", " + metadata + L", "
         L"COALESCE(imported_legacy_id, 0), COALESCE(imported_legacy_uuid, ''), " +
-        SearchPreviewSql({previewBody.c_str(), L"image_rel_path", L"thumb_rel_path"}, previewQuery) + L" "
-        L"FROM history_items ";
+        HistorySearchPreviewSql(packed, previewQuery, body) + L" FROM history_items ";
 }
 
 // The v5 read-only performance probes also construct raw projection statements directly.

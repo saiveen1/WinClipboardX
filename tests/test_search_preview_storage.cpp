@@ -3,7 +3,6 @@
 #include "LegacySchemaFixture.h"
 #include "ReferenceSearchPreview.h"
 #include "storage/Database.h"
-#include "storage/Schema.h"
 #include "storage/HistoryRepository.h"
 #include "storage/FavoritesRepository.h"
 
@@ -215,7 +214,7 @@ TEST_CASE("history projections preserve every field and stable order across sear
     PreviewRepositoryFixture fixture;
     auto& db = *fixture.database;
     const std::vector<std::wstring> bodies{
-        L"broadtoken " + std::wstring(500, L'界') + L"😀" + std::wstring(66000, L'x') + L" Needle 末尾",
+        L"broadtoken " + std::wstring(500, L'界') + L"😀" + std::wstring(132000, L'x') + L" Needle 末尾",
         L"Broadtoken Needle 😀 第二 " + std::wstring(70000, L'y'),
         L"broadtoken 😀 第三 " + std::wstring(1500, L'z') + L" NEEDLE 尾 " + std::wstring(70000, L'q'),
         L"broadtoken needle 短文本"};
@@ -242,22 +241,26 @@ TEST_CASE("history projections preserve every field and stable order across sear
     db.Execute("WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<508) "
         "INSERT INTO history_items(id,item_kind,text_content,dedup_key,search_terms,order_rank,created_at,updated_at) "
         "SELECT 1000+x,'text','broadtoken filler ' || x,'filler-' || x,'broadtoken',-x,1,1 FROM n");
+    REQUIRE(db.Prepare(L"SELECT 1 FROM history_bodies WHERE doc=101").Step());
+    REQUIRE(db.Prepare(L"SELECT 1 FROM history_items WHERE id=103 AND length(text_z)>0").Step());
 
     const auto checkPage = [&](const std::wstring& query, int offset, int limit, int length,
                                int total, const std::vector<long long>& ids) {
         INFO("offset=" << offset << " projection=" << length << " total=" << total);
         const auto text = length > 0
-            ? L"substr(COALESCE(text_content,''),1," + std::to_wstring(length) + L")"
-            : std::wstring(L"COALESCE(text_content,'')");
+            ? L"substr(COALESCE(original,''),1," + std::to_wstring(length) + L")"
+            : std::wstring(L"COALESCE(original,'')");
         const auto snippet = query.empty() ? std::wstring(L"''")
-            : test::ReferenceSearchPreviewSql({L"text_content", L"image_rel_path", L"thumb_rel_path"});
+            : test::ReferenceSearchPreviewSql({L"original", L"image_rel_path", L"thumb_rel_path"});
         auto sql = L"SELECT id, item_kind, " + text +
             L", COALESCE(image_rel_path,''), COALESCE(thumb_rel_path,''), COALESCE(legacy_content_type,''), "
             L"COALESCE(source_app,''), " + std::wstring(length > 0 ? L"''" : L"COALESCE(dedup_key,'')") +
             L", is_pinned, paste_count, order_rank, created_at, updated_at, imported_legacy_id, "
-            L"COALESCE(imported_legacy_uuid,''), " + snippet + L", count(*) OVER () FROM history_items ";
+            L"COALESCE(imported_legacy_uuid,''), " + snippet + L", count(*) OVER () FROM ("
+            L"SELECT h.*, CASE WHEN h.text_z IS NULL THEN h.text_content WHEN length(h.text_z)>0 THEN wc_unpack(h.text_z) "
+            L"ELSE wc_unpack((SELECT frame FROM history_bodies WHERE doc=h.id)) END AS original FROM history_items h) ";
         if (!query.empty()) {
-            sql += L"WHERE (item_kind='text' AND (text_content LIKE ?2 OR id IN "
+            sql += L"WHERE (item_kind='text' AND (original LIKE ?2 OR id IN "
                 L"(SELECT rowid FROM history_fts WHERE history_fts MATCH ?3))) "
                 L"OR image_rel_path LIKE ?2 OR thumb_rel_path LIKE ?2 ";
         }
@@ -300,7 +303,7 @@ TEST_CASE("history projections preserve every field and stable order across sear
 
     auto writer = db.Clone();
     REQUIRE(writer);
-    writer->Execute("UPDATE history_items SET text_content='writer Broadtoken Needle ' || text_content, "
+    writer->Execute("UPDATE history_items SET text_content='writer Broadtoken Needle ' || wc_unpack(text_z), "
         "image_rel_path='writer/Broadtoken-Needle.png', thumb_rel_path='writer/thumb.png', "
         "legacy_content_type='writer-legacy', source_app='writer-source', dedup_key='writer-key', "
         "is_pinned=0, paste_count=77, order_rank=9999, created_at=1700000099999, updated_at=7777, "
@@ -321,7 +324,9 @@ TEST_CASE("history projections preserve every field and stable order across sear
 }
 
 TEST_CASE("large projected rows survive ordinary prefetch within a bounded protected share") {
-    auto db = Database::OpenInMemory();
+    // These cache and index tests require physically large raw text_content, not a packed frame.
+    auto db = Database::OpenInMemory({DatabaseOpenMode::ReadWriteCreate, false});
+    test::CreateLegacyV5Fixture(*db);
     db->Execute("WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<17) "
         "INSERT INTO history_items(id,item_kind,text_content,dedup_key,search_terms,is_pinned,order_rank,created_at,updated_at) "
         "SELECT x,'text','marble orbit '||printf('%070000d',x),'k','marble orbit',1,x,x,x FROM n");
@@ -373,7 +378,7 @@ TEST_CASE("large projected rows survive ordinary prefetch within a bounded prote
 TEST_CASE("cold sparse history projections verify created values without changing ordered metadata") {
     auto db = Database::OpenInMemory({DatabaseOpenMode::ReadWriteCreate, false});
     db->Execute("PRAGMA encoding='UTF-8'");
-    EnsureSchema(*db);
+    test::CreateLegacyV5Fixture(*db);
     db->Execute(
         "WITH cases(id,pinned,rank_value,created,updated) AS (VALUES "
         "(101,1,800,1700000000123,1700000000123)," // updated key
@@ -541,7 +546,7 @@ TEST_CASE("cold sparse history projections verify created values without changin
 TEST_CASE("medium filtered history pages verify large created values without changing SQL projections") {
     auto db = Database::OpenInMemory({DatabaseOpenMode::ReadWriteCreate, false});
     db->Execute("PRAGMA encoding='UTF-8'");
-    EnsureSchema(*db);
+    test::CreateLegacyV5Fixture(*db);
     db->Execute("WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<513) "
         "INSERT INTO history_items(id,item_kind,text_content,image_rel_path,thumb_rel_path,legacy_content_type,"
         "source_app,dedup_key,search_terms,is_pinned,paste_count,order_rank,created_at,updated_at,"
