@@ -412,6 +412,7 @@ Json RepositoryPhases(const HistoryPageTimings& t, Clock::time_point returned) {
             {"large_rows_with_accepted_prefix", s.fullLarge.acceptedPrefixes + s.cachedLarge.acceptedPrefixes},
             {"index_verified_created_rows", s.verifiedCreatedRows},
             {"shared_frame_rows", s.sharedFrameRows},
+            {"reused_frame_excerpts", s.reusedFrameExcerpts},
             {"totals", rowJson(totals)},
             {"full_row", {{"large", rowJson(s.fullLarge)}, {"other_or_unchecked", rowJson(s.fullOther)}}},
             {"cached_excerpt", {{"large", rowJson(s.cachedLarge)}, {"other_or_unchecked", rowJson(s.cachedOther)}}}};

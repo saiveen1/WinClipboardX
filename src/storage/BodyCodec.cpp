@@ -12,6 +12,9 @@
 #include <type_traits>
 #include <vector>
 
+#if defined(__SSE2__) || defined(_M_X64)
+#include <emmintrin.h>
+#endif
 #include <zstd.h>
 
 namespace winclipboardx {
@@ -72,7 +75,20 @@ template<class Visit> void Scalars(std::wstring_view text, wchar_t& high, Visit 
 }
 void Validate(std::wstring_view text) {
     wchar_t high = 0;
-    Scalars(text, high, [](wchar_t, wchar_t) {});
+    const auto ignore = [](wchar_t, wchar_t) {};
+#if defined(__SSE2__) || defined(_M_X64)
+    // Only D800-DFFF need pairing. A high surrogate from the previous block
+    // must be consumed even when the next block contains no surrogates.
+    constexpr size_t units = sizeof(__m128i) / sizeof(wchar_t);
+    while (text.size() >= units) {
+        __m128i block;
+        std::memcpy(&block, text.data(), sizeof(block));
+        const auto pairs = _mm_cmpeq_epi16(_mm_srli_epi16(block, 11), _mm_set1_epi16(0xd800 >> 11));
+        if (high || _mm_movemask_epi8(pairs)) Scalars(text.substr(0, units), high, ignore);
+        text.remove_prefix(units);
+    }
+#endif
+    Scalars(text, high, ignore);
     RequireText(!high, "Invalid trailing UTF-16 surrogate");
 }
 std::vector<unsigned char> Pack(std::wstring_view text, size_t sourceBytes) {
@@ -93,11 +109,16 @@ std::vector<unsigned char> Pack(std::wstring_view text, size_t sourceBytes) {
     frame.resize(used);
     return frame;
 }
+std::wstring_view DecodeInto(Frame frame, wchar_t* output, size_t bytes) {
+    Require(Checked(Z(decompress)(output, bytes, frame.p, frame.n)) == bytes, "Body frame size mismatch");
+    const std::wstring_view body(output, bytes / sizeof(wchar_t));
+    Validate(body);
+    return body;
+}
 std::wstring Unpack(Frame frame) {
     const size_t n = RawSize(frame);
     std::wstring out(n / 2, L'\0');
-    Require(Checked(Z(decompress)(out.data(), n, frame.p, frame.n)) == n, "Body frame size mismatch");
-    Validate(out);
+    DecodeInto(frame, out.data(), n);
     return out;
 }
 std::wstring Prefix(Frame frame, int chars) {
@@ -310,13 +331,18 @@ template<Op op> void Evaluate(sqlite3_context* ctx, int, sqlite3_value** argv) n
 
 BodyProjection ProjectBodyFrame(std::string_view frame, int chars, std::wstring_view literal) {
     Require(chars > 0 && chars <= kMaxPrefix && !literal.empty(), "Invalid search projection");
-    const auto body = Unpack({reinterpret_cast<const unsigned char*>(frame.data()), frame.size()});
+    const Frame packed{reinterpret_cast<const unsigned char*>(frame.data()), frame.size()};
+    const auto bytes = RawSize(packed);
+    // C++17 make_unique would zero the entire large frame before zstd overwrites it.
+    // DecodeInto verifies complete output before reading any of the scratch space.
+    std::unique_ptr<wchar_t[]> scratch(new wchar_t[bytes / sizeof(wchar_t)]);
+    const auto body = DecodeInto(packed, scratch.get(), bytes);
     size_t end = 0;
     while (chars-- > 0 && end < body.size() && body[end]) {
         ++end;
         if (end < body.size() && IsContinuation(body[end])) ++end;
     }
-    return {body.substr(0, end), std::wstring(BodyMatchWindow(body, literal))};
+    return {std::wstring(body.substr(0, end)), std::wstring(BodyMatchWindow(body, literal))};
 }
 
 void RegisterBodyFunctions(sqlite3* db, HMODULE sqliteModule) {

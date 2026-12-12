@@ -5,6 +5,7 @@
 #include "storage/BodyCodec.h"
 #include "storage/SearchCandidates.h"
 #include "storage/HistoryProjection.h"
+#include "storage/SearchMatchWindow.h"
 
 #include <algorithm>
 #include <iterator>
@@ -393,13 +394,15 @@ HistoryQueryPage HistoryRepository::ListPage(
 
     const auto& matchedIds = canCache ? countCache_->matchedIds : collectedIds;
     const bool sparsePage = !matchedIds.empty() && matchedIds.size() <= kSparsePageIdLimit;
-    const auto protect = [&](std::list<HistoryItem>::iterator row) {
+    const auto& needle = queryPlan.normalizedQuery;
+    const bool plainWord = UsePackedLiteral(queryPlan, packed);
+    const auto protect = [&](std::list<CachedProjection>::iterator row) {
         largeProjections_.splice(largeProjections_.end(), projections_, row);
         if (largeProjections_.size() > kProtectedLargeRows)
             projections_.splice(projections_.end(), largeProjections_, largeProjections_.begin());
     };
-    const auto cachedRow = [&](long long id, bool largeBody) -> const HistoryItem* {
-        const auto matches = [id](const HistoryItem& item) { return item.id == id; };
+    const auto cachedRow = [&](long long id, bool largeBody) -> const CachedProjection* {
+        const auto matches = [id](const CachedProjection& row) { return row.item.id == id; };
         const auto large = std::find_if(largeProjections_.begin(), largeProjections_.end(), matches);
         if (large != largeProjections_.end()) {
             largeProjections_.splice(largeProjections_.end(), largeProjections_, large);
@@ -411,15 +414,35 @@ HistoryQueryPage HistoryRepository::ListPage(
         return &*row; // Splicing preserves the row, without copying its fields.
     };
     // Ordinary prefetch must not evict every expensive projection. Both lists share the original cap.
-    const auto remember = [&](const HistoryItem& item, bool largeBody = false) {
+    const auto remember = [&](const HistoryItem& item, bool largeBody = false, bool sideHit = false) {
         if (!canCache || textPreviewLength <= 0 || item.textContent.size() < static_cast<size_t>(textPreviewLength) ||
             item.textContent.size() + item.imageRelPath.size() + item.thumbRelPath.size() + item.legacyContentType.size() +
             item.sourceApp.size() + item.importedLegacyUuid.size() + item.searchPreview.size() > 8192 ||
             cachedRow(item.id, largeBody)) return;
         if (projections_.size() + largeProjections_.size() == kProjectionRows) projections_.pop_front();
-        projections_.push_back(item);
-        projections_.back().searchPreview.clear(); // Every query computes its own excerpt.
-        if (largeBody) protect(std::prev(projections_.end()));
+        projections_.push_back({item});
+        auto& entry = projections_.back();
+        if (sideHit && plainWord) {
+            // Only an actual body hit qualifies, never a path or FTS-only alias. Neither
+            // ellipsis can introduce an ASCII word or complete one cut off by clipping.
+            const auto* start = item.searchPreview.data();
+            const auto* end = start + item.searchPreview.size();
+            const auto* hit = FindFoldedHit(start, end, needle.data(), static_cast<int>(needle.size()));
+            if (hit != end) {
+                entry.firstHit = hit - start;
+                entry.hitUnits = needle.size();
+            }
+        }
+        if (!entry.hitUnits) entry.item.searchPreview.clear();
+        if (largeBody || entry.hitUnits) protect(std::prev(projections_.end()));
+    };
+    const auto sameFirstHit = [&](const CachedProjection& entry) {
+        if (!entry.hitUnits || !plainWord || needle.size() < entry.hitUnits ||
+            entry.firstHit + needle.size() > entry.item.searchPreview.size()) return false;
+        // A longer literal matching at this exact offset cannot occur earlier: its
+        // prefix would have been an earlier hit for the original query.
+        const auto* hit = entry.item.searchPreview.data() + entry.firstHit;
+        return FindFoldedHit(hit, hit + needle.size(), needle.data(), static_cast<int>(needle.size())) == hit;
     };
     const bool includeSearchPreview = !queryPlan.normalizedQuery.empty();
     const auto order = sortMode == HistorySortMode::ListOrder
@@ -510,6 +533,16 @@ HistoryQueryPage HistoryRepository::ListPage(
                 rowTiming->cacheReset += now - prefixEnd;
                 segment = now;
             }
+            if (cached && sameFirstHit(*cached)) {
+                page.items.push_back(cached->item);
+                if (timings_) {
+                    ++timings_->sparse.reusedFrameExcerpts;
+                    const auto now = Clock::now();
+                    rowTiming->materialize += now - segment;
+                    segment = now;
+                }
+                continue;
+            }
             std::optional<long long> capture;
             if (orderKeysAvailable && largeBody && !fromCache) {
                 capture = verifiedCapture(id, ordered.ColumnInt64(2), ordered.ColumnInt64(3));
@@ -551,7 +584,7 @@ HistoryQueryPage HistoryRepository::ListPage(
             if (!fromCache) {
                 page.items.push_back(ReadHistoryItem(row));
             } else {
-                page.items.push_back(*cached);
+                page.items.push_back(cached->item);
                 page.items.back().searchPreview = row.ColumnText(0);
             }
             if (timings_) {
@@ -559,7 +592,7 @@ HistoryQueryPage HistoryRepository::ListPage(
                 rowTiming->materialize += now - segment;
                 segment = now;
             }
-            if (!fromCache) remember(page.items.back(), largeBody);
+            if (!fromCache) remember(page.items.back(), largeBody, shared && !shared->window.empty());
             row.Reset();
             if (timings_) {
                 const auto now = Clock::now();

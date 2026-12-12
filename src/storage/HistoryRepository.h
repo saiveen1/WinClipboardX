@@ -34,7 +34,7 @@ struct HistoryPageTimings {
         bool measured = false;
         bool filteredOrder = false; // Medium list pages select ordered IDs using the original predicates.
         Clock::duration setup{}, orderedIds{};
-        size_t pageRows = 0, verifiedCreatedRows = 0, sharedFrameRows = 0;
+        size_t pageRows = 0, verifiedCreatedRows = 0, sharedFrameRows = 0, reusedFrameExcerpts = 0;
         // Other includes rows whose prefix check did not reach blob_bytes.
         SparseRowTimings fullLarge{}, fullOther{}, cachedLarge{}, cachedOther{};
     } sparse;
@@ -105,11 +105,16 @@ private:
         long long id = 0;
         std::weak_ptr<const std::wstring> body;
     };
+    struct CachedProjection {
+        HistoryItem item;
+        // Offset and length in the rendered excerpt; never retain a copy of the query.
+        size_t firstHit = 0, hitUnits = 0;
+    };
     Database& db_;
     HistoryPageTimings* timings_;
     mutable std::optional<CountCache> countCache_;
     mutable int projectionLength_ = 0;
-    mutable std::list<HistoryItem> projections_, largeProjections_;
+    mutable std::list<CachedProjection> projections_, largeProjections_;
     mutable PreviewRef lastPreview_{};
 };
 

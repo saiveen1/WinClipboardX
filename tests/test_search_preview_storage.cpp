@@ -249,6 +249,50 @@ TEST_CASE("packed side frames share one checked decode for list text and deep se
     check(L"needle", 512, 1);
 }
 
+TEST_CASE("packed excerpt reuse requires the original first body hit in the same snapshot") {
+    auto db = Database::OpenInMemory();
+    HistoryPageTimings timing;
+    HistoryRepository history(*db, &timing);
+    const std::wstring pad(132000, L' ');
+    std::wstring body = L"conifer" + pad + L"🍬 ConNection" + std::wstring(400, L' ') + L"connector 中文";
+    history.InsertText(body, L"key", false, 1);
+    db->Execute("UPDATE history_items SET image_rel_path='pathfallback.png'");
+    const auto check = [&](const std::wstring& query, size_t reused, int chars = 512) {
+        const auto page = history.ListPage(0, 1, query, {}, chars);
+        REQUIRE(page.size() == 1);
+        CHECK(timing.sparse.reusedFrameExcerpts == reused);
+        auto reference = db->Prepare(L"SELECT " + test::ReferenceSearchPreviewSql({L"?2", L"'pathfallback.png'"}));
+        reference.Bind(1, query);
+        reference.Bind(2, body);
+        REQUIRE(reference.Step());
+        CHECK(bool(page[0].searchPreview == reference.ColumnText(0)));
+    };
+    check(L"conn", 0);
+    REQUIRE(timing.sparse.sharedFrameRows == 1);
+    check(L"conn", 1);
+    check(L"connect", 1);
+    check(L"connection", 1);
+    check(L"connector", 0); // Later occurrence, not the same hit.
+    check(L"con", 0);       // A shorter query has an earlier occurrence.
+    check(L"中文", 0);
+    check(L"pathfallback", 0, 128);
+    check(L"pathfallback", 0, 128);
+    check(L"conn", 0);
+    check(L"conn", 1);
+    db->Execute("BEGIN");
+    check(L"conn", 0);
+    db->Execute("ROLLBACK");
+    check(L"conn", 0);
+    check(L"conn", 1);
+    auto writer = db->Clone();
+    body = L"updated connection" + pad;
+    auto change = writer->Prepare(L"UPDATE history_items SET text_content=?");
+    change.Bind(1, body);
+    change.Execute();
+    check(L"connect", 0);
+    check(L"connection", 1);
+}
+
 TEST_CASE("history projections preserve every field and stable order across search paths and writes") {
     PreviewRepositoryFixture fixture;
     auto& db = *fixture.database;

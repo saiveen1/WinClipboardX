@@ -1,5 +1,6 @@
 #include <doctest/doctest.h>
 #include "LegacySchemaFixture.h"
+#include "storage/BodyCodec.h"
 #include "storage/Database.h"
 #include "storage/DataMaintenance.h"
 #include "storage/Schema.h"
@@ -7,8 +8,10 @@
 #include "storage/FavoritesRepository.h"
 #include <filesystem>
 #include <chrono>
+#include <memory>
 #include <stdexcept>
 #include <vector>
+#include <zstd.h>
 
 namespace {
 using namespace winclipboardx;
@@ -36,6 +39,37 @@ void equalPage(const HistoryQueryPage& a, const HistoryQueryPage& b) {
         CHECK(bool(a[i].searchPreview == b[i].searchPreview)); CHECK(a[i].kind == b[i].kind);
     }
 }
+}
+
+TEST_CASE("body format: validate UTF-16 across packed blocks, tails and early hits") {
+    // Encode code units directly so malformed UTF-16 still has a valid frame and checksum.
+    std::unique_ptr<ZSTD_CCtx, decltype(&ZSTD_freeCCtx)> ctx(ZSTD_createCCtx(), ZSTD_freeCCtx);
+    REQUIRE(ctx != nullptr);
+    REQUIRE_FALSE(ZSTD_isError(ZSTD_CCtx_setParameter(ctx.get(), ZSTD_c_checksumFlag, 1)));
+    const auto project = [&](const std::wstring& body) {
+        const size_t n = body.size() * sizeof(wchar_t);
+        std::string frame(ZSTD_compressBound(n), '\0');
+        const auto used = ZSTD_compress2(ctx.get(), frame.data(), frame.size(), body.data(), n);
+        REQUIRE_FALSE(ZSTD_isError(used));
+        frame.resize(used);
+        return ProjectBodyFrame(frame, 64, L"x");
+    };
+    constexpr wchar_t high = 0xd800, low = 0xdfff;
+    CHECK(project(L"").prefix.empty());
+    for (size_t i = 0; i < 24; ++i) {
+        INFO("unit offset=" << i);
+        const std::wstring head(i, L'x');
+        const auto valid = head + high + low + L"\ud7ff\ue000" + std::wstring(12, L'表');
+        CHECK(bool(project(valid).prefix == valid));
+        CHECK_THROWS_AS(project(head + high), std::runtime_error);
+        CHECK_THROWS_AS(project(head + high + std::wstring(16, L'x')), std::runtime_error);
+        CHECK_THROWS_AS(project(head + low + std::wstring(16, L'x')), std::runtime_error);
+        CHECK_THROWS_AS(project(head + high + high + low), std::runtime_error);
+        CHECK_THROWS_AS(project(head + L'\0' + low), std::runtime_error);
+    }
+    const auto withNul = project(std::wstring(L"x\0hidden", 8));
+    CHECK(withNul.prefix == L"x");
+    CHECK(withNul.window == std::wstring(L"x\0hidden", 8));
 }
 
 TEST_CASE("body format: migrate v5, compare ordered queries, restore complete history and favorite independently") {
