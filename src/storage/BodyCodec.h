@@ -1,6 +1,8 @@
 #pragma once
 
 #include <windows.h>
+#include <functional>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -26,7 +28,13 @@ namespace winclipboardx {
 void RegisterBodyFunctions(sqlite3* db, HMODULE sqliteModule);
 
 // Both fields come from one fully validated frame. An empty window means no literal hit.
-struct BodyProjection { std::wstring prefix, window; };
+struct BodyProjection {
+    std::wstring prefix, window;
+    bool boundedScratch = false; // No full-sized decoded buffer was needed.
+};
 BodyProjection ProjectBodyFrame(std::string_view frame, int chars, std::wstring_view literal);
+// Optional work only: abandon deep hits or obsolete requests without returning partial data.
+std::optional<BodyProjection> TryPrimeBodyFrame(std::string_view frame, int chars, std::wstring_view literal,
+                                               const std::function<bool()>& cancelled);
 
 } // namespace winclipboardx

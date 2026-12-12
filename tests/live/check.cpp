@@ -211,6 +211,17 @@ void CheckDatabase(const std::filesystem::path& path) {
             freshTimings.sparse.cachedLarge.rows == 0 && freshTimings.sparse.cachedOther.rows == 0);
     const auto verifiedCreated = freshTimings.sparse.verifiedCreatedRows;
     const auto prefiltered = freshTimings.asciiBodyPrefilter;
+    // Exercise the same zero-row hint as the typing worker. A store need not have
+    // an eligible frame; compare all visible fields with full SQL in either case.
+    HistoryPageTimings primeTimings;
+    HistoryRepository primed(*db, &primeTimings);
+    const auto hint = primed.ListPage(0, 0, L"conn", {}, 512, HistorySortMode::ListOrder, freshLimit);
+    Require(hint.empty() && hint.totalCount == expected[3].count);
+    const bool saved = primeTimings.primedFrame;
+    Require(checkHistorySearch(primed, L"connect", freshLimit) == matchCount);
+    Require(primeTimings.sparse.reusedFrameExcerpts <= static_cast<size_t>(saved));
+    std::cerr << "[real/read-only] primed_frame=" << saved
+              << " reused_primed_excerpt=" << primeTimings.sparse.reusedFrameExcerpts << '\n';
     HistoryPageTimings mediumTimings;
     HistoryRepository medium(*db, &mediumTimings);
     Require(checkHistorySearch(medium, L"con", freshLimit) == settledPrefixCount);

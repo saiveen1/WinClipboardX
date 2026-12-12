@@ -39,21 +39,22 @@ void equalPage(const HistoryQueryPage& a, const HistoryQueryPage& b) {
         CHECK(bool(a[i].searchPreview == b[i].searchPreview)); CHECK(a[i].kind == b[i].kind);
     }
 }
-}
-
-TEST_CASE("body format: validate UTF-16 across packed blocks, tails and early hits") {
+std::string checkedFrame(std::wstring_view body) {
     // Encode code units directly so malformed UTF-16 still has a valid frame and checksum.
     std::unique_ptr<ZSTD_CCtx, decltype(&ZSTD_freeCCtx)> ctx(ZSTD_createCCtx(), ZSTD_freeCCtx);
     REQUIRE(ctx != nullptr);
     REQUIRE_FALSE(ZSTD_isError(ZSTD_CCtx_setParameter(ctx.get(), ZSTD_c_checksumFlag, 1)));
-    const auto project = [&](const std::wstring& body) {
-        const size_t n = body.size() * sizeof(wchar_t);
-        std::string frame(ZSTD_compressBound(n), '\0');
-        const auto used = ZSTD_compress2(ctx.get(), frame.data(), frame.size(), body.data(), n);
-        REQUIRE_FALSE(ZSTD_isError(used));
-        frame.resize(used);
-        return ProjectBodyFrame(frame, 64, L"x");
-    };
+    const size_t n = body.size() * sizeof(wchar_t);
+    std::string frame(ZSTD_compressBound(n), '\0');
+    const auto used = ZSTD_compress2(ctx.get(), frame.data(), frame.size(), body.data(), n);
+    REQUIRE_FALSE(ZSTD_isError(used));
+    frame.resize(used);
+    return frame;
+}
+}
+
+TEST_CASE("body format: validate UTF-16 across packed blocks, tails and early hits") {
+    const auto project = [](std::wstring_view body) { return ProjectBodyFrame(checkedFrame(body), 64, L"x"); };
     constexpr wchar_t high = 0xd800, low = 0xdfff;
     CHECK(project(L"").prefix.empty());
     for (size_t i = 0; i < 24; ++i) {
@@ -70,6 +71,56 @@ TEST_CASE("body format: validate UTF-16 across packed blocks, tails and early hi
     const auto withNul = project(std::wstring(L"x\0hidden", 8));
     CHECK(withNul.prefix == L"x");
     CHECK(withNul.window == std::wstring(L"x\0hidden", 8));
+}
+
+TEST_CASE("body format: large projections preserve deep hits and validate beyond early ones") {
+    constexpr size_t boundary = 65536, threshold = 1024 * 1024;
+    auto db = Database::OpenInMemory();
+    auto reference = db->Prepare(L"SELECT substr(?1,1,512), wc_match_window(wc_pack(?1), ?2)");
+    const auto check = [&](const std::wstring& body, const std::wstring& query, bool bounded) {
+        const auto result = ProjectBodyFrame(checkedFrame(body), 512, query);
+        reference.Bind(1, body);
+        reference.Bind(2, query);
+        REQUIRE(reference.Step());
+        CHECK(result.boundedScratch == bounded);
+        CHECK(bool(result.prefix == reference.ColumnText(0)));
+        CHECK(bool(result.window == reference.ColumnText(1)));
+        reference.Reset();
+    };
+    std::wstring body(threshold, L'a');
+    body.replace(511, 2, L"🍬");
+    body.replace(1024, 6, L"NeEdLe");
+    body.replace(boundary - 1, 2, L"🍬");
+    check(body, L"needle", false);
+    body += L'z';
+    check(body, L"needle", true);
+    check(body, L"absent", false);
+    check(body, L"🍬a", true);
+    const auto frame = checkedFrame(body);
+    const auto active = [] { return false; };
+    REQUIRE(TryPrimeBodyFrame(frame, 512, L"needle", active));
+    int checks = 0;
+    CHECK_FALSE(TryPrimeBodyFrame(frame, 512, L"needle", [&] { return ++checks == 3; }));
+    CHECK(checks == 3); // Interrupted in the tail, after the hit but before the checksum.
+    CHECK_FALSE(TryPrimeBodyFrame(frame, 512, L"absent", active));
+    auto corrupt = frame;
+    corrupt.back() ^= 1;
+    CHECK_THROWS_AS(ProjectBodyFrame(corrupt, 512, L"needle"), std::runtime_error);
+    CHECK_THROWS_AS(TryPrimeBodyFrame(corrupt, 512, L"needle", active), std::runtime_error);
+    auto malformed = body;
+    malformed[boundary] = L'x'; // High surrogate at the end of the first chunk.
+    CHECK_THROWS_AS(ProjectBodyFrame(checkedFrame(malformed), 512, L"needle"), std::runtime_error);
+    malformed = body;
+    malformed.back() = 0xdc00;
+    CHECK_THROWS_AS(ProjectBodyFrame(checkedFrame(malformed), 512, L"needle"), std::runtime_error);
+    for (auto offset : {boundary - 100, boundary - 2, boundary + 1, threshold - 5}) {
+        std::wstring deep(threshold + 1, L'x');
+        deep.replace(offset, 6, L"NeEdLe");
+        check(deep, L"needle", false);
+        CHECK_FALSE(TryPrimeBodyFrame(checkedFrame(deep), 512, L"needle", active));
+    }
+    body[0] = L'\0';
+    check(body, L"needle", true);
 }
 
 TEST_CASE("body format: migrate v5, compare ordered queries, restore complete history and favorite independently") {

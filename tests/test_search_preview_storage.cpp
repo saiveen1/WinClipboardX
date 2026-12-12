@@ -249,6 +249,48 @@ TEST_CASE("packed side frames share one checked decode for list text and deep se
     check(L"needle", 512, 1);
 }
 
+TEST_CASE("history priming inspects only the requested first page and publishes no rows") {
+    auto db = Database::OpenInMemory();
+    HistoryPageTimings timing;
+    HistoryRepository history(*db, &timing);
+    const std::wstring gap(132000, L' ');
+    const auto id = history.InsertText(L"Connection here" + gap + L"connector later", L"large", false, 1);
+    history.InsertText(L"conn short", L"short", false, 2);
+    const auto prime = [&](int rows) {
+        const auto page = history.ListPage(0, 0, L"conn", {}, 512, HistorySortMode::ListOrder, rows);
+        CHECK(page.totalCount == 2);
+        CHECK(page.empty());
+        return timing.primedFrame;
+    };
+    CHECK_FALSE(prime(0));
+    CHECK_FALSE(prime(1)); // A larger row beyond the first page is not eligible.
+    CHECK(prime(2));
+    CHECK_FALSE(prime(2)); // Already projected in this snapshot.
+    const auto extended = history.ListPage(0, 2, L"connect", {}, 512);
+    REQUIRE(extended.size() == 1);
+    CHECK(extended[0].id == id);
+    CHECK(extended[0].searchPreview.find(L"Connection here") == 0);
+    CHECK(timing.countPath == HistoryPageTimings::CountPath::Narrow);
+    CHECK(timing.sparse.reusedFrameExcerpts == 1);
+    const auto different = history.ListPage(0, 2, L"connector", {}, 512);
+    REQUIRE(different.size() == 1);
+    CHECK(different[0].searchPreview.find(L"connector later") != std::wstring::npos);
+    CHECK(timing.sparse.reusedFrameExcerpts == 0);
+    db->Execute("BEGIN");
+    CHECK_FALSE(prime(2));
+    db->Execute("ROLLBACK");
+    CHECK(prime(2));
+    auto writer = db->Clone();
+    auto update = writer->Prepare(L"UPDATE history_items SET text_content=? WHERE id=?");
+    update.Bind(1, L"changed connection" + gap);
+    update.Bind(2, id);
+    update.Execute();
+    const auto changed = history.ListPage(0, 2, L"connect", {}, 512);
+    REQUIRE(changed.size() == 1);
+    CHECK(changed[0].searchPreview.find(L"changed connection") == 0);
+    CHECK(timing.sparse.reusedFrameExcerpts == 0);
+}
+
 TEST_CASE("packed excerpt reuse requires the original first body hit in the same snapshot") {
     auto db = Database::OpenInMemory();
     HistoryPageTimings timing;

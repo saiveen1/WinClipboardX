@@ -34,7 +34,10 @@ struct HistoryPageTimings {
         bool measured = false;
         bool filteredOrder = false; // Medium list pages select ordered IDs using the original predicates.
         Clock::duration setup{}, orderedIds{};
+        // Nested inside full-row bind/step. No body sizes, IDs or match positions.
+        Clock::duration sideFrameRead{}, sideFrameProjection{};
         size_t pageRows = 0, verifiedCreatedRows = 0, sharedFrameRows = 0, reusedFrameExcerpts = 0;
+        size_t boundedFrameRows = 0;
         // Other includes rows whose prefix check did not reach blob_bytes.
         SparseRowTimings fullLarge{}, fullOther{}, cachedLarge{}, cachedOther{};
     } sparse;
@@ -42,6 +45,7 @@ struct HistoryPageTimings {
     enum class CountPath { Full, ExactCache, Narrow } countPath = CountPath::Full;
     int candidateCount = 0;
     bool asciiBodyPrefilter = false;
+    bool primedFrame = false;
 };
 
 struct HistoryPreviewReadTimings {
@@ -76,7 +80,8 @@ public:
         const std::wstring& query,
         std::optional<ItemKind> kindFilter = std::nullopt,
         int textPreviewLength = 0,
-        HistorySortMode sortMode = HistorySortMode::ListOrder) const;
+        HistorySortMode sortMode = HistorySortMode::ListOrder,
+        int primeHistoryRows = 0) const;
     std::optional<HistoryItem> SetPinned(long long id, bool pinned, long long now);
     std::optional<HistoryItem> TogglePinned(long long id, long long now);
     std::optional<int> FindIndex(long long id, const std::wstring& query,

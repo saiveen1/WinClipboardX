@@ -81,7 +81,15 @@ function Assert-FirstPagePhases($phases, $paintSamples, [switch]$QueuedSuffix) {
                 if (!(Test-PerformanceCount $d.$name)) { throw 'Invalid input-dispatch count or wait.' }
             }
             if ($d.model_dispatches -lt 1 -or $d.worker_first_page_starts -lt 1) { throw 'Missing model dispatch or first-page start.' }
-            if ($QueuedSuffix -and ($d.model_dispatches -ne 1 -or $d.worker_first_page_starts -ne 1 -or $d.worker_count_only_starts -ne 0)) {
+            # Older probes only report count-only work. New priming fields form one group.
+            $priming = $d.PSObject.Properties['worker_prime_starts'] -or $d.PSObject.Properties['worker_primed_frames'] -or
+                $d.PSObject.Properties['worker_post_count_prime_ms']
+            if ($priming -and (!(Test-PerformanceCount $d.worker_prime_starts) -or
+                !(Test-PerformanceCount $d.worker_primed_frames) -or !(Test-PerformanceNumber $d.worker_post_count_prime_ms) -or
+                $d.worker_primed_frames -gt $d.worker_prime_starts -or
+                ($d.worker_prime_starts -eq 0 -and $d.worker_post_count_prime_ms -ne 0))) { throw 'Invalid prefix priming measurements.' }
+            if ($QueuedSuffix -and ($d.model_dispatches -ne 1 -or $d.worker_first_page_starts -ne 1 -or
+                $d.worker_count_only_starts -ne 0 -or ($priming -and $d.worker_prime_starts -ne 0))) {
                 throw 'Queued suffix did not issue exactly one complete search.'
             }
         }

@@ -644,7 +644,9 @@ TEST_CASE("prefix count priming runs on the worker without publishing a page") {
     model.EnableAsync([&] { return std::make_unique<CountingLoader>(first, second); }, [&] { ++notifications; });
     model.PrimeSearchCount(L"conn");
     REQUIRE(a.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
-    CHECK(a.get().limit == 0);
+    const auto hint = a.get();
+    CHECK(hint.limit == 0);
+    CHECK(hint.primeHistoryRows == ClipboardPageRequest{}.limit);
     model.PrimeSearchCount(L"next");
     REQUIRE(b.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
     CHECK(b.get().limit == 0);

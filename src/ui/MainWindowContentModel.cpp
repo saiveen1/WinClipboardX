@@ -112,7 +112,7 @@ void MainWindowContentModel::EnableAsync(PageLoaderFactory factory, std::functio
             } catch (...) {
                 result.error = UiText(L"Unable to load clipboard history. Try searching again.", L"无法加载剪贴板历史，请重新搜索后再试。");
             }
-            // A zero-limit job only primes this loader's count/candidate cache.
+            // A zero-limit job primes the worker's caches and never publishes results.
             if (job.request.limit == 0 || state->stopping || obsolete()) continue;
             bool wake = false;
             {
@@ -226,6 +226,7 @@ void MainWindowContentModel::PrimeSearchCount(const std::wstring& prefix) {
     auto request = request_;
     request.offset = request.limit = 0;
     request.query = prefix;
+    if (activeTab_ == PopupTab::History) request.primeHistoryRows = EffectivePageSize();
     {
         std::lock_guard<std::mutex> lock(async_->mutex);
         if (!async_->jobs.empty()) return; // Never displace visible work.

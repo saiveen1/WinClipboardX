@@ -60,7 +60,7 @@ public:
 private:
     HistoryPageResult LoadHistory(const ClipboardPageRequest& request, std::optional<ItemKind> kind) const {
         auto page = history_.ListPage(request.offset, request.limit, request.query, kind, 512,
-                                      request.historySortMode);
+                                      request.historySortMode, request.primeHistoryRows);
         return {request, page.totalCount, std::move(page.items)};
     }
     std::unique_ptr<Database> database_;

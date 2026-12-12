@@ -400,6 +400,9 @@ Json RepositoryPhases(const HistoryPageTimings& t, Clock::time_point returned) {
                 "Sparse-page row counts do not reconcile");
         Require(s.setup + s.orderedIds + totals.prefix + totals.boundStep + totals.materialize + totals.cacheReset <=
                     returned - t.countReady, "Sparse-page timings exceed the enclosing phase");
+        Require(s.sideFrameRead >= zero && s.sideFrameProjection >= zero &&
+                s.sideFrameRead + s.sideFrameProjection <= s.fullOther.boundStep,
+                "Side-frame timings exceed full-row work");
         const auto ms = [](Clock::duration duration) { return std::chrono::duration<double, std::milli>(duration).count(); };
         const auto rowJson = [&](const HistoryPageTimings::SparseRowTimings& row) -> Json {
             return {{"rows", row.rows}, {"accepted_bounded_prefix_rows", row.acceptedPrefixes},
@@ -412,6 +415,9 @@ Json RepositoryPhases(const HistoryPageTimings& t, Clock::time_point returned) {
             {"large_rows_with_accepted_prefix", s.fullLarge.acceptedPrefixes + s.cachedLarge.acceptedPrefixes},
             {"index_verified_created_rows", s.verifiedCreatedRows},
             {"shared_frame_rows", s.sharedFrameRows},
+            {"bounded_frame_rows", s.boundedFrameRows},
+            {"side_frame_read_ms", ms(s.sideFrameRead)},
+            {"side_frame_projection_ms", ms(s.sideFrameProjection)},
             {"reused_frame_excerpts", s.reusedFrameExcerpts},
             {"totals", rowJson(totals)},
             {"full_row", {{"large", rowJson(s.fullLarge)}, {"other_or_unchecked", rowJson(s.fullOther)}}},
@@ -582,6 +588,8 @@ struct FirstPageTrace {
     UINT requestedWaitMs = 0;
     unsigned modelDispatches = 0; // UI thread, all nonempty searches in the sample.
     std::atomic<unsigned> workerFirstPageStarts{0}, workerCountOnlyStarts{0};
+    std::atomic<unsigned> workerPrimeStarts{0}, workerPrimedFrames{0};
+    std::atomic<long long> workerPrimeMicros{0};
     std::mutex mutex;
     std::pair<Clock::time_point, HistoryPageTimings> workerPage;
     struct PrefixRead { bool first; size_t rows; Clock::time_point returned; HistoryPageTimings repository; };
@@ -613,6 +621,9 @@ struct FirstPageTrace {
         requestedWaitMs = modelDispatches = 0;
         workerFirstPageStarts.store(0, std::memory_order_relaxed);
         workerCountOnlyStarts.store(0, std::memory_order_relaxed);
+        workerPrimeStarts.store(0, std::memory_order_relaxed);
+        workerPrimedFrames.store(0, std::memory_order_relaxed);
+        workerPrimeMicros.store(0, std::memory_order_relaxed);
         RecordPage({}, {});
     }
     void RecordPage(Clock::time_point returned, const HistoryPageTimings& timings) {
@@ -644,9 +655,15 @@ public:
     HistoryPageResult LoadHistoryPage(const ClipboardPageRequest& r) const override {
         if (trace_ && !r.query.empty()) {
             if (r.offset == 0 && r.limit > 0) trace_->workerFirstPageStarts.fetch_add(1, std::memory_order_relaxed);
+            else if (r.primeHistoryRows > 0) trace_->workerPrimeStarts.fetch_add(1, std::memory_order_relaxed);
             else if (r.limit == 0) trace_->workerCountOnlyStarts.fetch_add(1, std::memory_order_relaxed);
         }
         auto page = loader_->LoadHistoryPage(r);
+        if (trace_ && r.primeHistoryRows > 0 && RepositoryTimingsEnabled()) {
+            const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - repository.countReady);
+            trace_->workerPrimeMicros.fetch_add(elapsed.count(), std::memory_order_relaxed);
+            if (repository.primedFrame) trace_->workerPrimedFrames.fetch_add(1, std::memory_order_relaxed);
+        }
         if (trace_ && r.offset == 0 && r.limit > 0 && r.query == trace_->term) {
             const auto returned = Clock::now();
             trace_->RecordPage(returned, repository);
@@ -1377,13 +1394,14 @@ Json MeasureReal(const std::wstring& path, const std::wstring& term, bool queued
         const auto [returned, repository] = trace.ReadPage();
         const auto firstPageStarts = trace.workerFirstPageStarts.load(std::memory_order_relaxed);
         const auto countOnlyStarts = trace.workerCountOnlyStarts.load(std::memory_order_relaxed);
+        const auto primeStarts = trace.workerPrimeStarts.load(std::memory_order_relaxed);
         Require(lastKey != Clock::time_point{} && trace.scheduled != Clock::time_point{} &&
                 trace.applying != Clock::time_point{} && dispatched != Clock::time_point{} &&
                 returned != Clock::time_point{} && lastKey <= trace.scheduled && trace.scheduled <= trace.applying &&
                 trace.applying <= dispatched && dispatched <= returned && returned <= observed && observed <= painted &&
                 trace.modelDispatches > 0 && firstPageStarts > 0,
                 "Missing or out-of-order first-page timing boundary");
-        if (queuedSuffix) Require(trace.modelDispatches == 1 && firstPageStarts == 1 && countOnlyStarts == 0,
+        if (queuedSuffix) Require(trace.modelDispatches == 1 && firstPageStarts == 1 && countOnlyStarts == 0 && primeStarts == 0,
                                   "Queued suffix did not issue exactly one complete search");
         firstPaint.push_back(Milliseconds(lastKey, painted));
         firstPagePhases.push_back({{"sample", sample + 1},
@@ -1398,6 +1416,9 @@ Json MeasureReal(const std::wstring& path, const std::wstring& term, bool queued
                                 {"apply_to_model_ms", Milliseconds(trace.applying, dispatched)},
                                 {"model_dispatches", trace.modelDispatches},
                                 {"worker_first_page_starts", firstPageStarts},
+                                {"worker_prime_starts", primeStarts},
+                                {"worker_primed_frames", trace.workerPrimedFrames.load(std::memory_order_relaxed)},
+                                {"worker_post_count_prime_ms", trace.workerPrimeMicros.load(std::memory_order_relaxed) / 1000.0},
                                 {"worker_count_only_starts", countOnlyStarts}}}});
         if (RepositoryTimingsEnabled()) {
             Require(dispatched <= repository.began, "Missing or out-of-order first-page timing boundary");

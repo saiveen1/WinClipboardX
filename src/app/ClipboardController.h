@@ -21,6 +21,7 @@ struct ClipboardPageRequest {
     std::wstring groupFilter;
     FavoriteSortMode favoriteSortMode = FavoriteSortMode::RecentUpdated;
     HistorySortMode historySortMode = HistorySortMode::ListOrder;
+    int primeHistoryRows = 0; // First-page range for one optional background excerpt, not a result limit.
 };
 
 struct HistoryPageResult {

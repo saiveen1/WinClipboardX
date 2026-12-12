@@ -73,8 +73,7 @@ template<class Visit> void Scalars(std::wstring_view text, wchar_t& high, Visit 
         }
     }
 }
-void Validate(std::wstring_view text) {
-    wchar_t high = 0;
+void ValidateChunk(std::wstring_view text, wchar_t& high) {
     const auto ignore = [](wchar_t, wchar_t) {};
 #if defined(__SSE2__) || defined(_M_X64)
     // Only D800-DFFF need pairing. A high surrogate from the previous block
@@ -89,6 +88,10 @@ void Validate(std::wstring_view text) {
     }
 #endif
     Scalars(text, high, ignore);
+}
+void Validate(std::wstring_view text) {
+    wchar_t high = 0;
+    ValidateChunk(text, high);
     RequireText(!high, "Invalid trailing UTF-16 surrogate");
 }
 std::vector<unsigned char> Pack(std::wstring_view text, size_t sourceBytes) {
@@ -121,36 +124,43 @@ std::wstring Unpack(Frame frame) {
     DecodeInto(frame, out.data(), n);
     return out;
 }
-std::wstring Prefix(Frame frame, int chars) {
-    const size_t expected = RawSize(frame);
+template<class Visit> bool DecodeChunks(Frame frame, size_t expected, wchar_t* scratch, size_t capacity, Visit visit) {
     using Stream = std::remove_pointer_t<decltype(Z(createDStream)())>;
     auto deleter = Z(freeDStream);
     std::unique_ptr<Stream, decltype(deleter)> stream(Z(createDStream)(), deleter);
     if (!stream) throw std::bad_alloc();
     Checked(Z(initDStream)(stream.get()));
     InputBuffer src{frame.p, frame.n, 0};
-    std::array<wchar_t, 16 * 1024> scratch;
-    auto* bytes = reinterpret_cast<unsigned char*>(scratch.data());
-    std::wstring out;
+    auto* bytes = reinterpret_cast<unsigned char*>(scratch);
     size_t total = 0, carry = 0;
-    wchar_t high = 0;
     for (;;) {
         const size_t prev = src.pos;
-        OutputBuffer dst{bytes + carry, sizeof(scratch) - carry, 0};
+        OutputBuffer dst{bytes + carry, capacity - carry, 0};
         const auto left = Checked(Z(decompressStream)(stream.get(), &dst, &src));
         Require(dst.pos <= expected - total, "Body frame expands past declared size");
         total += dst.pos;
         const size_t used = carry + dst.pos;
-        Scalars({scratch.data(), used / 2}, high, [&](wchar_t first, wchar_t low) {
-            if (!first) chars = 0; // SQLite substr/length stop at the first NUL.
-            if (chars) { out += first; if (low) out += low; --chars; }
-        });
+        if (!visit(std::wstring_view(scratch, used / sizeof(wchar_t)))) return false;
         carry = used % 2;
         if (carry) bytes[0] = bytes[used - 1];
         if (!left) break;
         Require(prev != src.pos || dst.pos, "Stalled body frame decoder");
     }
-    Require(src.pos == src.size && total == expected && !carry && !high, "Incomplete UTF-16 body frame");
+    Require(src.pos == src.size && total == expected && !carry, "Incomplete UTF-16 body frame");
+    return true;
+}
+std::wstring Prefix(Frame frame, int chars) {
+    std::array<wchar_t, 16 * 1024> scratch;
+    std::wstring out;
+    wchar_t high = 0;
+    DecodeChunks(frame, RawSize(frame), scratch.data(), sizeof(scratch), [&](std::wstring_view chunk) {
+        Scalars(chunk, high, [&](wchar_t first, wchar_t low) {
+            if (!first) chars = 0; // SQLite substr/length stop at the first NUL.
+            if (chars) { out += first; if (low) out += low; --chars; }
+        });
+        return true;
+    });
+    RequireText(!high, "Invalid trailing UTF-16 surrogate");
     return out;
 }
 #undef Z
@@ -296,6 +306,50 @@ std::wstring_view BodyMatchWindow(std::wstring_view body, std::wstring_view lite
     const auto* hit = FindFoldedHit(first, end, literal.data(), n);
     return hit == end ? std::wstring_view{} : MatchWindow(first, end, hit, n);
 }
+std::wstring ListPrefix(std::wstring_view body, int chars) {
+    size_t end = 0;
+    while (chars-- > 0 && end < body.size() && body[end]) {
+        ++end;
+        if (end < body.size() && IsContinuation(body[end])) ++end;
+    }
+    return std::wstring(body.substr(0, end));
+}
+
+BodyProjection StreamProjection(Frame frame, size_t bytes, int chars, std::wstring_view literal,
+                                const std::function<bool()>& cancelPrime = {}) {
+    constexpr size_t chunkBytes = 128 * 1024;
+    std::unique_ptr<wchar_t[]> chunk(new wchar_t[chunkBytes / sizeof(wchar_t)]), full;
+    BodyProjection result;
+    size_t copied = 0;
+    wchar_t high = 0;
+    const bool complete = DecodeChunks(frame, bytes, chunk.get(), chunkBytes, [&](std::wstring_view part) {
+        if (cancelPrime && cancelPrime()) return false;
+        ValidateChunk(part, high);
+        if (result.boundedScratch || part.empty()) return true;
+        if (!full) {
+            // A chunk may end halfway through a surrogate pair or the context window.
+            // Keep only a proven complete hit; still validate every byte of the tail.
+            const auto head = part.substr(0, part.size() - (high != 0));
+            const auto window = BodyMatchWindow(head, literal);
+            if (head.size() >= 2u * chars && !window.empty() &&
+                window.data() + window.size() < head.data() + head.size()) {
+                result = {ListPrefix(head, chars), std::wstring(window), true};
+                return true;
+            }
+            if (cancelPrime) return false;
+            // Continue the same stream, including the first chunk, for misses and deep hits.
+            full.reset(new wchar_t[bytes / sizeof(wchar_t)]);
+        }
+        std::memcpy(full.get() + copied, part.data(), part.size() * sizeof(wchar_t));
+        copied += part.size();
+        return true;
+    });
+    if (!complete) return {};
+    RequireText(!high, "Invalid trailing UTF-16 surrogate");
+    if (result.boundedScratch) return result;
+    const std::wstring_view body(full.get(), copied);
+    return {ListPrefix(body, chars), std::wstring(BodyMatchWindow(body, literal))};
+}
 enum class Op { Pack, PackLegacy, Utf16Bytes, Unpack, MatchWindow, Contains, Prefix };
 template<Op op> void Evaluate(sqlite3_context* ctx, int, sqlite3_value** argv) noexcept {
     const auto& api = Sql();
@@ -333,16 +387,23 @@ BodyProjection ProjectBodyFrame(std::string_view frame, int chars, std::wstring_
     Require(chars > 0 && chars <= kMaxPrefix && !literal.empty(), "Invalid search projection");
     const Frame packed{reinterpret_cast<const unsigned char*>(frame.data()), frame.size()};
     const auto bytes = RawSize(packed);
+    if (bytes > 2 * 1024 * 1024) return StreamProjection(packed, bytes, chars, literal);
     // C++17 make_unique would zero the entire large frame before zstd overwrites it.
     // DecodeInto verifies complete output before reading any of the scratch space.
     std::unique_ptr<wchar_t[]> scratch(new wchar_t[bytes / sizeof(wchar_t)]);
     const auto body = DecodeInto(packed, scratch.get(), bytes);
-    size_t end = 0;
-    while (chars-- > 0 && end < body.size() && body[end]) {
-        ++end;
-        if (end < body.size() && IsContinuation(body[end])) ++end;
-    }
-    return {std::wstring(body.substr(0, end)), std::wstring(BodyMatchWindow(body, literal))};
+    return {ListPrefix(body, chars), std::wstring(BodyMatchWindow(body, literal))};
+}
+
+std::optional<BodyProjection> TryPrimeBodyFrame(std::string_view frame, int chars, std::wstring_view literal,
+                                               const std::function<bool()>& cancelled) {
+    if (!cancelled || cancelled() || chars <= 0 || chars > kMaxPrefix || literal.empty()) return {};
+    const Frame packed{reinterpret_cast<const unsigned char*>(frame.data()), frame.size()};
+    const auto bytes = RawSize(packed);
+    if (bytes > 64u * 1024 * 1024) return {};
+    auto result = StreamProjection(packed, bytes, chars, literal, cancelled);
+    if (!result.boundedScratch || cancelled()) return {};
+    return result;
 }
 
 void RegisterBodyFunctions(sqlite3* db, HMODULE sqliteModule) {

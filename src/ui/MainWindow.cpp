@@ -1730,7 +1730,7 @@ void MainWindow::ScheduleSearch(std::wstring text) {
         searchDelayMillis_ = std::clamp(static_cast<UINT>(gap + gap / 2), kMinSearchDelayMillis, kSearchBurstWindowMillis);
     }
     lastSearchEditTick_ = tick;
-    // One count-only lookup during typing can narrow the final word before debounce expires.
+    // Prime candidates once during typing, without changing when the final search is dispatched.
     if (searchDelayMillis_ && contentModel_ && text.size() == 4 && pendingSearch_ &&
         pendingSearch_->size() == 3 && text.compare(0, 3, *pendingSearch_) == 0 &&
         text.find_first_not_of(L"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") == text.npos) {

@@ -123,6 +123,19 @@ try {
     $queuedReport = @{ mode='queued_suffix_diagnostic'; first_page_phases=$phases; first_page_paint=$metric;
         sample_counts=(@(0) * 7); final_repository_count=0; concurrent_change_observed=$false }
     Check valid_queued_suffix (ToJson $queuedReport) 0 $false $true '' 'connect' $true
+    $inputDispatch.worker_prime_starts = 1
+    Check incomplete_prime_metrics (ToJson $real) 0 $true $false 'invalid report'
+    $inputDispatch.worker_primed_frames = 1
+    $inputDispatch.worker_post_count_prime_ms = 13.75
+    Check valid_prime_metrics (ToJson $real) 0 $true $true
+    Check queued_prime_work (ToJson $queuedReport) 0 $false $false 'exactly one complete search' 'connect' $true
+    $inputDispatch.worker_primed_frames = 2
+    Check too_many_primed_frames (ToJson $real) 0 $true $false 'invalid report'
+    $inputDispatch.worker_primed_frames = 0
+    $inputDispatch.worker_prime_starts = 0
+    Check prime_time_without_job (ToJson $real) 0 $true $false 'invalid report'
+    $inputDispatch.worker_post_count_prime_ms = 0
+    Check queued_no_prime_work (ToJson $queuedReport) 0 $false $true '' 'connect' $true
     $queuedReport.initial_prefix_pages_settled = @{ samples=@(1); sample_count=1; p95=1; unit='ms' }
     Check incomplete_prefix_preparation (ToJson $queuedReport) 0 $false $false 'Incomplete queued-prefix preparation' 'connect' $true
     $queuedReport.initial_prefix_pages_settled = $metric

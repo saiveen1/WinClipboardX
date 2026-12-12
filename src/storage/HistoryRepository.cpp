@@ -19,6 +19,12 @@ namespace {
 constexpr int kPrefixCandidateLimit = 2048; // 16 KiB of IDs, for narrowing only above the sparse-page limit.
 constexpr size_t kProjectionRows = 64;
 constexpr size_t kProtectedLargeRows = kProjectionRows / 4;
+constexpr auto kSideFrameSql = L"SELECT frame FROM history_bodies WHERE doc=?1 AND EXISTS("
+    L"SELECT 1 FROM history_items WHERE id=?1 AND length(text_z)=0)";
+
+Database::Statement PrepareProjectedRow(Database& db, std::wstring_view needle) {
+    return db.Prepare(HistoryRowSql(L"?2", HistorySearchPreviewSql(false, needle, L"?4"), true, false) + L"WHERE id=?3");
+}
 
 void BindOptionalText(Database::Statement& statement, const int index, const std::wstring& value) {
     if (value.empty()) {
@@ -305,7 +311,8 @@ HistoryQueryPage HistoryRepository::ListPage(
     const std::wstring& query,
     const std::optional<ItemKind> kindFilter,
     const int textPreviewLength,
-    const HistorySortMode sortMode) const {
+    const HistorySortMode sortMode,
+    const int primeHistoryRows) const {
     if (timings_) {
         *timings_ = {};
         timings_->began = std::chrono::steady_clock::now();
@@ -388,7 +395,7 @@ HistoryQueryPage HistoryRepository::ListPage(
         }
     }
     if (timings_) timings_->countReady = std::chrono::steady_clock::now();
-    if (page.totalCount == 0 || offset >= page.totalCount || limit == 0) {
+    if (page.totalCount == 0 || offset >= page.totalCount || (limit == 0 && primeHistoryRows <= 0)) {
         return page;
     }
 
@@ -418,7 +425,7 @@ HistoryQueryPage HistoryRepository::ListPage(
         if (!canCache || textPreviewLength <= 0 || item.textContent.size() < static_cast<size_t>(textPreviewLength) ||
             item.textContent.size() + item.imageRelPath.size() + item.thumbRelPath.size() + item.legacyContentType.size() +
             item.sourceApp.size() + item.importedLegacyUuid.size() + item.searchPreview.size() > 8192 ||
-            cachedRow(item.id, largeBody)) return;
+            cachedRow(item.id, largeBody)) return false;
         if (projections_.size() + largeProjections_.size() == kProjectionRows) projections_.pop_front();
         projections_.push_back({item});
         auto& entry = projections_.back();
@@ -435,6 +442,7 @@ HistoryQueryPage HistoryRepository::ListPage(
         }
         if (!entry.hitUnits) entry.item.searchPreview.clear();
         if (largeBody || entry.hitUnits) protect(std::prev(projections_.end()));
+        return entry.hitUnits != 0;
     };
     const auto sameFirstHit = [&](const CachedProjection& entry) {
         if (!entry.hitUnits || !plainWord || needle.size() < entry.hitUnits ||
@@ -448,6 +456,38 @@ HistoryQueryPage HistoryRepository::ListPage(
     const auto order = sortMode == HistorySortMode::ListOrder
         ? std::wstring(L"is_pinned DESC, order_rank DESC, updated_at DESC, id DESC")
         : TimelineTimeSql(sortMode) + L" DESC, id DESC";
+    if (limit == 0) {
+        // Only after the complete candidate set is cached, spend idle typing time on
+        // one expensive excerpt. Never project a page or return a row to the UI.
+        if (!canCache || !sparsePage || !plainWord || needle.size() != 4 || offset || kindFilter ||
+            sortMode != HistorySortMode::ListOrder || textPreviewLength != 512 || db_.IsCancellationRequested()) return page;
+        const auto head = AppendMatchedRowIds(L"SELECT id FROM history_items ", L"+id", matchedIds) +
+            L"ORDER BY " + order + L" LIMIT ?1";
+        // Rank by BLOB length without fetching payloads. Cap both the shortlist and the input.
+        auto candidate = db_.Prepare(L"SELECT h.id FROM (" + head + L") h JOIN history_bodies b ON b.doc=h.id "
+            L"WHERE length(b.frame)<=?2 ORDER BY length(b.frame) DESC,h.id LIMIT 1");
+        candidate.Bind(1, std::min(primeHistoryRows, 50));
+        candidate.Bind(2, 12 * 1024 * 1024);
+        if (!candidate.Step()) return page;
+        const auto id = candidate.ColumnInt64(0);
+        if (cachedRow(id, false) || db_.IsCancellationRequested()) return page;
+        auto side = db_.Prepare(kSideFrameSql);
+        side.Bind(1, id);
+        if (!side.Step()) return page;
+        const auto projection = TryPrimeBodyFrame(side.ColumnBlob(0), textPreviewLength, needle,
+                                                  [&] { return db_.IsCancellationRequested(); });
+        if (!projection) return page;
+        auto row = PrepareProjectedRow(db_, needle);
+        row.Bind(1, needle);
+        row.Bind(2, projection->prefix);
+        row.Bind(3, id);
+        row.Bind(4, projection->window);
+        if (row.Step() && !db_.IsCancellationRequested()) {
+            const bool saved = remember(ReadHistoryItem(row), false, true);
+            if (timings_) timings_->primedFrame = saved;
+        }
+        return page;
+    }
     // Keep medium ID sets out of the SQL text; project only the rows that survive LIMIT.
     const bool filteredPage = matchedIds.size() > kSparsePageIdLimit && sortMode == HistorySortMode::ListOrder &&
                               limit <= kSparsePageIdLimit;
@@ -472,8 +512,7 @@ HistoryQueryPage HistoryRepository::ListPage(
         // snapshot; missing frames still fail through the normal projection, not an empty row.
         std::optional<Database::Statement> sideFrame, projected;
         if (packed && includeSearchPreview && textPreviewLength <= 4096) {
-            sideFrame.emplace(db_.Prepare(L"SELECT frame FROM history_bodies WHERE doc=?1 AND EXISTS("
-                L"SELECT 1 FROM history_items WHERE id=?1 AND length(text_z)=0)"));
+            sideFrame.emplace(db_.Prepare(kSideFrameSql));
         }
         bool checkedTimeIndex = false;
         std::optional<Database::Statement> timeProof, indexedFull;
@@ -551,12 +590,19 @@ HistoryQueryPage HistoryRepository::ListPage(
             }
             std::optional<BodyProjection> shared;
             if (sideFrame && !fromCache && !largeBody) {
+                const auto readStart = timings_ ? Clock::now() : Clock::time_point{};
                 sideFrame->Bind(1, id);
                 if (sideFrame->Step()) {
-                    shared = ProjectBodyFrame(sideFrame->ColumnBlob(0), textPreviewLength, queryPlan.normalizedQuery);
-                    if (!projected) projected.emplace(db_.Prepare(HistoryRowSql(L"?2",
-                        HistorySearchPreviewSql(false, queryPlan.normalizedQuery, L"?4"), true, false) + L"WHERE id=?3"));
-                    if (timings_) ++timings_->sparse.sharedFrameRows;
+                    const auto frame = sideFrame->ColumnBlob(0);
+                    const auto frameReady = timings_ ? Clock::now() : Clock::time_point{};
+                    shared = ProjectBodyFrame(frame, textPreviewLength, queryPlan.normalizedQuery);
+                    if (timings_) {
+                        timings_->sparse.sideFrameRead += frameReady - readStart;
+                        timings_->sparse.sideFrameProjection += Clock::now() - frameReady;
+                        ++timings_->sparse.sharedFrameRows;
+                        if (shared->boundedScratch) ++timings_->sparse.boundedFrameRows;
+                    }
+                    if (!projected) projected.emplace(PrepareProjectedRow(db_, needle));
                 }
                 sideFrame->Reset();
             }
