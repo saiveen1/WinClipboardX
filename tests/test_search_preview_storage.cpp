@@ -6,6 +6,7 @@
 #include "storage/HistoryRepository.h"
 #include "storage/FavoritesRepository.h"
 
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -208,6 +209,44 @@ TEST_CASE("px1593 clipped metadata follows the snapshot while excerpts follow th
     CHECK_THROWS(history.ListPage(0, 1, L"second", {}, 32));
     db->SetCancellationCheck({});
     CHECK(read(L"second", 32).sourceApp == L"external");
+}
+
+TEST_CASE("packed side frames share one checked decode for list text and deep search context") {
+    auto db = Database::OpenInMemory();
+    const auto body = std::wstring(511, L'x') + L"🍬" + std::wstring(132000, L'y') + L" NeEdLe 中文";
+    auto insert = db->Prepare(L"INSERT INTO history_items(item_kind,text_content,image_rel_path,dedup_key,search_terms,"
+        L"order_rank,created_at,updated_at) VALUES('text',?,'fallback/path.png','key','needle 中 文 中文 fallback',1,1,1)");
+    insert.Bind(1, body);
+    insert.Execute();
+    REQUIRE(db->Prepare(L"SELECT 1 FROM history_bodies").Step());
+    HistoryPageTimings timing;
+    HistoryRepository history(*db, &timing);
+    const auto check = [&](const std::wstring& query, int chars, size_t shared) {
+        auto page = history.ListPage(0, 1, query, {}, chars);
+        REQUIRE(page.size() == 1);
+        CHECK(timing.sparse.sharedFrameRows == shared);
+        auto reference = db->Prepare(L"SELECT substr(?2,1,?3), " + test::ReferenceSearchPreviewSql({L"?2", L"'fallback/path.png'"}));
+        reference.Bind(1, query);
+        reference.Bind(2, body);
+        reference.Bind(3, chars);
+        REQUIRE(reference.Step());
+        CHECK(bool(page[0].textContent == reference.ColumnText(0)));
+        CHECK(bool(page[0].searchPreview == reference.ColumnText(1)));
+    };
+    check(L"needle", 512, 1);
+    check(L"中文", 512, 0); // Same projected prefix, different excerpt.
+    CHECK(timing.sparse.cachedOther.rows == 1);
+    check(L"中文", 511, 1);
+    check(L"fallback", 4096, 1);
+    check(L"needle", 4097, 0);
+    for (const auto mutation : {"UPDATE history_bodies SET frame='invalid'", "UPDATE history_bodies SET frame=X'1234'",
+                                "DELETE FROM history_bodies"}) {
+        db->Execute("SAVEPOINT broken");
+        db->Execute(mutation);
+        CHECK_THROWS_AS(history.ListPage(0, 1, L"needle", {}, 512), std::runtime_error);
+        db->Execute("ROLLBACK TO broken; RELEASE broken");
+    }
+    check(L"needle", 512, 1);
 }
 
 TEST_CASE("history projections preserve every field and stable order across search paths and writes") {

@@ -5,6 +5,7 @@
 #include <functional>
 #include <optional>
 #include <string>
+#include <string_view>
 
 struct sqlite3;
 struct sqlite3_stmt;
@@ -57,6 +58,8 @@ public:
         void Reset();
 
         std::wstring ColumnText(int index) const;
+        // Borrowed until the column is converted, stepped, reset or finalized. Reject non-BLOBs.
+        std::string_view ColumnBlob(int index) const;
         long long ColumnInt64(int index) const;
         int ColumnInt(int index) const;
 

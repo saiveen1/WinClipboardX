@@ -268,14 +268,12 @@ void ReturnText(sqlite3_context* ctx, std::wstring_view text) {
     }
     Sql().result_text16(ctx, text.data(), static_cast<int>(2 * text.size()), reinterpret_cast<Destroy>(-1));
 }
-void ReturnMatchWindow(sqlite3_context* ctx, Frame frame, std::wstring_view literal) {
-    const auto body = Unpack(frame); // Even a hit at the start must validate the entire frame.
+std::wstring_view BodyMatchWindow(std::wstring_view body, std::wstring_view literal) {
     const auto* first = body.data();
     const auto* end = first + body.size();
     const int n = static_cast<int>(literal.size());
     const auto* hit = FindFoldedHit(first, end, literal.data(), n);
-    if (hit != end) ReturnText(ctx, MatchWindow(first, end, hit, n));
-    // No literal hit: leave the result NULL so metadata and paths remain searchable.
+    return hit == end ? std::wstring_view{} : MatchWindow(first, end, hit, n);
 }
 enum class Op { Pack, PackLegacy, Utf16Bytes, Unpack, MatchWindow, Contains, Prefix };
 template<Op op> void Evaluate(sqlite3_context* ctx, int, sqlite3_value** argv) noexcept {
@@ -291,7 +289,9 @@ template<Op op> void Evaluate(sqlite3_context* ctx, int, sqlite3_value** argv) n
         } else if constexpr (op == Op::Unpack) {
             ReturnText(ctx, Unpack(Blob(argv[0])));
         } else if constexpr (op == Op::MatchWindow) {
-            ReturnMatchWindow(ctx, Blob(argv[0]), Text(argv[1]));
+            const auto body = Unpack(Blob(argv[0]));
+            const auto window = BodyMatchWindow(body, Text(argv[1]));
+            if (!window.empty()) ReturnText(ctx, window); // NULL on a miss lets SQL try metadata and paths.
         } else if constexpr (op == Op::Contains) {
             const auto word = Text(argv[1]);
             api.result_int(ctx, Contains(Unpack(Blob(argv[0])), word));
@@ -307,6 +307,17 @@ template<Op op> void Evaluate(sqlite3_context* ctx, int, sqlite3_value** argv) n
       catch (...) { api.result_error(ctx, "Body codec failed", -1); }
 }
 } // namespace
+
+BodyProjection ProjectBodyFrame(std::string_view frame, int chars, std::wstring_view literal) {
+    Require(chars > 0 && chars <= kMaxPrefix && !literal.empty(), "Invalid search projection");
+    const auto body = Unpack({reinterpret_cast<const unsigned char*>(frame.data()), frame.size()});
+    size_t end = 0;
+    while (chars-- > 0 && end < body.size() && body[end]) {
+        ++end;
+        if (end < body.size() && IsContinuation(body[end])) ++end;
+    }
+    return {body.substr(0, end), std::wstring(BodyMatchWindow(body, literal))};
+}
 
 void RegisterBodyFunctions(sqlite3* db, HMODULE sqliteModule) {
     const auto& api = Sql(sqliteModule);

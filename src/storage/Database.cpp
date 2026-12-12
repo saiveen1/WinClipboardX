@@ -142,6 +142,9 @@ struct Api {
     int (*bind_null)(sqlite3_stmt*, int){nullptr};
     const void* (*column_text16)(sqlite3_stmt*, int){nullptr};
     int (*column_bytes16)(sqlite3_stmt*, int){nullptr};
+    int (*column_type)(sqlite3_stmt*, int){nullptr};
+    const void* (*column_blob)(sqlite3_stmt*, int){nullptr};
+    int (*column_bytes)(sqlite3_stmt*, int){nullptr};
     long long (*column_int64)(sqlite3_stmt*, int){nullptr};
     int (*column_int)(sqlite3_stmt*, int){nullptr};
     long long (*last_insert_rowid)(sqlite3*){nullptr};
@@ -297,6 +300,9 @@ const Api& LoadApi() {
         loaded.bind_null = LoadProc<decltype(loaded.bind_null)>(module, "sqlite3_bind_null");
         loaded.column_text16 = LoadProc<decltype(loaded.column_text16)>(module, "sqlite3_column_text16");
         loaded.column_bytes16 = LoadProc<decltype(loaded.column_bytes16)>(module, "sqlite3_column_bytes16");
+        loaded.column_type = LoadProc<decltype(loaded.column_type)>(module, "sqlite3_column_type");
+        loaded.column_blob = LoadProc<decltype(loaded.column_blob)>(module, "sqlite3_column_blob");
+        loaded.column_bytes = LoadProc<decltype(loaded.column_bytes)>(module, "sqlite3_column_bytes");
         loaded.column_int64 = LoadProc<decltype(loaded.column_int64)>(module, "sqlite3_column_int64");
         loaded.column_int = LoadProc<decltype(loaded.column_int)>(module, "sqlite3_column_int");
         loaded.last_insert_rowid = LoadProc<decltype(loaded.last_insert_rowid)>(module, "sqlite3_last_insert_rowid");
@@ -968,6 +974,16 @@ std::wstring Database::Statement::ColumnText(const int index) const {
     if (raw == nullptr) return {};
     const auto bytes = GetApi().column_bytes16(handle_, index);
     return std::wstring(raw, static_cast<size_t>(bytes) / sizeof(wchar_t));
+}
+
+std::string_view Database::Statement::ColumnBlob(const int index) const {
+    const auto& api = GetApi();
+    constexpr int kSqliteBlob = 4;
+    if (api.column_type(handle_, index) != kSqliteBlob) throw std::runtime_error("Expected a BLOB column");
+    const auto* p = static_cast<const char*>(api.column_blob(handle_, index));
+    const int n = api.column_bytes(handle_, index);
+    if (!p && n) throw std::bad_alloc();
+    return n ? std::string_view(p, static_cast<size_t>(n)) : std::string_view{};
 }
 
 long long Database::Statement::ColumnInt64(const int index) const {

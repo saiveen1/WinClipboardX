@@ -2,6 +2,7 @@
 
 #include "core/SearchNormalizer.h"
 #include "core/ContentFingerprint.h"
+#include "storage/BodyCodec.h"
 #include "storage/SearchCandidates.h"
 #include "storage/HistoryProjection.h"
 
@@ -444,6 +445,13 @@ HistoryQueryPage HistoryRepository::ListPage(
         auto full = db_.Prepare(HistorySelectSql(packed, textPreviewLength, queryPlan.normalizedQuery, body) + L"WHERE id=?3");
         auto excerpt = db_.Prepare(L"SELECT " + HistorySearchPreviewSql(packed, queryPlan.normalizedQuery, body) +
                                    L" FROM history_items WHERE id=?3");
+        // Only large side frames justify another lookup. Check the marker in the same pinned
+        // snapshot; missing frames still fail through the normal projection, not an empty row.
+        std::optional<Database::Statement> sideFrame, projected;
+        if (packed && includeSearchPreview && textPreviewLength <= 4096) {
+            sideFrame.emplace(db_.Prepare(L"SELECT frame FROM history_bodies WHERE doc=?1 AND EXISTS("
+                L"SELECT 1 FROM history_items WHERE id=?1 AND length(text_z)=0)"));
+        }
         bool checkedTimeIndex = false;
         std::optional<Database::Statement> timeProof, indexedFull;
         const auto verifiedCapture = [&](long long id, long long rank, long long updated) -> std::optional<long long> {
@@ -508,7 +516,18 @@ HistoryQueryPage HistoryRepository::ListPage(
                 if (capture && !indexedFull)
                     indexedFull.emplace(db_.Prepare(HistorySelectSql(packed, textPreviewLength, queryPlan.normalizedQuery, body, true) + L"WHERE id=?3"));
             }
-            auto& row = fromCache ? excerpt : (capture ? *indexedFull : full);
+            std::optional<BodyProjection> shared;
+            if (sideFrame && !fromCache && !largeBody) {
+                sideFrame->Bind(1, id);
+                if (sideFrame->Step()) {
+                    shared = ProjectBodyFrame(sideFrame->ColumnBlob(0), textPreviewLength, queryPlan.normalizedQuery);
+                    if (!projected) projected.emplace(db_.Prepare(HistoryRowSql(L"?2",
+                        HistorySearchPreviewSql(false, queryPlan.normalizedQuery, L"?4"), true, false) + L"WHERE id=?3"));
+                    if (timings_) ++timings_->sparse.sharedFrameRows;
+                }
+                sideFrame->Reset();
+            }
+            auto& row = fromCache ? excerpt : capture ? *indexedFull : shared ? *projected : full;
             if (capture) {
                 row.Bind(4, ordered.ColumnInt(1));
                 row.Bind(5, ordered.ColumnInt64(2));
@@ -517,7 +536,10 @@ HistoryQueryPage HistoryRepository::ListPage(
                 if (timings_) ++timings_->sparse.verifiedCreatedRows;
             }
             row.Bind(1, queryPlan.normalizedQuery);
-            if (!prefix.empty()) row.Bind(2, prefix);
+            if (shared) {
+                row.Bind(2, shared->prefix);
+                row.Bind(4, shared->window);
+            } else if (!prefix.empty()) row.Bind(2, prefix);
             else row.Bind(2, nullptr);
             row.Bind(3, id);
             if (!row.Step()) throw std::runtime_error("History row missing in pinned snapshot");

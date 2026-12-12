@@ -1,6 +1,8 @@
 #pragma once
 
 #include <windows.h>
+#include <string>
+#include <string_view>
 
 struct sqlite3;
 
@@ -22,5 +24,9 @@ namespace winclipboardx {
 // for n=0 the entire frame, checksum and UTF-16 stream must validate.
 // Wrong storage classes, missing frames and invalid input are SQL errors.
 void RegisterBodyFunctions(sqlite3* db, HMODULE sqliteModule);
+
+// Both fields come from one fully validated frame. An empty window means no literal hit.
+struct BodyProjection { std::wstring prefix, window; };
+BodyProjection ProjectBodyFrame(std::string_view frame, int chars, std::wstring_view literal);
 
 } // namespace winclipboardx

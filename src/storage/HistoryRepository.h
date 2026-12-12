@@ -34,7 +34,7 @@ struct HistoryPageTimings {
         bool measured = false;
         bool filteredOrder = false; // Medium list pages select ordered IDs using the original predicates.
         Clock::duration setup{}, orderedIds{};
-        size_t pageRows = 0, verifiedCreatedRows = 0;
+        size_t pageRows = 0, verifiedCreatedRows = 0, sharedFrameRows = 0;
         // Other includes rows whose prefix check did not reach blob_bytes.
         SparseRowTimings fullLarge{}, fullOther{}, cachedLarge{}, cachedOther{};
     } sparse;

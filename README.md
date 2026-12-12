@@ -26,17 +26,17 @@ The portable build is a single `WinClipboardX.exe`; no installer or companion DL
 
 **Database size (0.4.1, format 7):** 21,890 history entries and 33 favorites. After compaction, the closed database occupied **146.92 MiB** (154,054,656 bytes), **37.16% less** than the 233.79 MiB pre-compression baseline. This counts the SQLite database and its sidecar files, not image files, thumbnails, or backups.
 
-**Search latency (November 27, 2026):** A separate read-only Release run on the active database returned 186 matches in each of seven warm searches. The first results page finished painting **286.78 ms** after the final keystroke at the median. Its **309.17 ms P95 missed the 200 ms target**; the other four metrics met their targets.
+**Search latency (December 13, 2026, UTC+8):** In a read-only Release comparison on the active database, each search returned 195 matches. Sharing one decode between the list text and the search excerpt for large compressed entries reduced first-page P95 from **309.84 to 178.43 ms** versus `d49d104`. All four paired runs improved. The table shows the optimized build.
 
 | Operation | Samples | Median (ms) | P95 (ms) | P95 target (ms) |
 | --- | ---: | ---: | ---: | ---: |
-| Final keystroke → first results page painted off-screen | 7 | 286.78 | **309.17** | 200 |
-| Final keystroke → selected long-text preview ready | 7 | 287.81 | 310.11 | 500 |
-| Time spent handling a keystroke | 49 | 0.15 | 0.85 | 50 |
-| Delay from scheduled to actual keystroke | 49 | 5.40 | 12.96 | 35 |
-| Time spent dispatching a window message | 59 | 1.01 | 2.76 | 50 |
+| Final keystroke → first results page painted off-screen | 28 | 159.86 | **178.43** | 200 |
+| Final keystroke → selected long-text preview ready | 28 | 174.36 | 192.66 | 500 |
+| Time spent handling a keystroke | 196 | 0.42 | 1.03 | 50 |
+| Delay from scheduled to actual keystroke | 196 | 6.01 | 14.11 | 35 |
+| Time spent dispatching a window message | 213 | 1.94 | 16.09 | 50 |
 
-The probe sent seven characters at 35 ms intervals to a hidden native window on one machine. For the two seven-sample metrics, P95 is the slowest observation. These are warm search timings, not cold-start or physical-keyboard-to-screen latency. To repeat the check on your own store, use the `Performance -EnforceBudgets` command under **Verify a change**.
+The two builds ran serially on one machine, alternating which ran first in each pair. Each run comprised seven warm searches for `connect`, typed at 35 ms intervals into a hidden native window. First-page and preview P95 are the 27th of 28 sorted samples per build, not averages of run P95s. These timings exclude cold start and desktop composition. A separate seven-search `Performance -EnforceBudgets` check passed all five targets. See **Verify a change** to repeat that check.
 
 ## Build from source
 
