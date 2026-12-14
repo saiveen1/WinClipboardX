@@ -11,6 +11,8 @@
 
 namespace winclipboardx {
 
+class HistoryPrimeHandoff;
+
 struct HistoryQueryPage {
     int totalCount = 0;
     std::vector<HistoryItem> items;
@@ -81,7 +83,8 @@ public:
         std::optional<ItemKind> kindFilter = std::nullopt,
         int textPreviewLength = 0,
         HistorySortMode sortMode = HistorySortMode::ListOrder,
-        int primeHistoryRows = 0) const;
+        int primeHistoryRows = 0,
+        HistoryPrimeHandoff* handoff = nullptr) const;
     std::optional<HistoryItem> SetPinned(long long id, bool pinned, long long now);
     std::optional<HistoryItem> TogglePinned(long long id, long long now);
     std::optional<int> FindIndex(long long id, const std::wstring& query,

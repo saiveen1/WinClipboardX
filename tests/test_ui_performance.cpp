@@ -11,6 +11,7 @@
 #include <stdexcept>
 #include <thread>
 
+#include "core/HistoryPrimeHandoff.h"
 #include "ui/AsyncImageCache.h"
 #include "ui/MainWindow.h"
 #include "ui/PreviewWindow.h"
@@ -654,4 +655,71 @@ TEST_CASE("prefix count priming runs on the worker without publishing a page") {
     CHECK(notifications == 0);
     CHECK(model.RowCount() == 0);
     CHECK(model.Search().empty());
+}
+
+TEST_CASE("prefix count priming can finish only a matching first hit for the next search") {
+    struct Gate {
+        std::promise<void> entered, release, published;
+        std::promise<bool> cancelled;
+        std::wstring hit = L"Connection here, connector later";
+    } gate;
+    struct GatedLoader : SyntheticLoader {
+        Gate& gate;
+        std::function<bool()> cancelled;
+        explicit GatedLoader(Gate& gate) : gate(gate) {}
+        void SetCancellationCheck(std::function<bool()> check) override { cancelled = std::move(check); }
+        HistoryPageResult LoadHistoryPage(const ClipboardPageRequest& r) const override {
+            if (r.limit) return SyntheticLoader::LoadHistoryPage(r);
+            if (!gate.hit.empty() && r.primeHandoff) r.primeHandoff->NoteHit(gate.hit);
+            gate.entered.set_value();
+            if (gate.release.get_future().wait_for(std::chrono::seconds(3)) == std::future_status::ready)
+                gate.cancelled.set_value(cancelled());
+            return {r, 99, {}}; // A hint must never publish this count, even after a handoff.
+        }
+    };
+    std::wstring next = L"ConNECT";
+    enum class FollowUp { None, Replace, Refresh, SwitchTab, Hide } followUp = FollowUp::None;
+    bool keep = false;
+    SUBCASE("matching extension") { keep = true; }
+    SUBCASE("unchanged word") { next = L"conn"; keep = true; }
+    SUBCASE("still counting") { gate.hit.clear(); }
+    SUBCASE("shorter prefix") { next = L"con"; }
+    SUBCASE("different word") { next = L"test"; }
+    SUBCASE("same prefix but a later hit") { next = L"connector"; }
+    SUBCASE("not a single word") { next = L"connection here"; }
+    SUBCASE("last eligible word length") { gate.hit = next = L"conn" + std::wstring(60, L'2'); keep = true; }
+    SUBCASE("over the literal limit") { gate.hit = next = L"conn" + std::wstring(61, L'2'); }
+    SUBCASE("a second matching dispatch") { followUp = FollowUp::Replace; }
+    SUBCASE("ordinary refresh") { followUp = FollowUp::Refresh; }
+    SUBCASE("switch tab") { followUp = FollowUp::SwitchTab; }
+    SUBCASE("hide") { followUp = FollowUp::Hide; }
+
+    SyntheticLoader actions;
+    std::atomic<int> publications{0};
+    MainWindowContentModel model(actions);
+    model.EnableAsync([&] { return std::make_unique<GatedLoader>(gate); }, [&] {
+        if (++publications == 1) gate.published.set_value();
+    });
+    const auto timeout = std::chrono::seconds(2);
+    model.PrimeSearchCount(L"conn");
+    REQUIRE(gate.entered.get_future().wait_for(timeout) == std::future_status::ready);
+    model.SetSearch(next);
+    model.ClearTextPreview(); // Preview-only cancellation must not revoke a handoff.
+    if (followUp == FollowUp::Replace) model.SetSearch(next = L"connection");
+    if (followUp == FollowUp::Refresh) model.Refresh();
+    if (followUp == FollowUp::SwitchTab) model.SwitchTab(PopupTab::Favorites);
+    const bool hide = followUp == FollowUp::Hide;
+    if (hide) model.SetVisible(false);
+    CHECK(publications == 0);
+    gate.release.set_value();
+    auto cancelled = gate.cancelled.get_future();
+    REQUIRE(cancelled.wait_for(timeout) == std::future_status::ready);
+    CHECK(cancelled.get() == !keep);
+    if (!hide) REQUIRE(gate.published.get_future().wait_for(timeout) == std::future_status::ready);
+    model.DrainAsyncResults();
+    CHECK_FALSE(model.IsLoading());
+    CHECK(publications == (hide ? 0 : 1));
+    const bool visibleHistory = !hide && followUp != FollowUp::SwitchTab;
+    CHECK(model.RowCount() == (visibleHistory ? 1 : 0));
+    if (visibleHistory) CHECK(model.HistoryPage().request.query == next);
 }

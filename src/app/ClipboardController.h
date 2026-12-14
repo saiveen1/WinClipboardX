@@ -12,6 +12,7 @@ namespace winclipboardx {
 
 class FavoritesRepository;
 class HistoryRepository;
+class HistoryPrimeHandoff;
 class PasteService;
 
 struct ClipboardPageRequest {
@@ -22,6 +23,7 @@ struct ClipboardPageRequest {
     FavoriteSortMode favoriteSortMode = FavoriteSortMode::RecentUpdated;
     HistorySortMode historySortMode = HistorySortMode::ListOrder;
     int primeHistoryRows = 0; // First-page range for one optional background excerpt, not a result limit.
+    std::shared_ptr<HistoryPrimeHandoff> primeHandoff;
 };
 
 struct HistoryPageResult {

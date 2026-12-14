@@ -312,7 +312,8 @@ HistoryQueryPage HistoryRepository::ListPage(
     const std::optional<ItemKind> kindFilter,
     const int textPreviewLength,
     const HistorySortMode sortMode,
-    const int primeHistoryRows) const {
+    const int primeHistoryRows,
+    HistoryPrimeHandoff* handoff) const {
     if (timings_) {
         *timings_ = {};
         timings_->began = std::chrono::steady_clock::now();
@@ -475,7 +476,7 @@ HistoryQueryPage HistoryRepository::ListPage(
         side.Bind(1, id);
         if (!side.Step()) return page;
         const auto projection = TryPrimeBodyFrame(side.ColumnBlob(0), textPreviewLength, needle,
-                                                  [&] { return db_.IsCancellationRequested(); });
+                                                  [&] { return db_.IsCancellationRequested(); }, handoff);
         if (!projection) return page;
         auto row = PrepareProjectedRow(db_, needle);
         row.Bind(1, needle);

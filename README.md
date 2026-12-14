@@ -26,19 +26,19 @@ The portable build is a single `WinClipboardX.exe`; no installer or companion DL
 
 **Database size (0.4.1, format 7):** 21,890 history entries and 33 favorites. After compaction, the closed database occupied **146.92 MiB** (154,054,656 bytes), **37.16% less** than the 233.79 MiB pre-compression baseline. This counts the SQLite database and its sidecar files, not image files, thumbnails, or backups.
 
-**Search latency (December 13, 2026, UTC+8):** In a read-only Release comparison on the active database, first-page P95 fell from **155.78 to 101.30 ms** versus `c3ddb76`. The median for the first search in each window fell from **155.41 to 92.30 ms**. The 36 repeat searches in the optimized build had a median of **84.61 ms** (P95 **100.40 ms**). The table shows the optimized build.
+**Search latency (December 15, 2026, UTC+8):** In a read-only Release comparison on the active database, first-page P95 fell from **135.04 to 113.04 ms** versus `103eeb5`. The median for the first search in each window fell from **123.56 to 101.55 ms**. Repeat searches were not faster (median 89.38 vs. 90.98 ms). The table shows the new build.
 
 | Operation | Samples | Median (ms) | P95 (ms) | P95 target (ms) |
 | --- | ---: | ---: | ---: | ---: |
-| Final keystroke → first results page painted off-screen | 42 | 84.96 | **101.30** | 200 |
-| Final keystroke → selected long-text preview ready | 42 | 99.34 | 121.95 | 500 |
-| Time spent handling a keystroke | 294 | 0.43 | 1.09 | 50 |
-| Delay from scheduled to actual keystroke | 294 | 7.67 | 14.85 | 35 |
-| Time spent dispatching a window message | 273 | 3.54 | 14.19 | 50 |
+| Final keystroke → first results page painted off-screen | 28 | 92.36 | **113.04** | 200 |
+| Final keystroke → selected long-text preview ready | 28 | 112.81 | 137.53 | 500 |
+| Time spent handling a keystroke | 196 | 0.40 | 1.20 | 50 |
+| Delay from scheduled to actual keystroke | 196 | 5.59 | 15.84 | 35 |
+| Time spent dispatching a window message | 181 | 2.93 | 21.14 | 50 |
 
-Three builds (baseline, streamed decoding, and streamed decoding with prefetch) ran serially on one machine in all six possible orders. Each run used a new hidden native window and seven searches for `connect` at 35 ms per character, each returning 195 matches. First-page and preview P95 are the 40th of 42 sorted samples per build. Timings exclude cold start and desktop composition.
+The two builds ran serially on one machine in four alternating pairs (AB/BA/AB/BA). Each run used a new hidden native window and seven searches for `connect` at 35 ms per character, each returning 199 matches. First-page and preview P95 are the 27th of 28 sorted samples per build. Timings exclude cold start and desktop composition.
 
-During typing, the worker can prepare one large excerpt after counting prefix matches. This moves some work before the last keystroke. The first search reused a prepared excerpt in all six comparison runs, but not in the separate `Performance -EnforceBudgets` check. That check had a first-page P95 of **154.98 ms** and passed all five targets. Results depend on the query and typing cadence. See **Verify a change** to repeat the check.
+While you type, the worker can prepare one large excerpt. If the next search still matches at the first hit, the worker can finish checking the text instead of decoding it twice. In a separate faster-typing experiment (26 ms per character), first-search median fell from **148.29 to 108.55 ms**. Five of six pairs improved; the slowest new search took 163.88 ms. The independent standard `Performance -EnforceBudgets` check passed all five targets, with a first-page P95 of **98.47 ms**. See **Verify a change** to repeat the standard check.
 
 ## Build from source
 

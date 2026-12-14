@@ -1,4 +1,5 @@
 #include "storage/BodyCodec.h"
+#include "core/HistoryPrimeHandoff.h"
 #include "storage/SearchMatchWindow.h"
 
 #include <algorithm>
@@ -299,11 +300,12 @@ void ReturnText(sqlite3_context* ctx, std::wstring_view text) {
     }
     Sql().result_text16(ctx, text.data(), static_cast<int>(2 * text.size()), reinterpret_cast<Destroy>(-1));
 }
-std::wstring_view BodyMatchWindow(std::wstring_view body, std::wstring_view literal) {
+std::wstring_view BodyMatchWindow(std::wstring_view body, std::wstring_view literal, std::wstring_view* firstHit = nullptr) {
     const auto* first = body.data();
     const auto* end = first + body.size();
     const int n = static_cast<int>(literal.size());
     const auto* hit = FindFoldedHit(first, end, literal.data(), n);
+    if (firstHit) *firstHit = {hit, static_cast<size_t>(end - hit)};
     return hit == end ? std::wstring_view{} : MatchWindow(first, end, hit, n);
 }
 std::wstring ListPrefix(std::wstring_view body, int chars) {
@@ -316,7 +318,7 @@ std::wstring ListPrefix(std::wstring_view body, int chars) {
 }
 
 BodyProjection StreamProjection(Frame frame, size_t bytes, int chars, std::wstring_view literal,
-                                const std::function<bool()>& cancelPrime = {}) {
+                                const std::function<bool()>& cancelPrime = {}, HistoryPrimeHandoff* handoff = nullptr) {
     constexpr size_t chunkBytes = 128 * 1024;
     std::unique_ptr<wchar_t[]> chunk(new wchar_t[chunkBytes / sizeof(wchar_t)]), full;
     BodyProjection result;
@@ -330,10 +332,12 @@ BodyProjection StreamProjection(Frame frame, size_t bytes, int chars, std::wstri
             // A chunk may end halfway through a surrogate pair or the context window.
             // Keep only a proven complete hit; still validate every byte of the tail.
             const auto head = part.substr(0, part.size() - (high != 0));
-            const auto window = BodyMatchWindow(head, literal);
+            std::wstring_view hit;
+            const auto window = BodyMatchWindow(head, literal, &hit);
             if (head.size() >= 2u * chars && !window.empty() &&
                 window.data() + window.size() < head.data() + head.size()) {
                 result = {ListPrefix(head, chars), std::wstring(window), true};
+                if (handoff) handoff->NoteHit(hit);
                 return true;
             }
             if (cancelPrime) return false;
@@ -396,12 +400,12 @@ BodyProjection ProjectBodyFrame(std::string_view frame, int chars, std::wstring_
 }
 
 std::optional<BodyProjection> TryPrimeBodyFrame(std::string_view frame, int chars, std::wstring_view literal,
-                                               const std::function<bool()>& cancelled) {
+                                               const std::function<bool()>& cancelled, HistoryPrimeHandoff* handoff) {
     if (!cancelled || cancelled() || chars <= 0 || chars > kMaxPrefix || literal.empty()) return {};
     const Frame packed{reinterpret_cast<const unsigned char*>(frame.data()), frame.size()};
     const auto bytes = RawSize(packed);
     if (bytes > 64u * 1024 * 1024) return {};
-    auto result = StreamProjection(packed, bytes, chars, literal, cancelled);
+    auto result = StreamProjection(packed, bytes, chars, literal, cancelled, handoff);
     if (!result.boundedScratch || cancelled()) return {};
     return result;
 }

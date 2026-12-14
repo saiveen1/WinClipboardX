@@ -1,5 +1,6 @@
 #include <doctest/doctest.h>
 #include "LegacySchemaFixture.h"
+#include "core/HistoryPrimeHandoff.h"
 #include "storage/BodyCodec.h"
 #include "storage/Database.h"
 #include "storage/DataMaintenance.h"
@@ -107,6 +108,14 @@ TEST_CASE("body format: large projections preserve deep hits and validate beyond
     corrupt.back() ^= 1;
     CHECK_THROWS_AS(ProjectBodyFrame(corrupt, 512, L"needle"), std::runtime_error);
     CHECK_THROWS_AS(TryPrimeBodyFrame(corrupt, 512, L"needle", active), std::runtime_error);
+    // A matching successor can keep the tail running, but never bypass integrity checks.
+    HistoryPrimeHandoff handoff;
+    handoff.SetSuccessor(L"NeEDLe");
+    CHECK_FALSE(handoff.CanFinish());
+    int checkpoints = 0;
+    const auto superseded = [&] { return ++checkpoints >= 3 && !handoff.CanFinish(); };
+    CHECK_THROWS_AS(TryPrimeBodyFrame(corrupt, 512, L"need", superseded, &handoff), std::runtime_error);
+    CHECK(checkpoints > 3);
     auto malformed = body;
     malformed[boundary] = L'x'; // High surrogate at the end of the first chunk.
     CHECK_THROWS_AS(ProjectBodyFrame(checkedFrame(malformed), 512, L"needle"), std::runtime_error);

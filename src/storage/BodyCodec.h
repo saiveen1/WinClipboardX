@@ -10,6 +10,8 @@ struct sqlite3;
 
 namespace winclipboardx {
 
+class HistoryPrimeHandoff;
+
 // Only the two packing-trigger helpers, wc_pack_legacy and wc_utf16_bytes,
 // are schema-callable; all other codec functions are DIRECTONLY.
 // wc_pack(TEXT): checked UTF-16LE zstd frame, or NULL unless strictly smaller
@@ -35,6 +37,7 @@ struct BodyProjection {
 BodyProjection ProjectBodyFrame(std::string_view frame, int chars, std::wstring_view literal);
 // Optional work only: abandon deep hits or obsolete requests without returning partial data.
 std::optional<BodyProjection> TryPrimeBodyFrame(std::string_view frame, int chars, std::wstring_view literal,
-                                               const std::function<bool()>& cancelled);
+                                               const std::function<bool()>& cancelled,
+                                               HistoryPrimeHandoff* handoff = nullptr);
 
 } // namespace winclipboardx

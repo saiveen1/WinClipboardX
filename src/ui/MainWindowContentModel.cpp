@@ -1,5 +1,6 @@
 #include "ui/UiLanguage.h"
 #include "ui/MainWindowContentModel.h"
+#include "core/HistoryPrimeHandoff.h"
 
 #include <algorithm>
 #include <utility>
@@ -38,7 +39,8 @@ struct MainWindowContentModel::AsyncState {
     std::atomic<unsigned long long> generation{0};
     std::atomic<unsigned long long> previewToken{0}; // Changing selection must not cancel unrelated page/count jobs.
     std::atomic<bool> stopping{false};
-    void InvalidateGeneration() noexcept { ++previewToken; ++generation; }
+    std::weak_ptr<HistoryPrimeHandoff> pendingPrime; // UI only; never carry a hint across two dispatches.
+    void InvalidateGeneration() noexcept { pendingPrime.reset(); ++previewToken; ++generation; }
     std::thread worker;
 };
 
@@ -80,7 +82,17 @@ void MainWindowContentModel::EnableAsync(PageLoaderFactory factory, std::functio
             try {
                 if (!loader) loader = factory();
                 if (!loader) throw std::runtime_error("Page loader unavailable");
-                loader->SetCancellationCheck(obsolete);
+                if (job.request.limit == 0 && job.request.primeHandoff) {
+                    // Only a zero-row hint can keep validating its tail for the very next search.
+                    // Acquiring the generation publishes the UI's one-shot successor to this worker.
+                    const std::weak_ptr<HistoryPrimeHandoff> hint = job.request.primeHandoff;
+                    loader->SetCancellationCheck([state, expected = job.generation, hint] {
+                        const auto current = state->generation.load(std::memory_order_acquire);
+                        if (current == expected) return false;
+                        const auto prime = hint.lock();
+                        return current != expected + 1 || !prime || !prime->CanFinish();
+                    });
+                } else loader->SetCancellationCheck(obsolete);
                 if (state->stopping || obsolete()) continue;
                 if (job.previewToken) {
                     if (job.favoriteId) {
@@ -230,6 +242,10 @@ void MainWindowContentModel::PrimeSearchCount(const std::wstring& prefix) {
     {
         std::lock_guard<std::mutex> lock(async_->mutex);
         if (!async_->jobs.empty()) return; // Never displace visible work.
+        if (request.primeHistoryRows > 0 && prefix.size() == 4) {
+            request.primeHandoff = std::make_shared<HistoryPrimeHandoff>();
+            async_->pendingPrime = request.primeHandoff;
+        }
         async_->jobs.push_back({async_->generation.load(), activeTab_, -1, std::move(request), std::nullopt});
     }
     async_->available.notify_one();
@@ -672,6 +688,9 @@ void MainWindowContentModel::SetSearch(std::wstring value) {
     request_.offset = 0;
     anchorIndex_ = 0;
     ResetCaches();
+    if (async_ && visible_) {
+        if (auto prime = async_->pendingPrime.lock()) prime->SetSuccessor(request_.query);
+    }
     Refresh();
 }
 
