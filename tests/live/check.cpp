@@ -277,6 +277,8 @@ void CheckDatabase(const std::filesystem::path& path) {
             Require(medium.ListPage(freshLimit, freshLimit, L"con", {}, 512).totalCount == settledPrefixCount);
         const auto firstSuffix = medium.ListPage(0, freshLimit, L"connect", {}, 512);
         Require(firstSuffix.totalCount == matchCount);
+        const bool paired = mediumTimings.countPath == HistoryPageTimings::CountPath::Narrow &&
+            mediumTimings.candidateCount > kLastPageCheckLimit;
         std::cerr << "[real/read-only] first_suffix_reused_excerpts=" << mediumTimings.sparse.reusedFrameExcerpts << '\n';
         repeatedSuffix = medium.ListPage(0, freshLimit, L"connect", {}, 512);
         Require(firstSuffix.size() == repeatedSuffix->size());
@@ -286,6 +288,13 @@ void CheckDatabase(const std::filesystem::path& path) {
                     firstSuffix[i].searchPreview == repeated.searchPreview);
         }
         std::cerr << "[real/read-only] repeated_suffix_reused_excerpts=" << mediumTimings.sparse.reusedFrameExcerpts << '\n';
+        if (paired) {
+            Require(checkHistorySearch(medium, L"con", limit) == settledPrefixCount);
+            Require(mediumTimings.countPath == HistoryPageTimings::CountPath::ExactCache);
+            Require(checkHistorySearch(medium, L"connect", limit) == matchCount);
+            Require(mediumTimings.countPath == HistoryPageTimings::CountPath::ExactCache);
+            std::cerr << "[real/read-only] paired_count_hits=2\n";
+        }
     }
     Require(checkHistorySearch(narrowed, L"connect", freshLimit, repeatedSuffix ? &*repeatedSuffix : nullptr) == matchCount);
     const bool usedNarrowScreen = narrowTimings.countPath == HistoryPageTimings::CountPath::Narrow && narrowTimings.asciiBodyPrefilter;

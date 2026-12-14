@@ -607,6 +607,66 @@ TEST_CASE("medium history prefixes narrow only complete candidates from the curr
     CHECK(timings.countPath == Path::Full);
 }
 
+TEST_CASE("medium history and its narrowed word share only the existing sparse slot") {
+    using namespace winclipboardx;
+    using Path = HistoryPageTimings::CountPath;
+    auto db = Database::OpenInMemory();
+    db->Execute("WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<2048) "
+        "INSERT INTO history_items(id,item_kind,text_content,search_terms,image_rel_path,dedup_key,order_rank,created_at,updated_at) "
+        "SELECT x,CASE WHEN x=512 THEN 'image' ELSE 'text' END,CASE WHEN x=511 THEN 'xxArcadey' ELSE 'plain' END,"
+        "CASE WHEN x<=510 THEN 'arcade' WHEN x=514 THEN 'arc seed' ELSE 'arc' END,"
+        "CASE WHEN x=512 THEN 'images/arcade.png' END,'key',x,x,x FROM n");
+    HistoryPageTimings t;
+    HistoryRepository history(*db, &t);
+    const auto check = [&](const std::wstring& word, int total, Path path, int offset = 0) {
+        const auto page = history.ListPage(offset, 50, word, {}, 512);
+        CHECK(t.countPath == path);
+        REQUIRE(page.totalCount == total);
+        const auto ids = OriginalHistorySearch(*db, word, {});
+        REQUIRE(ids.size() == static_cast<size_t>(total));
+        REQUIRE(page.size() == static_cast<size_t>(std::min(50, total - offset)));
+        for (size_t i = 0; i < page.size(); ++i) CHECK(page[i].id == ids[offset + i]);
+    };
+    SUBCASE("complete sets survive alternating pages and prefer the narrower input") {
+        check(L"arc", 2048, Path::Full);
+        check(L"arcade", 512, Path::Narrow);
+        CHECK(t.candidateCount == 2048);
+        check(L"arc", 2048, Path::ExactCache, 2039);
+        check(L"Arcade", 512, Path::ExactCache, 500);
+        check(L"arc", 2048, Path::ExactCache);
+        check(L"arcadey", 1, Path::Narrow);
+        CHECK(t.candidateCount == 512);
+        auto writer = db->Clone();
+        writer->Execute("UPDATE history_items SET image_rel_path=NULL WHERE id=512");
+        check(L"arcade", 511, Path::Full);
+        check(L"arc", 2047, Path::Full);
+    }
+    SUBCASE("no partial set above the spare limit") {
+        db->Execute("UPDATE history_items SET search_terms='arcade' WHERE id=513");
+        check(L"arc", 2048, Path::Full);
+        check(L"arcade", 513, Path::Narrow);
+        check(L"arc", 2048, Path::Full);
+    }
+    SUBCASE("a typing hint has priority") {
+        REQUIRE(history.ListPage(0, 0, L"seed", {}, 512, HistorySortMode::ListOrder, 50).totalCount == 1);
+        check(L"arc", 2048, Path::Full);
+        check(L"arcade", 512, Path::Narrow);
+        check(L"seed", 1, Path::ExactCache);
+    }
+    SUBCASE("empty result, filters and rollback") {
+        check(L"arc", 2048, Path::Full);
+        check(L"arctic", 0, Path::Narrow);
+        check(L"arc", 2048, Path::ExactCache);
+        check(L"arctic", 0, Path::ExactCache);
+        CHECK(history.ListPage(0, 50, L"arc", ItemKind::Image, 512).totalCount == 1);
+        CHECK(t.countPath == Path::Full);
+        db->Execute("BEGIN");
+        check(L"arctic", 0, Path::Full);
+        db->Execute("ROLLBACK");
+        check(L"arctic", 0, Path::Full);
+    }
+}
+
 TEST_CASE("repeated history hints keep only one complete sparse prefix in the same snapshot") {
     using namespace winclipboardx;
     using Path = HistoryPageTimings::CountPath;

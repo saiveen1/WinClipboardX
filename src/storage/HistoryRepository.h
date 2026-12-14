@@ -130,7 +130,7 @@ private:
     Database& db_;
     HistoryPageTimings* timings_;
     mutable std::optional<CountCache> countCache_;
-    mutable std::optional<CountCache> primedCount_; // One complete sparse typing prefix, never row contents.
+    mutable std::optional<CountCache> sparseCount_; // One complete unfiltered hint or narrowed word, up to 512 IDs.
     mutable int projectionLength_ = 0;
     mutable std::list<CachedProjection> projections_, largeProjections_;
     mutable PreviewRef lastPreview_{};

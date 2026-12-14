@@ -388,21 +388,22 @@ HistoryQueryPage HistoryRepository::ListPage(
     const bool prime = canCache && !limit && primeHistoryRows > 0 && !offset && !kindFilter &&
         sortMode == HistorySortMode::ListOrder && textPreviewLength == 512 && needle.size() == 4 &&
         UsePackedLiteral(queryPlan, packed);
-    // Backspacing or replacing a suffix may skip the typing hint entirely. The
-    // saved count is complete and unfiltered, and only valid in this snapshot.
-    if (primedCount_ && (!canCache || !(primedCount_->token == token) || (prime && primedCount_->query != needle)))
-        primedCount_.reset();
-    const auto* savedPrefix = primedCount_ && !kindFilter ? &*primedCount_ : nullptr;
-    const bool currentValid = countCache_ && countCache_->token == token && countCache_->kindFilter == kindFilter;
-    const bool exact = currentValid && countCache_->query == needle;
+    // A typing hint has priority over an earlier sparse result. Read exact hits
+    // in place: copying the sparse set over its parent would lose the wider word.
+    if (sparseCount_ && (!canCache || !(sparseCount_->token == token) || (prime && sparseCount_->query != needle)))
+        sparseCount_.reset();
+    const auto* saved = sparseCount_ && !kindFilter ? &*sparseCount_ : nullptr;
+    const auto* current = countCache_ && countCache_->token == token && countCache_->kindFilter == kindFilter
+        ? &*countCache_ : nullptr;
+    const CountCache* result = current && current->query == needle ? current : nullptr;
+    if (!result && saved && saved->query == needle) result = saved;
     HistoryQueryPage page;
     bool useCjkCandidates = false;
     std::vector<long long> collectedIds;
-    if (exact || (savedPrefix && savedPrefix->query == needle)) {
-        if (!exact) countCache_ = *savedPrefix;
+    if (result) {
         if (timings_) timings_->countPath = HistoryPageTimings::CountPath::ExactCache;
-        page.totalCount = countCache_->totalCount;
-        useCjkCandidates = countCache_->useCjkCandidates;
+        page.totalCount = result->totalCount;
+        useCjkCandidates = result->useCjkCandidates;
     } else {
         const bool retainPrefix = canCache && queryPlan.normalizedQuery.size() >= 3 && IsAsciiSearchWord(queryPlan.normalizedQuery);
         const int retainLimit = retainPrefix ? kPrefixCandidateLimit : kSparsePageIdLimit;
@@ -412,12 +413,13 @@ HistoryQueryPage HistoryRepository::ListPage(
             return encoding.Step() && encoding.ColumnText(0) == L"UTF-16le";
         };
         bool asciiBodyPrefilter = false;
-        // Prefer the active candidates. A shorter edit cannot use a longer result
-        // set, but can still extend the saved word. Always recheck all predicates.
+        // Only a complete prefix can be narrowed. Prefer the more specific word
+        // when both qualify, and recheck every predicate for a changed suffix.
         const CountCache* candidates = nullptr;
-        if (currentValid && countCache_->matchedIds.size() == static_cast<size_t>(countCache_->totalCount) &&
-            IsAsciiWordExtension(countCache_->query, needle)) candidates = &*countCache_;
-        else if (savedPrefix && IsAsciiWordExtension(savedPrefix->query, needle)) candidates = savedPrefix;
+        if (current && current->matchedIds.size() == static_cast<size_t>(current->totalCount) &&
+            IsAsciiWordExtension(current->query, needle)) candidates = current;
+        if (saved && (!candidates || saved->query.size() > candidates->query.size()) &&
+            IsAsciiWordExtension(saved->query, needle)) candidates = saved;
         if (candidates) {
             if (timings_) {
                 timings_->countPath = HistoryPageTimings::CountPath::Narrow;
@@ -465,18 +467,26 @@ HistoryQueryPage HistoryRepository::ListPage(
         }
         if (timings_) timings_->asciiBodyPrefilter = asciiBodyPrefilter;
         if (canCache) {
-            countCache_ = CountCache{token, queryPlan.normalizedQuery, kindFilter, page.totalCount, useCjkCandidates, std::move(collectedIds)};
+            // After a medium prefix settles, a pasted or queued suffix can skip
+            // priming. Keep both sets without displacing a hint or adding a slot.
+            const bool keepParent = !sparseCount_ && candidates && candidates->totalCount > kSparsePageIdLimit &&
+                page.totalCount <= kSparsePageIdLimit && collectedIds.size() == static_cast<size_t>(page.totalCount) &&
+                !kindFilter && offset == 0 && limit > 0 && textPreviewLength == 512 &&
+                sortMode == HistorySortMode::ListOrder && UsePackedLiteral(queryPlan, packed);
+            auto& slot = keepParent ? sparseCount_ : countCache_;
+            slot = CountCache{token, needle, kindFilter, page.totalCount, useCjkCandidates, std::move(collectedIds)};
+            result = &*slot;
         }
     }
-    if (prime && !primedCount_ && page.totalCount <= kSparsePageIdLimit &&
-        countCache_->matchedIds.size() == static_cast<size_t>(page.totalCount)) primedCount_ = countCache_;
+    if (prime && !sparseCount_ && page.totalCount <= kSparsePageIdLimit &&
+        result->matchedIds.size() == static_cast<size_t>(page.totalCount)) sparseCount_ = *result;
     if (handoff) handoff->CountReady();
     if (timings_) timings_->countReady = std::chrono::steady_clock::now();
     if (page.totalCount == 0 || offset >= page.totalCount || (limit == 0 && primeHistoryRows <= 0)) {
         return page;
     }
 
-    const auto& matchedIds = canCache ? countCache_->matchedIds : collectedIds;
+    const auto& matchedIds = result ? result->matchedIds : collectedIds;
     const bool sparsePage = !matchedIds.empty() && matchedIds.size() <= kSparsePageIdLimit;
     const bool plainWord = UsePackedLiteral(queryPlan, packed);
     const auto protect = [&](std::list<CachedProjection>::iterator row) {
@@ -546,8 +556,8 @@ HistoryQueryPage HistoryRepository::ListPage(
         row.Bind(3, id);
         row.Bind(4, projection->window);
         if (row.Step() && !db_.IsCancellationRequested()) {
-            const bool saved = remember(ReadHistoryItem(row), false, &*projection);
-            if (timings_) timings_->primedFrame = saved;
+            const bool savedFrame = remember(ReadHistoryItem(row), false, &*projection);
+            if (timings_) timings_->primedFrame = savedFrame;
         }
         return page;
     }
