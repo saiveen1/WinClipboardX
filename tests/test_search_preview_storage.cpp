@@ -563,6 +563,17 @@ TEST_CASE("history projections preserve every field and stable order across sear
     checkPage(L"broadtoken", 2, 3, 512, 513, {102, 104, 101});
     CHECK_FALSE(timing.sparse.reusedOrder);
     checkPage(L"", 0, 5, 512, 513, {105, 103, 102, 104, 101});
+    checkPage(L"", 1, 2, 512, 513, {103, 102});
+    checkPage(L"", 3, 3, 512, 513, {104, 101, 1001});
+    checkPage(L"", 511, 50, 512, 513, {1507, 1508});
+    checkPage(L"", 513, 50, 512, 513, {});
+    // A skipped side frame must not be evaluated. A requested broken frame must still fail.
+    db.Execute("SAVEPOINT skipped; UPDATE history_bodies SET frame=X'1234' WHERE doc=101");
+    const auto after = history.ListPage(5, 1, L"", {}, 512);
+    REQUIRE(after.size() == 1);
+    CHECK(after.front().id == 1001);
+    CHECK_THROWS_AS(history.ListPage(4, 1, L"", {}, 512), std::runtime_error);
+    db.Execute("ROLLBACK TO skipped; RELEASE skipped");
     const auto revisit = checkPage(L"needle", 0, 5, 512, 5, {105, 103, 102, 104, 101});
     REQUIRE(revisit.listIdentity);
     CHECK(revisit.listIdentity != first.listIdentity);

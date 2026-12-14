@@ -46,6 +46,8 @@ Clearing the search shows all rows without discarding the matching IDs for the l
 
 **Extending a settled search:** A longer word can first match farther down the same clip. While checking a large entry, History can save one alternate excerpt from text it already decoded. In four alternating pairs against `345fdc6`, `QueuedSearch` waited for `con` to settle, then sent `nect` together. The first extension in each window reused one additional excerpt. Median time from the last key to first paint fell from **141.14 to 55.12 ms**. Across all 28 searches per build, P95 fell from **167.65 to 71.15 ms**. Other words may need a new read.
 
+**Browsing older history:** With no search or filters, History can select the page's IDs before decompressing list text. In four alternating Release pairs on the same machine, reading the last complete 50-row page took **8.06 ms** at the median, down from **242.58 ms**. The second page went from 0.97 to 1.12 ms. The comparison used 28 read-only connections per build, verified order and text prefixes against SQL, and measured repository work, not scrolling or painting.
+
 ## Build from source
 
 Use Windows x64, PowerShell 7, CMake 3.28 or later, Ninja, and a MinGW-w64 C++17 toolchain. Put the toolchain's `bin` directory on `PATH` so `g++.exe` resolves to your x64 compiler. Leave `W:` free: the build scripts map the checkout there temporarily. The first configure fetches dependencies unless already available.

@@ -137,6 +137,24 @@ void CheckDatabase(const std::filesystem::path& path) {
         for (const auto& row : page) Require(ids.Step() && ids.ColumnInt64(0) == row.id);
     }
     Require(!ids.Step());
+    if (version >= 6 && count > kFreshLimit) {
+        // Verify the deepest complete aligned page without decoding any skipped rows in the oracle.
+        const int offset = ((count - kFreshLimit) / kFreshLimit) * kFreshLimit;
+        const auto deep = history.ListPage(offset, kFreshLimit, L"", {}, 512);
+        Require(deep.totalCount == count && deep.size() == kFreshLimit);
+        auto order = db->Prepare(L"SELECT id FROM history_items ORDER BY is_pinned DESC,order_rank DESC,updated_at DESC,id DESC LIMIT ? OFFSET ?");
+        order.Bind(1, kFreshLimit);
+        order.Bind(2, offset);
+        auto prefix = db->Prepare(L"SELECT substr(COALESCE(" + body + L",''),1,512) FROM history_items h WHERE id=?");
+        for (const auto& item : deep) {
+            Require(order.Step() && order.ColumnInt64(0) == item.id);
+            prefix.Bind(1, item.id);
+            Require(prefix.Step() && prefix.ColumnText(0) == item.textContent && item.searchPreview.empty());
+            prefix.Reset();
+        }
+        Require(!order.Step());
+        std::cerr << "[real/read-only] deep_browse_rows=" << deep.size() << '\n';
+    }
     const auto images = history.ListPage(0, limit, L"", ItemKind::Image, 512);
     checkPage(images, Scalar(*db, L"SELECT count(*) FROM history_items WHERE item_kind='image'"), 0);
     for (const auto& row : images) Require(row.kind == ItemKind::Image);

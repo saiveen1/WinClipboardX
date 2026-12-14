@@ -797,7 +797,15 @@ HistoryQueryPage HistoryRepository::ListPage(
     auto select = HistorySelectSql(packed, textPreviewLength, queryPlan.normalizedQuery);
     auto dataSql = sparsePage ? AppendMatchedRowIds(std::move(select), L"id", matchedIds)
                               : AppendHistoryFilters(packed, std::move(select), queryPlan, kindFilter, useCjkCandidates);
-    dataSql += L"ORDER BY " + order + L" LIMIT ? OFFSET ?";
+    if (packed && !includeSearchPreview && !kindFilter && sortMode == HistorySortMode::ListOrder &&
+        textPreviewLength > 0 && offset > 0 && limit > 0 && limit <= kSparsePageIdLimit) {
+        // The order index leaves ID ties to SQLite's sorter. Page the IDs first
+        // so it never evaluates wc_prefix for the rows discarded by OFFSET.
+        dataSql += L"WHERE id IN (SELECT id FROM history_items ORDER BY " + order +
+                   L" LIMIT ? OFFSET ?) ORDER BY " + order;
+    } else {
+        dataSql += L"ORDER BY " + order + L" LIMIT ? OFFSET ?";
+    }
     auto dataStatement = db_.Prepare(dataSql);
     int dataBindIndex = 1;
     if (includeSearchPreview) dataStatement.Bind(dataBindIndex++, queryPlan.normalizedQuery);

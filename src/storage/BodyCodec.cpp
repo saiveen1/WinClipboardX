@@ -176,6 +176,11 @@ std::wstring Prefix(Frame frame, int chars) {
     std::wstring out;
     wchar_t high = 0;
     DecodeChunks(frame, RawSize(frame), scratch.data(), sizeof(scratch), [&](std::wstring_view chunk) {
+        // Once the prefix is complete, validate the tail without extracting scalars.
+        if (!chars) {
+            ValidateChunk(chunk, high);
+            return true;
+        }
         Scalars(chunk, high, [&](wchar_t first, wchar_t low) {
             if (!first) chars = 0; // SQLite substr/length stop at the first NUL.
             if (chars) { out += first; if (low) out += low; --chars; }

@@ -149,13 +149,16 @@ TEST_CASE("body format: large packed predicates span output chunks and still val
     // A valid checksum on invalid UTF-16 must fail even after an early hit or NUL.
     const auto rejects = [&](const std::string& frame) {
         constexpr wchar_t hex[] = L"0123456789abcdef";
-        std::wstring sql = L"SELECT wc_contains(X'";
+        std::wstring blob = L"X'";
         for (unsigned char byte : frame) {
-            sql += hex[byte >> 4];
-            sql += hex[byte & 15];
+            blob += hex[byte >> 4];
+            blob += hex[byte & 15];
         }
-        auto broken = db->Prepare(sql + L"','needle')");
+        blob += L"'";
+        auto broken = db->Prepare(L"SELECT wc_contains(" + blob + L",'needle')");
         CHECK_THROWS_AS(broken.Step(), std::runtime_error);
+        auto prefix = db->Prepare(L"SELECT wc_prefix(" + blob + L",512)");
+        CHECK_THROWS_AS(prefix.Step(), std::runtime_error);
     };
     auto frame = checkedFrame(body);
     rejects(frame + frame);
@@ -167,6 +170,26 @@ TEST_CASE("body format: large packed predicates span output chunks and still val
     body[0] = L'\0';
     body.back() = 0xdc00;
     rejects(checkedFrame(body));
+}
+
+TEST_CASE("body format: a finished list prefix still validates split surrogate pairs and the tail") {
+    auto db = Database::OpenInMemory();
+    auto sql = db->Prepare(L"SELECT wc_prefix(wc_pack(?1),?2),substr(?1,1,?2)");
+    std::wstring text(3 * 16384 + 1, L'x');
+    text.replace(510, 2, L"\U0001f642");
+    text.replace(16383, 2, L"\U0001f600");
+    text.replace(32767, 2, L"\U0001f60a");
+    for (int end : {0, 32, 16384 * 3}) {
+        auto body = text;
+        body[end] = L'\0';
+        for (int chars : {0, 1, 511, 512, 4096}) {
+            sql.Bind(1, body);
+            sql.Bind(2, chars);
+            REQUIRE(sql.Step());
+            CHECK(bool(sql.ColumnText(0) == sql.ColumnText(1)));
+            sql.Reset();
+        }
+    }
 }
 
 TEST_CASE("body format: large SQL predicates observe the active job across moves and retries") {
