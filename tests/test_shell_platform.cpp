@@ -177,6 +177,18 @@ TEST_CASE("p10 text preview reuses only a pristine first page of the same body")
 TEST_CASE("text preview resizes around the shorter page when switching between paged and short text") {
     struct Messages {
         int replacements = 0, sizes = 0, lengthAtSize = -1;
+        int initialEditHeight = 0;
+        static LRESULT CALLBACK OnCreate(HWND parent, UINT message, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR context) {
+            if (message == WM_PARENTNOTIFY && LOWORD(w) == WM_CREATE) {
+                const auto child = reinterpret_cast<HWND>(l);
+                wchar_t name[16]{};
+                RECT rect{};
+                if (::GetClassNameW(child, name, 16) && ::lstrcmpiW(name, L"Edit") == 0 && ::GetWindowRect(child, &rect)) {
+                    reinterpret_cast<Messages*>(context)->initialEditHeight = rect.bottom - rect.top;
+                }
+            }
+            return ::DefSubclassProc(parent, message, w, l);
+        }
         static LRESULT CALLBACK Observe(HWND edit, UINT message, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR context) {
             auto& seen = *reinterpret_cast<Messages*>(context);
             if (message == WM_SETTEXT) ++seen.replacements;
@@ -191,6 +203,7 @@ TEST_CASE("text preview resizes around the shorter page when switching between p
     hooks.applyVisibilityRequest = [](const auto&) { return true; }; // Keep the real controls off screen.
     winclipboardx::PreviewWindow window({}, hooks);
     REQUIRE(window.Create(::GetModuleHandleW(nullptr)));
+    REQUIRE(::SetWindowSubclass(window.Handle(), Messages::OnCreate, 83, reinterpret_cast<DWORD_PTR>(&seen)));
     const auto body = std::make_shared<const std::wstring>(std::wstring(4096, L'x') + L"tail");
     window.ShowText(L"Long", body, std::nullopt);
     const auto edit = ::FindWindowExW(window.Handle(), nullptr, L"Edit", nullptr);
@@ -204,6 +217,7 @@ TEST_CASE("text preview resizes around the shorter page when switching between p
         return rect.bottom - rect.top;
     };
     const auto pagedHeight = height();
+    CHECK(seen.initialEditHeight == pagedHeight);
     ::SendMessageW(edit, EM_SETSEL, 4, 10);
     ::SendMessageW(edit, WM_VSCROLL, SB_BOTTOM, 0);
     window.Hide();

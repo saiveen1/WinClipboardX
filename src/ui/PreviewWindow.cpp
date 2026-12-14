@@ -398,17 +398,18 @@ void PreviewWindow::ShowText(std::wstring title, std::shared_ptr<const std::wstr
     visible_ = true;
 
     if (hwnd_ != nullptr && ::IsWindow(hwnd_)) {
+        const bool paged = request->Body().size() > kTextPageSize;
+        const int width = kDefaultPreviewWidth - 2 * kPreviewPadding;
+        const int height = kDefaultPreviewHeight - (kPreviewPadding + 36) - kPreviewPadding - (paged ? 32 : 0);
         if (textControl_ == nullptr) {
             textControl_ = ::CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL,
-                kPreviewPadding, kPreviewPadding + 36, kDefaultPreviewWidth - 2 * kPreviewPadding,
-                kDefaultPreviewHeight - (kPreviewPadding + 36) - kPreviewPadding, hwnd_, nullptr, instance_, nullptr);
+                kPreviewPadding, kPreviewPadding + 36, width, height, hwnd_, nullptr, instance_, nullptr);
             if (textControl_ != nullptr) {
                 ::SendMessageW(textControl_, WM_SETFONT, reinterpret_cast<WPARAM>(PreviewFont()), FALSE);
                 ::SendMessageW(textControl_, EM_SETLIMITTEXT, 0, 0);
             }
         }
         if (textControl_ != nullptr) {
-            const bool paged = request->Body().size() > kTextPageSize;
             if (paged && previousPageControl_ == nullptr) {
                 previousPageControl_ = ::CreateWindowExW(0, L"BUTTON", UiText(L"Previous", L"上一页"),
                     WS_CHILD | BS_PUSHBUTTON, kPreviewPadding, 200, 100, 26, hwnd_, nullptr, instance_, nullptr);
@@ -418,8 +419,6 @@ void PreviewWindow::ShowText(std::wstring title, std::shared_ptr<const std::wstr
                 if (previousPageControl_) ::SendMessageW(previousPageControl_, WM_SETFONT, reinterpret_cast<WPARAM>(PreviewFont()), FALSE);
                 if (nextPageControl_) ::SendMessageW(nextPageControl_, WM_SETFONT, reinterpret_cast<WPARAM>(PreviewFont()), FALSE);
             }
-            const int width = kDefaultPreviewWidth - 2 * kPreviewPadding;
-            const int height = kDefaultPreviewHeight - (kPreviewPadding + 36) - kPreviewPadding - (paged ? 32 : 0);
             RECT bounds{};
             const bool resize = !::GetWindowRect(textControl_, &bounds) || bounds.right - bounds.left != width ||
                 bounds.bottom - bounds.top != height;
