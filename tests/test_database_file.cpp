@@ -322,6 +322,39 @@ TEST_CASE("uncached side frame preview cancels, retries and stays on one WAL sna
     REQUIRE(small);
     CHECK(timings.path == Path::Column);
     CHECK(bool(*small == std::wstring(2048, L'y')));
+
+    // The first visible page uses the same incremental input, but a deep hit
+    // must complete instead of being abandoned like a speculative hint.
+    body.replace(70000, 6, L"Needle");
+    replace(body);
+    writer->Execute("UPDATE history_items SET search_terms='needle' WHERE id=1");
+    HistoryPageTimings pageTiming;
+    HistoryRepository pages(*reader, &pageTiming);
+    REQUIRE(pages.ListPage(0, 0, L"needle", {}, 512).totalCount == 1);
+    const auto page = [&] { return pages.ListPage(0, 1, L"needle", {}, 512); };
+    checks = 0;
+    reader->SetCancellationCheck([&] { return ++checks == 4; });
+    CHECK_THROWS_WITH(page(), "History page read cancelled");
+    reader->SetCancellationCheck({});
+    CHECK(pageTiming.sparse.sharedFrameRows == 0);
+    checks = 0;
+    reader->SetCancellationCheck([&] {
+        if (++checks == 4) replace(L"new Needle");
+        return false;
+    });
+    const auto retried = page();
+    reader->SetCancellationCheck({});
+    REQUIRE(retried.size() == 1);
+    CHECK(pageTiming.countPath == HistoryPageTimings::CountPath::ExactCache);
+    CHECK(pageTiming.sparse.sharedFrameRows == 1);
+    CHECK(pageTiming.sparse.reusedFrameExcerpts == 0);
+    CHECK(bool(retried.front().textContent == body.substr(0, 512)));
+    CHECK(retried.front().searchPreview.find(L"Needle") != std::wstring::npos);
+    const auto newer = page();
+    REQUIRE(newer.size() == 1);
+    CHECK(pageTiming.countPath == HistoryPageTimings::CountPath::Full);
+    CHECK(newer.front().textContent == L"new Needle");
+    CHECK(newer.front().searchPreview == L"new Needle");
 }
 
 TEST_CASE("preview text reads match full records for history and favorites") {

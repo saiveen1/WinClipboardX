@@ -368,14 +368,15 @@ std::wstring ListPrefix(std::wstring_view body, int chars) {
 }
 
 BodyProjection StreamProjection(Frame frame, size_t bytes, int chars, std::wstring_view literal,
-                                const std::function<bool()>& cancelPrime = {}, HistoryPrimeHandoff* handoff = nullptr) {
+                                const std::function<bool()>& cancelled = {}, bool speculative = false,
+                                HistoryPrimeHandoff* handoff = nullptr) {
     constexpr size_t chunkBytes = 128 * 1024;
     std::unique_ptr<wchar_t[]> chunk(new wchar_t[chunkBytes / sizeof(wchar_t)]), full;
     BodyProjection result;
     size_t copied = 0;
     wchar_t high = 0;
     const bool complete = DecodeChunks(frame, bytes, chunk.get(), chunkBytes, [&](std::wstring_view part) {
-        if (cancelPrime && cancelPrime()) return false;
+        if (cancelled && cancelled()) return false;
         ValidateChunk(part, high);
         if (result.boundedScratch || part.empty()) return true;
         if (!full) {
@@ -390,7 +391,7 @@ BodyProjection StreamProjection(Frame frame, size_t bytes, int chars, std::wstri
                 if (handoff) handoff->NoteHit(hit);
                 return true;
             }
-            if (cancelPrime) return false;
+            if (speculative) return false;
             // Continue the same stream, including the first chunk, for misses and deep hits.
             full.reset(new wchar_t[bytes / sizeof(wchar_t)]);
         }
@@ -398,9 +399,12 @@ BodyProjection StreamProjection(Frame frame, size_t bytes, int chars, std::wstri
         copied += part.size();
         return true;
     });
-    if (!complete) return {};
+    if (!complete) {
+        if (speculative) return {};
+        throw std::runtime_error("History page read cancelled");
+    }
     RequireText(!high, "Invalid trailing UTF-16 surrogate");
-    if (result.boundedScratch) return result;
+    if (result.boundedScratch || !copied) return result;
     const std::wstring_view body(full.get(), copied);
     return {ListPrefix(body, chars), std::wstring(BodyMatchWindow(body, literal))};
 }
@@ -471,11 +475,13 @@ std::wstring DecodeBodyPreview(std::string_view frame, const std::function<bool(
     return text;
 }
 
-BodyProjection ProjectBodyFrame(std::string_view frame, int chars, std::wstring_view literal) {
+BodyProjection ProjectBodyFrame(std::string_view frame, int chars, std::wstring_view literal,
+                                const std::function<bool()>& cancelled, const BodyFrameRefill& refill) {
     Require(chars > 0 && chars <= kMaxPrefix && !literal.empty(), "Invalid search projection");
-    const Frame packed{reinterpret_cast<const unsigned char*>(frame.data()), frame.size()};
+    if (cancelled && cancelled()) throw std::runtime_error("History page read cancelled");
+    const Frame packed{reinterpret_cast<const unsigned char*>(frame.data()), frame.size(), refill ? &refill : nullptr};
     const auto bytes = RawSize(packed);
-    if (bytes > kDirectProjectionBytes) return StreamProjection(packed, bytes, chars, literal);
+    if (refill || bytes > kDirectProjectionBytes) return StreamProjection(packed, bytes, chars, literal, cancelled);
     // C++17 make_unique would zero the entire large frame before zstd overwrites it.
     // DecodeInto verifies complete output before reading any of the scratch space.
     std::unique_ptr<wchar_t[]> scratch(new wchar_t[bytes / sizeof(wchar_t)]);
@@ -490,7 +496,7 @@ std::optional<BodyProjection> TryPrimeBodyFrame(std::string_view frame, int char
     const Frame packed{reinterpret_cast<const unsigned char*>(frame.data()), frame.size(), refill ? &refill : nullptr};
     const auto bytes = RawSize(packed);
     if (bytes > 64u * 1024 * 1024) return {};
-    auto result = StreamProjection(packed, bytes, chars, literal, cancelled, handoff);
+    auto result = StreamProjection(packed, bytes, chars, literal, cancelled, true, handoff);
     if (!result.boundedScratch || cancelled()) return {};
     return result;
 }

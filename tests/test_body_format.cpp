@@ -193,6 +193,7 @@ TEST_CASE("body format: incremental prime reads only needed slices and accepts e
     }
     body.replace(20, 10, L"Connection");
     body.replace(65535, 2, L"\U0001f60a");
+    body.replace(490000, 6, L"Needle");
     const auto frame = checkedFrame(body);
     REQUIRE(frame.size() > 2 * capacity);
     const auto expected = ProjectBodyFrame(frame, 512, L"conn");
@@ -228,6 +229,31 @@ TEST_CASE("body format: incremental prime reads only needed slices and accepts e
     auto corrupt = frame;
     corrupt.back() ^= 1;
     CHECK_THROWS_AS(prime(corrupt, capacity), std::runtime_error);
+    const auto page = [&](std::string_view data, std::wstring_view word, bool cancel = false) {
+        std::string buffer(capacity, '\0');
+        readBytes = 0;
+        const auto read = [&]() -> std::string_view {
+            const auto n = data.copy(buffer.data(), capacity, readBytes);
+            readBytes += n;
+            return {buffer.data(), n};
+        };
+        const auto first = read();
+        int checks = 0;
+        return ProjectBodyFrame(first, 512, word, [&] { return cancel && ++checks == 3; }, read);
+    };
+    for (const auto* word : {L"conn", L"needle", L"absent"}) {
+        const auto direct = ProjectBodyFrame(frame, 512, word);
+        const auto sliced = page(frame, word);
+        CHECK(sliced.prefix == direct.prefix);
+        CHECK(sliced.window == direct.window);
+        CHECK(readBytes == frame.size());
+        CHECK_THROWS_WITH(page(frame, word, true), "History page read cancelled");
+        CHECK(readBytes < frame.size());
+    }
+    CHECK_THROWS_WITH(ProjectBodyFrame(frame, 512, L"conn", [] { return true; }), "History page read cancelled");
+    CHECK_THROWS_AS(page(corrupt, L"conn"), std::runtime_error);
+    CHECK_THROWS_AS(page(frame + frame, L"conn"), std::runtime_error);
+    CHECK_THROWS_AS(page(std::string_view(frame).substr(0, frame.size() - 2), L"conn"), std::runtime_error);
     const auto preview = [&](std::string_view data, size_t cut) {
         const auto first = data.substr(0, cut);
         data.remove_prefix(first.size());
@@ -243,6 +269,7 @@ TEST_CASE("body format: incremental prime reads only needed slices and accepts e
     CHECK_THROWS_AS(preview(std::string_view(frame).substr(0, frame.size() - 2), 18), std::runtime_error);
     body.back() = 0xd800;
     CHECK_THROWS_AS(prime(checkedFrame(body), capacity), std::runtime_error);
+    CHECK_THROWS_AS(page(checkedFrame(body), L"conn"), std::runtime_error);
     CHECK_THROWS_AS(preview(checkedFrame(body), capacity), std::runtime_error);
 }
 

@@ -43,7 +43,9 @@ struct BodyProjection {
     std::wstring prefix, window;
     bool boundedScratch = false; // No full-sized decoded buffer was needed.
 };
-BodyProjection ProjectBodyFrame(std::string_view frame, int chars, std::wstring_view literal);
+// A cancelled visible projection throws; deep hits still use the same complete stream.
+BodyProjection ProjectBodyFrame(std::string_view frame, int chars, std::wstring_view literal,
+                                const std::function<bool()>& cancelled = {}, const BodyFrameRefill& refill = {});
 inline constexpr int kMaxPrimeFrameBytes = 12 * 1024 * 1024;
 // Optional work only: abandon deep hits or obsolete requests without returning partial data.
 std::optional<BodyProjection> TryPrimeBodyFrame(std::string_view frame, int chars, std::wstring_view literal,

@@ -21,8 +21,6 @@ constexpr int kPrefixCandidateLimit = 2048; // 16 KiB of IDs, for narrowing only
 constexpr size_t kProjectionRows = 64;
 constexpr size_t kProtectedLargeRows = kProjectionRows / 4;
 constexpr size_t kMaxProjectionUnits = 8192;
-constexpr auto kSideFrameSql = L"SELECT frame FROM history_bodies WHERE doc=?1 AND EXISTS("
-    L"SELECT 1 FROM history_items WHERE id=?1 AND length(text_z)=0)";
 constexpr auto kPathMatchesSql = L"SELECT id FROM history_items "
     L"WHERE (image_rel_path IS NOT NULL OR thumb_rel_path IS NOT NULL) "
     L"AND (image_rel_path LIKE ? OR thumb_rel_path LIKE ?)";
@@ -560,11 +558,11 @@ HistoryQueryPage HistoryRepository::ListPage(
         auto full = db_.Prepare(HistorySelectSql(packed, textPreviewLength, queryPlan.normalizedQuery, body) + L"WHERE id=?3");
         auto excerpt = db_.Prepare(L"SELECT " + HistorySearchPreviewSql(packed, queryPlan.normalizedQuery, body) +
                                    L" FROM history_items WHERE id=?3");
-        // Only large side frames justify another lookup. Check the marker in the same pinned
-        // snapshot; missing frames still fail through the normal projection, not an empty row.
+        // Probe the small side table first. OpenHistoryFrame checks the marker in this
+        // pinned snapshot; a missing frame still fails through the ordinary projection.
         std::optional<Database::Statement> sideFrame, projected;
         if (packed && includeSearchPreview && textPreviewLength <= 4096) {
-            sideFrame.emplace(db_.Prepare(kSideFrameSql));
+            sideFrame.emplace(db_.Prepare(L"SELECT 1 FROM history_bodies WHERE doc=?1"));
         }
         bool checkedTimeIndex = false;
         std::optional<Database::Statement> timeProof, indexedFull;
@@ -646,13 +644,24 @@ HistoryQueryPage HistoryRepository::ListPage(
             if (sideFrame && !fromCache && !largeBody) {
                 const auto readStart = timings_ ? Clock::now() : Clock::time_point{};
                 sideFrame->Bind(1, id);
-                if (sideFrame->Step()) {
-                    const auto frame = sideFrame->ColumnBlob(0);
-                    const auto frameReady = timings_ ? Clock::now() : Clock::time_point{};
-                    shared = ProjectBodyFrame(frame, textPreviewLength, queryPlan.normalizedQuery);
+                auto frame = sideFrame->Step() ? db_.OpenHistoryFrame(id) : std::nullopt;
+                if (frame) {
+                    const auto first = frame->Next();
+                    auto reads = timings_ ? Clock::now() - readStart : Clock::duration{};
+                    BodyFrameRefill refill;
+                    if (first.size() < static_cast<size_t>(frame->Size())) {
+                        refill = [&] {
+                            const auto begin = timings_ ? Clock::now() : Clock::time_point{};
+                            const auto next = frame->Next();
+                            if (timings_) reads += Clock::now() - begin;
+                            return next;
+                        };
+                    }
+                    shared = ProjectBodyFrame(first, textPreviewLength, needle,
+                                              [&] { return db_.IsCancellationRequested(); }, refill);
                     if (timings_) {
-                        timings_->sparse.sideFrameRead += frameReady - readStart;
-                        timings_->sparse.sideFrameProjection += Clock::now() - frameReady;
+                        timings_->sparse.sideFrameRead += reads;
+                        timings_->sparse.sideFrameProjection += Clock::now() - readStart - reads;
                         ++timings_->sparse.sharedFrameRows;
                         if (shared->boundedScratch) ++timings_->sparse.boundedFrameRows;
                     }
