@@ -335,6 +335,62 @@ TEST_CASE("packed excerpt reuse requires the original first body hit in the same
     check(L"connection", 1);
 }
 
+TEST_CASE("packed excerpt reuse keeps the first prefix and one divergent extension within the row budget") {
+    auto db = Database::OpenInMemory();
+    HistoryPageTimings timing;
+    HistoryRepository history(*db, &timing);
+    const std::wstring gap(132000, L' ');
+    std::wstring body = L"concert" + gap + L"connive" + std::wstring(300, L' ') +
+        L"🍬 CoNnEction" + std::wstring(300, L' ') + L"connector";
+    history.InsertText(body, L"key", false, 1);
+    db->Execute("UPDATE history_items SET search_terms='concert connive connection connector conalias'");
+    const auto check = [&](const std::wstring& query, size_t reused, int length = 512) {
+        const auto page = history.ListPage(0, 1, query, {}, length);
+        REQUIRE(page.size() == 1);
+        CHECK(timing.sparse.reusedFrameExcerpts == reused);
+        auto sql = db->Prepare(L"SELECT substr(?2,1,?3), " +
+            test::ReferenceSearchPreviewSql({L"?2", L"image_rel_path", L"thumb_rel_path"}) + L" FROM history_items");
+        sql.Bind(1, query);
+        sql.Bind(2, body);
+        sql.Bind(3, length);
+        REQUIRE(sql.Step());
+        CHECK(bool(page[0].textContent == sql.ColumnText(0)));
+        CHECK(bool(page[0].searchPreview == sql.ColumnText(1)));
+    };
+    check(L"con", 0);
+    check(L"connect", 0);
+    check(L"con", 1);
+    check(L"connection", 1);
+    check(L"conalias", 0); // An FTS alias without a rendered hit cannot replace the proof.
+    check(L"connect", 1);
+    check(L"conn", 0); // Earlier than the cached extension.
+    check(L"connive", 1);
+    check(L"connector", 0);
+    check(L"connector", 1);
+    check(L"connect", 0); // Only one alternate, and the shorter word has a different first hit.
+    check(L"con", 1);
+    check(L"connect", 1);
+    check(L"connect", 0, 511);
+
+    db->Execute("UPDATE history_items SET image_rel_path='conpath',thumb_rel_path='conthumb'");
+    check(L"con", 0);
+    check(L"conpath", 0); check(L"conpath", 0);
+    check(L"conthumb", 0); check(L"conthumb", 0);
+    db->Execute("UPDATE history_items SET image_rel_path=NULL,thumb_rel_path=NULL,source_app=hex(zeroblob(3650))");
+    check(L"con", 0);
+    check(L"connect", 0); check(L"connect", 0); // Only the prefix fits the 8,192-unit cap.
+    check(L"con", 1);
+    db->Execute("UPDATE history_items SET source_app=NULL");
+    check(L"con", 0);
+    check(L"connect", 0); check(L"connect", 1);
+    auto writer = db->Clone();
+    auto update = writer->Prepare(L"UPDATE history_items SET text_content=?");
+    body = L"changed connection" + gap;
+    update.Bind(1, body);
+    update.Execute();
+    check(L"connect", 0);
+}
+
 TEST_CASE("history projections preserve every field and stable order across search paths and writes") {
     PreviewRepositoryFixture fixture;
     auto& db = *fixture.database;

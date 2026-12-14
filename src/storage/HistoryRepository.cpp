@@ -19,6 +19,7 @@ namespace {
 constexpr int kPrefixCandidateLimit = 2048; // 16 KiB of IDs, for narrowing only above the sparse-page limit.
 constexpr size_t kProjectionRows = 64;
 constexpr size_t kProtectedLargeRows = kProjectionRows / 4;
+constexpr size_t kMaxProjectionUnits = 8192;
 constexpr auto kSideFrameSql = L"SELECT frame FROM history_bodies WHERE doc=?1 AND EXISTS("
     L"SELECT 1 FROM history_items WHERE id=?1 AND length(text_z)=0)";
 constexpr auto kPathMatchesSql = L"SELECT id FROM history_items "
@@ -27,6 +28,11 @@ constexpr auto kPathMatchesSql = L"SELECT id FROM history_items "
 
 Database::Statement PrepareProjectedRow(Database& db, std::wstring_view needle) {
     return db.Prepare(HistoryRowSql(L"?2", HistorySearchPreviewSql(false, needle, L"?4"), true, false) + L"WHERE id=?3");
+}
+
+size_t ProjectionUnits(const HistoryItem& item) {
+    return item.textContent.size() + item.imageRelPath.size() + item.thumbRelPath.size() +
+        item.legacyContentType.size() + item.sourceApp.size() + item.importedLegacyUuid.size() + item.searchPreview.size();
 }
 
 void BindOptionalText(Database::Statement& statement, const int index, const std::wstring& value) {
@@ -153,6 +159,34 @@ std::optional<std::wstring> ReadPreviewColumn(Database& db, bool packed, long lo
 
 HistoryRepository::HistoryRepository(Database& db, HistoryPageTimings* timings)
     : db_(db), timings_(timings) {}
+
+HistoryRepository::ExcerptHit HistoryRepository::ExcerptHit::Locate(std::wstring_view preview, std::wstring_view word) {
+    // Neither ellipsis can introduce an ASCII word or complete one cut off by clipping.
+    const auto* start = preview.data();
+    const auto* end = start + preview.size();
+    const auto* hit = FindFoldedHit(start, end, word.data(), static_cast<int>(word.size()));
+    if (hit == end) return {};
+    return {static_cast<size_t>(hit - start), word.size()};
+}
+
+bool HistoryRepository::ExcerptHit::Matches(std::wstring_view preview, std::wstring_view word) const {
+    if (!units || word.size() < units || offset + word.size() > preview.size()) return false;
+    // A longer word at the proven first hit cannot occur earlier: its prefix would have matched there.
+    const auto* hit = preview.data() + offset;
+    return FindFoldedHit(hit, hit + word.size(), word.data(), static_cast<int>(word.size())) == hit;
+}
+
+void HistoryRepository::CachedProjection::RememberExtension(std::wstring_view word, const std::wstring& preview) {
+    // A longer word can first appear elsewhere. Keep the shorter proof for backspacing.
+    // The excerpt-only SQL does not identify its source, so exclude both path fallbacks.
+    if (!first.units || word.size() <= first.units || !item.imageRelPath.empty() || !item.thumbRelPath.empty() ||
+        !first.Matches(item.searchPreview, word.substr(0, first.units)) ||
+        ProjectionUnits(item) + preview.size() > kMaxProjectionUnits) return;
+    const auto hit = ExcerptHit::Locate(preview, word);
+    if (!hit.units) return;
+    extendedPreview = preview;
+    extended = hit;
+}
 
 long long HistoryRepository::InsertText(
     const std::wstring& text,
@@ -446,7 +480,7 @@ HistoryQueryPage HistoryRepository::ListPage(
         if (largeProjections_.size() > kProtectedLargeRows)
             projections_.splice(projections_.end(), largeProjections_, largeProjections_.begin());
     };
-    const auto cachedRow = [&](long long id, bool largeBody) -> const CachedProjection* {
+    const auto cachedRow = [&](long long id, bool largeBody) -> CachedProjection* {
         const auto matches = [id](const CachedProjection& row) { return row.item.id == id; };
         const auto large = std::find_if(largeProjections_.begin(), largeProjections_.end(), matches);
         if (large != largeProjections_.end()) {
@@ -461,34 +495,14 @@ HistoryQueryPage HistoryRepository::ListPage(
     // Ordinary prefetch must not evict every expensive projection. Both lists share the original cap.
     const auto remember = [&](const HistoryItem& item, bool largeBody = false, bool sideHit = false) {
         if (!canCache || textPreviewLength <= 0 || item.textContent.size() < static_cast<size_t>(textPreviewLength) ||
-            item.textContent.size() + item.imageRelPath.size() + item.thumbRelPath.size() + item.legacyContentType.size() +
-            item.sourceApp.size() + item.importedLegacyUuid.size() + item.searchPreview.size() > 8192 ||
-            cachedRow(item.id, largeBody)) return false;
+            ProjectionUnits(item) > kMaxProjectionUnits || cachedRow(item.id, largeBody)) return false;
         if (projections_.size() + largeProjections_.size() == kProjectionRows) projections_.pop_front();
         projections_.push_back({item});
         auto& entry = projections_.back();
-        if (sideHit && plainWord) {
-            // Only an actual body hit qualifies, never a path or FTS-only alias. Neither
-            // ellipsis can introduce an ASCII word or complete one cut off by clipping.
-            const auto* start = item.searchPreview.data();
-            const auto* end = start + item.searchPreview.size();
-            const auto* hit = FindFoldedHit(start, end, needle.data(), static_cast<int>(needle.size()));
-            if (hit != end) {
-                entry.firstHit = hit - start;
-                entry.hitUnits = needle.size();
-            }
-        }
-        if (!entry.hitUnits) entry.item.searchPreview.clear();
-        if (largeBody || entry.hitUnits) protect(std::prev(projections_.end()));
-        return entry.hitUnits != 0;
-    };
-    const auto sameFirstHit = [&](const CachedProjection& entry) {
-        if (!entry.hitUnits || !plainWord || needle.size() < entry.hitUnits ||
-            entry.firstHit + needle.size() > entry.item.searchPreview.size()) return false;
-        // A longer literal matching at this exact offset cannot occur earlier: its
-        // prefix would have been an earlier hit for the original query.
-        const auto* hit = entry.item.searchPreview.data() + entry.firstHit;
-        return FindFoldedHit(hit, hit + needle.size(), needle.data(), static_cast<int>(needle.size())) == hit;
+        if (sideHit && plainWord) entry.first = ExcerptHit::Locate(item.searchPreview, needle);
+        if (!entry.first.units) entry.item.searchPreview.clear();
+        if (largeBody || entry.first.units) protect(std::prev(projections_.end()));
+        return entry.first.units != 0;
     };
     const bool includeSearchPreview = !queryPlan.normalizedQuery.empty();
     const auto order = sortMode == HistorySortMode::ListOrder
@@ -594,7 +608,7 @@ HistoryQueryPage HistoryRepository::ListPage(
             const auto prefix = db_.TryHistoryProjectionPrefix(
                 id, textPreviewLength, queryPlan.normalizedQuery, storeEncoding, &largeBody);
             const auto prefixEnd = timings_ ? Clock::now() : Clock::time_point{};
-            const auto* cached = cachedRow(id, largeBody);
+            auto* cached = cachedRow(id, largeBody);
             const bool fromCache = cached != nullptr;
             HistoryPageTimings::SparseRowTimings* rowTiming = nullptr;
             if (timings_) {
@@ -608,8 +622,10 @@ HistoryQueryPage HistoryRepository::ListPage(
                 rowTiming->cacheReset += now - prefixEnd;
                 segment = now;
             }
-            if (cached && sameFirstHit(*cached)) {
+            const bool primary = cached && plainWord && cached->first.Matches(cached->item.searchPreview, needle);
+            if (primary || (cached && plainWord && cached->extended.Matches(cached->extendedPreview, needle))) {
                 page.items.push_back(cached->item);
+                if (!primary) page.items.back().searchPreview = cached->extendedPreview;
                 if (timings_) {
                     ++timings_->sparse.reusedFrameExcerpts;
                     const auto now = Clock::now();
@@ -668,6 +684,7 @@ HistoryQueryPage HistoryRepository::ListPage(
             } else {
                 page.items.push_back(cached->item);
                 page.items.back().searchPreview = row.ColumnText(0);
+                if (plainWord) cached->RememberExtension(needle, page.items.back().searchPreview);
             }
             if (timings_) {
                 const auto now = Clock::now();

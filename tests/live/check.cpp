@@ -5,6 +5,7 @@
 #include <chrono>
 #include <filesystem>
 #include <iostream>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -176,7 +177,8 @@ void CheckDatabase(const std::filesystem::path& path) {
         Require(reference.Step() && reference.ColumnText(0) == row.searchPreview);
         reference.Reset();
     };
-    const auto checkHistorySearch = [&](HistoryRepository& repository, const std::wstring& prefix, int pageLimit) {
+    const auto checkHistorySearch = [&](HistoryRepository& repository, const std::wstring& prefix, int pageLimit,
+                                        const HistoryQueryPage* repeated = nullptr) {
         std::cerr << "[real/read-only] fixed_prefix_length=" << prefix.size() << " page_limit=" << pageLimit << " stage=repository\n";
         const auto page = repository.ListPage(0, pageLimit, prefix, std::nullopt, 512);
         std::cerr << "[real/read-only] fixed_prefix_length=" << prefix.size() << " stage=reference\n";
@@ -184,6 +186,7 @@ void CheckDatabase(const std::filesystem::path& path) {
         const auto size = static_cast<size_t>(std::min(pageLimit, matches.count));
         Require(page.totalCount == matches.count && page.size() == size && matches.firstIds.size() >= size);
         const bool fullProjection = prefix == L"connect" || prefix == L"con";
+        if (repeated) Require(fullProjection && repeated->totalCount == matches.count && repeated->size() == size);
         for (size_t index = 0; index < size; ++index) {
             Require(matches.firstIds[index] == page[index].id);
             auto& reference = fullProjection ? historyProjection : historyPreview;
@@ -192,6 +195,7 @@ void CheckDatabase(const std::filesystem::path& path) {
             Require(reference.Step());
             Require(fullProjection ? HistoryProjectionMatches(reference, page[index])
                                    : reference.ColumnText(0) == page[index].searchPreview);
+            if (repeated) Require(HistoryProjectionMatches(reference, (*repeated)[index]));
             reference.Reset();
         }
         return matches.count;
@@ -255,7 +259,17 @@ void CheckDatabase(const std::filesystem::path& path) {
                       << " ruled_out_prefix_body_bytes=" << rejected.ColumnInt64(1) << '\n';
         }
     }
-    Require(checkHistorySearch(narrowed, L"connect", freshLimit) == matchCount);
+    // Mirror the queued prefix and its neighbor, then check the repeated suffix against
+    // the same independent 16-column reference. Not every store has a divergent hit.
+    std::optional<HistoryQueryPage> repeatedSuffix;
+    if (version >= 6 && settledPrefixCount <= 2048 && matchCount > 0 && matchCount <= kLastPageCheckLimit) {
+        if (settledPrefixCount > freshLimit)
+            Require(medium.ListPage(freshLimit, freshLimit, L"con", {}, 512).totalCount == settledPrefixCount);
+        Require(medium.ListPage(0, freshLimit, L"connect", {}, 512).totalCount == matchCount);
+        repeatedSuffix = medium.ListPage(0, freshLimit, L"connect", {}, 512);
+        std::cerr << "[real/read-only] repeated_suffix_reused_excerpts=" << mediumTimings.sparse.reusedFrameExcerpts << '\n';
+    }
+    Require(checkHistorySearch(narrowed, L"connect", freshLimit, repeatedSuffix ? &*repeatedSuffix : nullptr) == matchCount);
     const bool usedNarrowScreen = narrowTimings.countPath == HistoryPageTimings::CountPath::Narrow && narrowTimings.asciiBodyPrefilter;
     if (usedNarrowScreen) {
         Require(narrowTimings.candidateCount == settledPrefixCount);

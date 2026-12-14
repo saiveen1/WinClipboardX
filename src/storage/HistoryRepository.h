@@ -7,6 +7,7 @@
 #include <list>
 #include <memory>
 #include <optional>
+#include <string_view>
 #include <vector>
 
 namespace winclipboardx {
@@ -113,10 +114,18 @@ private:
         long long id = 0;
         std::weak_ptr<const std::wstring> body;
     };
+    struct ExcerptHit {
+        // Offset and length in the rendered excerpt; never retain a copy of the query.
+        size_t offset = 0, units = 0;
+        static ExcerptHit Locate(std::wstring_view preview, std::wstring_view word);
+        bool Matches(std::wstring_view preview, std::wstring_view word) const;
+    };
     struct CachedProjection {
         HistoryItem item;
-        // Offset and length in the rendered excerpt; never retain a copy of the query.
-        size_t firstHit = 0, hitUnits = 0;
+        ExcerptHit first;
+        std::wstring extendedPreview;
+        ExcerptHit extended;
+        void RememberExtension(std::wstring_view word, const std::wstring& preview);
     };
     Database& db_;
     HistoryPageTimings* timings_;

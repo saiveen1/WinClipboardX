@@ -42,6 +42,8 @@ While you type, the worker can prepare one large excerpt. If the next search sti
 
 **Clearing and retyping a search:** The worker now remembers one complete set of up to 512 matching IDs for a four-character prefix while the database snapshot is unchanged. In a separate four-pair comparison against `bd040dc`, all 24 repeat searches reused that count. Median background work after opening the snapshot fell from **80.67 to 1.16 ms**. Most of this work overlaps typing: repeat first-page median fell from **95.26 to 85.75 ms**, while P95 across all searches rose slightly (114.90 to 116.73 ms).
 
+**Extending a settled search:** The first match for a longer word can be farther down the same clip. History can now reuse both excerpts without caching the full text. In four alternating pairs against `c8782a0`, the `QueuedSearch` check waited for `con` to settle, then sent `nect` together. Across 24 repeats per build, median time from the last key to first paint fell from **108.77 to 45.02 ms** (P95: 183.24 to 50.81 ms). The first extension in each window still had to find the new match and was not faster (median 116.49 vs. 120.73 ms).
+
 ## Build from source
 
 Use Windows x64, PowerShell 7, CMake 3.28 or later, Ninja, and a MinGW-w64 C++17 toolchain. Put the toolchain's `bin` directory on `PATH` so `g++.exe` resolves to your x64 compiler. Leave `W:` free: the build scripts map the checkout there temporarily. The first configure fetches dependencies unless already available.
