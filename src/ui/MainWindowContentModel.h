@@ -35,6 +35,7 @@ struct ActivePageItemMetadata {
 class MainWindowContentModel {
 public:
     using RefreshObserver = std::function<void()>;
+    using PageObserver = std::function<void(int firstRow, int lastRow)>;
     static constexpr int kDefaultPageSize = 200;
     static constexpr int kDefaultPrefetchPageCount = 1;
 
@@ -100,7 +101,7 @@ public:
     void SetFavoriteGroupFilter(std::wstring value);
     void SetFavoriteSortMode(FavoriteSortMode mode);
     void ToggleFavoriteSortMode();
-    void SetRefreshObserver(RefreshObserver observer, RefreshObserver previewOnly = {});
+    void SetRefreshObserver(RefreshObserver observer, RefreshObserver previewOnly = {}, PageObserver addedPage = {});
 
 private:
     template<class Page>
@@ -163,6 +164,7 @@ private:
     mutable int anchorIndex_ = 0;
     RefreshObserver refreshObserver_{};
     RefreshObserver previewOnlyObserver_{};
+    PageObserver addedPageObserver_{};
     std::unique_ptr<AsyncState> async_;
     mutable std::set<int> pendingPages_;
     mutable std::set<int> failedPages_;

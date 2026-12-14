@@ -212,6 +212,68 @@ TEST_CASE("native UI windows release owned handles and preserve borrowed platfor
     ::DestroyWindow(borrowed);
 }
 
+TEST_CASE("async history prefetch repaints only when the extra page affects the native viewport") {
+    enum class Scenario { Below, Visible, ChangedCount, Error } scenario = Scenario::Below;
+    SUBCASE("extra page below the client area") {}
+    SUBCASE("user scrolled before the extra page was applied") { scenario = Scenario::Visible; }
+    SUBCASE("offscreen result changes the total") { scenario = Scenario::ChangedCount; }
+    SUBCASE("offscreen result failed") { scenario = Scenario::Error; }
+    struct TwoPages : PagedLoader {
+        Scenario scenario;
+        TwoPages(std::shared_ptr<std::atomic<int>> calls, Scenario s) : PagedLoader(std::move(calls)), scenario(s) {}
+        HistoryPageResult LoadHistoryPage(const ClipboardPageRequest& request) const override {
+            auto page = PagedLoader::LoadHistoryPage(request);
+            page.totalCount = 100;
+            if (request.offset && scenario == Scenario::Error) throw std::runtime_error("page unavailable");
+            if (request.offset && scenario == Scenario::ChangedCount) {
+                page.totalCount = 99;
+                page.items.pop_back();
+            }
+            return page;
+        }
+    };
+    auto calls = std::make_shared<std::atomic<int>>(0);
+    std::promise<void> initial, extra;
+    int notifications = 0, repaints = 0;
+    MainWindowPlatformHooks hooks;
+    hooks.repaintListControl = [&](HWND) { ++repaints; };
+    TwoPages actions(calls, scenario);
+    MainWindowContentModel model(actions);
+    MainWindow window({}, hooks);
+    window.SetImagePreviewEnabled(false);
+    REQUIRE(window.Create(::GetModuleHandleW(nullptr)));
+    const auto list = ::FindWindowExW(window.Handle(), nullptr, WC_LISTVIEWW, nullptr);
+    REQUIRE(list != nullptr);
+    model.EnableAsync([&] { return std::make_unique<TwoPages>(calls, scenario); }, [&] {
+        if (++notifications == 1) initial.set_value();
+        else if (notifications == 2) extra.set_value();
+    });
+    window.AttachContentModel(&model);
+    const auto timeout = std::chrono::seconds(2);
+    REQUIRE(initial.get_future().wait_for(timeout) == std::future_status::ready);
+    repaints = 0;
+    model.DrainAsyncResults();
+    REQUIRE(model.RowCount() == 100);
+    CHECK(repaints > 0);
+    REQUIRE(extra.get_future().wait_for(timeout) == std::future_status::ready);
+    if (scenario == Scenario::Visible) REQUIRE(ListView_EnsureVisible(list, 50, FALSE));
+    RECT row{}, client{}, intersection{};
+    REQUIRE(ListView_GetItemRect(list, 50, &row, LVIR_BOUNDS));
+    REQUIRE(::GetClientRect(list, &client));
+    REQUIRE(bool(::IntersectRect(&intersection, &row, &client)) == (scenario == Scenario::Visible));
+    repaints = 0;
+    model.DrainAsyncResults();
+    CHECK((repaints > 0) == (scenario != Scenario::Below));
+    CHECK(model.RowCount() == (scenario == Scenario::ChangedCount ? 99 : 100));
+    CHECK(ListView_GetItemCount(list) == model.RowCount());
+    CHECK(model.LastError().empty() == (scenario != Scenario::Error));
+    CHECK(model.ActivePageItemAt(50).has_value() == (scenario != Scenario::Error));
+    CHECK_FALSE(model.IsLoading());
+    CHECK(calls->load() == 2);
+    model.StopAsync();
+    window.AttachContentModel(nullptr);
+}
+
 TEST_CASE("async list settles across page boundaries without resetting native count or repaint-query loops") {
     auto calls = std::make_shared<std::atomic<int>>(0);
     PagedLoader actions(calls);

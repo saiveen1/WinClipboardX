@@ -2138,7 +2138,24 @@ void MainWindow::AttachContentModel(MainWindowContentModel* contentModel) {
     ClearResolvedRowCache();
     if (contentModel_ != nullptr) {
         contentModel_->SetRefreshObserver([this] { HandleContentModelRefreshed(); },
-            [this] { SyncPreviewWindow(); });
+            [this] { SyncPreviewWindow(); },
+            [this](int first, int last) {
+                // Use the live native bounds, not a stale cache hint. A partially
+                // visible row still needs paint, as does an unknown viewport.
+                RECT client{};
+                if (!refreshingContentModel_ && listView_.RowCount() == contentModel_->RowCount() &&
+                    ::GetClientRect(listControl_, &client) && RectHasArea(client)) {
+                    const auto top = ResolveListRowRect(first);
+                    const auto bottom = ResolveListRowRect(last);
+                    if ((RectHasArea(top) && top.top >= client.bottom) ||
+                        (RectHasArea(bottom) && bottom.bottom <= client.top)) {
+                        ClearResolvedRowCache();
+                        SyncPreviewWindow(); // A preview can arrive in the same batch.
+                        return;
+                    }
+                }
+                HandleContentModelRefreshed();
+            });
     }
 
     RefreshContentModel();

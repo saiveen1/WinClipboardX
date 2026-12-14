@@ -260,6 +260,9 @@ void MainWindowContentModel::DrainAsyncResults() {
     }
     bool changed = false;
     bool previewChanged = false;
+    bool oneExtraPage = !replaceCachesOnResult_ && activeTab_ == PopupTab::History &&
+        historyCache_.countKnown && lastError_.empty();
+    int firstRow = 0;
     for (auto& result : results) {
         if (result.job.generation != async_->generation || result.job.tab != activeTab_) continue;
         if (result.job.previewToken) {
@@ -272,6 +275,9 @@ void MainWindowContentModel::DrainAsyncResults() {
         pendingPages_.erase(result.job.pageIndex);
         if (!result.job.restoreHistoryId &&
             (result.job.pageIndex < desiredFirstPage_ || result.job.pageIndex > desiredLastPage_)) continue;
+        firstRow = result.job.request.offset;
+        oneExtraPage = oneExtraPage && !changed && !result.job.restoreHistoryId && result.error.empty() &&
+            result.history.totalCount == RowCount() && firstRow >= 0 && firstRow < RowCount();
         changed = true;
         if (!result.error.empty()) {
             if (result.job.restoreHistoryId) {
@@ -319,7 +325,10 @@ void MainWindowContentModel::DrainAsyncResults() {
         // page boundary needs both visible pages plus their two neighbours.
         historyCache_.Trim(desiredFirstPage_, desiredLastPage_);
         favoritesCache_.Trim(desiredFirstPage_, desiredLastPage_);
-        NotifyRefreshObserver();
+        if (oneExtraPage && addedPageObserver_) {
+            const int rows = std::min(EffectivePageSize(), RowCount() - firstRow);
+            addedPageObserver_(firstRow, firstRow + rows - 1);
+        } else NotifyRefreshObserver();
     } else if (previewChanged) {
         if (previewOnlyObserver_) previewOnlyObserver_();
         else NotifyRefreshObserver();
@@ -768,9 +777,11 @@ void MainWindowContentModel::ToggleFavoriteSortMode() {
             : FavoriteSortMode::RecentUpdated);
 }
 
-void MainWindowContentModel::SetRefreshObserver(RefreshObserver observer, RefreshObserver previewOnly) {
+void MainWindowContentModel::SetRefreshObserver(RefreshObserver observer, RefreshObserver previewOnly,
+                                                PageObserver addedPage) {
     refreshObserver_ = std::move(observer);
     previewOnlyObserver_ = std::move(previewOnly);
+    addedPageObserver_ = std::move(addedPage);
 }
 
 int MainWindowContentModel::EffectivePageSize() const noexcept {
