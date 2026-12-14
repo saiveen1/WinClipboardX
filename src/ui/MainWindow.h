@@ -279,6 +279,8 @@ private:
     struct CachedResolvedRow {
         ListViewRow row{};
         std::optional<ActivePageItemMetadata> item{};
+        mutable int titleWidth = 0, titlePrefix = -1;
+        void DrawSingleLineTitle(HDC dc, RECT bounds, UINT flags) const;
     };
 
     bool SearchEditHasFocus() const;

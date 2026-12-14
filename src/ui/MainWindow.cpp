@@ -3603,6 +3603,34 @@ bool MainWindow::DrawVisibleListRows(HDC deviceContext) const {
     return true;
 }
 
+void MainWindow::CachedResolvedRow::DrawSingleLineTitle(HDC dc, RECT bounds, UINT flags) const {
+    const auto& text = row.primaryText;
+    const int width = bounds.right - bounds.left;
+    if (width <= 0 || text.size() < 96 || text.size() > kDisplayTextLimit || text.find(L'\0') != text.npos) {
+        ::DrawTextW(dc, text.c_str(), -1, &bounds, flags);
+        return;
+    }
+
+    // The row owns immutable text, and the list DIB always uses ItemTitleFont.
+    // Cache only the native cut point, not another copy of the clipboard text.
+    wchar_t label[kDisplayTextLimit + 5]; // DT_MODIFYSTRING can add four characters.
+    if (titleWidth == width && titlePrefix >= 0) {
+        std::copy_n(text.data(), titlePrefix, label);
+        std::copy_n(L"...", 4, label + titlePrefix);
+        ::DrawTextW(dc, label, titlePrefix + 3, &bounds, flags & ~DT_END_ELLIPSIS);
+        return;
+    }
+    std::copy(text.begin(), text.end(), label);
+    std::fill_n(label + text.size(), 5, L'\0');
+    if (!::DrawTextW(dc, label, -1, &bounds, flags | DT_MODIFYSTRING)) return;
+    const auto length = static_cast<size_t>(std::find(label, label + text.size() + 5, L'\0') - label);
+    if (length >= 3 && length < text.size() && std::equal(label + length - 3, label + length, L"...") &&
+        std::equal(label, label + length - 3, text.begin())) {
+        titleWidth = width;
+        titlePrefix = static_cast<int>(length - 3);
+    }
+}
+
 bool MainWindow::DrawResolvedListRow(
     HDC deviceContext,
     const int rowIndex,
@@ -3698,8 +3726,11 @@ bool MainWindow::DrawResolvedListRow(
     ::SetBkMode(deviceContext, TRANSPARENT);
     ::SetTextColor(deviceContext, kRowPrimaryText);
     auto oldFont = ::SelectObject(deviceContext, ItemTitleFont());
-    if (::RectVisible(deviceContext, &titleRect))
-        ::DrawTextW(deviceContext, resolved->row.primaryText.c_str(), -1, &titleRect, titleFlags);
+    if (::RectVisible(deviceContext, &titleRect)) {
+        if (deviceContext == listPaintBuffer_.dc && oldFont && oldFont != HGDI_ERROR && (titleFlags & DT_SINGLELINE))
+            resolved->DrawSingleLineTitle(deviceContext, titleRect, titleFlags);
+        else ::DrawTextW(deviceContext, resolved->row.primaryText.c_str(), -1, &titleRect, titleFlags);
+    }
 
     RECT detailRect{
         contentLeft,

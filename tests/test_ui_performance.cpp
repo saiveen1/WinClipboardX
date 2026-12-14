@@ -108,6 +108,20 @@ struct MemorySurface {
         ::FillRect(dc, &rect, brush); ::DeleteObject(brush);
         ::SendMessageW(control, WM_PRINTCLIENT, reinterpret_cast<WPARAM>(dc), PRF_CLIENT | PRF_ERASEBKGND);
     }
+    std::vector<DWORD> Pixels() const {
+        BITMAPINFO info{};
+        info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        info.bmiHeader.biWidth = 800;
+        info.bmiHeader.biHeight = -800;
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        std::vector<DWORD> pixels(800 * 800);
+        REQUIRE(::SelectObject(dc, previous) == bitmap);
+        const auto copied = ::GetDIBits(dc, bitmap, 0, 800, pixels.data(), &info, DIB_RGB_COLORS);
+        REQUIRE(::SelectObject(dc, bitmap) == previous);
+        REQUIRE(copied == 800);
+        return pixels;
+    }
 };
 
 void PumpUntil(ULONGLONG deadline) {
@@ -179,6 +193,55 @@ TEST_CASE("list painting covers empty results and the area below the last row") 
     surface.Print(fixture.list);
     CHECK(::GetPixel(surface.dc, 25, 25) != RGB(255, 0, 255));
     CHECK(::GetPixel(surface.dc, 25, 180) == RGB(240, 244, 249));
+}
+
+TEST_CASE("repainting long list titles matches native ellipsis pixels across width and content changes") {
+    HiddenWindow fixture;
+    MemorySurface surface;
+    int index = 0;
+    for (const auto* phrase : {L"Simple & literal... ", L"中英混排 abc，中文。", L"e\u0301 àé … \U0001F600 ",
+                              L"abc \u05e9\u05dc\u05d5\u05dd 123 ", L".........", L"WW\tII"}) {
+        std::wstring text;
+        while (text.size() < 215) text += phrase;
+        text += L"end";
+        if (index == 0) text.resize(512, L'Z');
+        fixture.loader.text = text;
+        fixture.window.SetSearch(std::to_wstring(++index));
+        for (int width : {420, 290, 640, 420}) {
+            CAPTURE(index);
+            CAPTURE(width);
+            REQUIRE(::SetWindowPos(fixture.window.Handle(), nullptr, 0, 0, width, 570,
+                                   SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE));
+            surface.Print(fixture.list);
+            const auto first = surface.Pixels();
+            surface.Print(fixture.list);
+            CHECK(bool(surface.Pixels() == first));
+            const int saved = ::SaveDC(surface.dc);
+            REQUIRE(saved != 0);
+            REQUIRE(::IntersectClipRect(surface.dc, 65, 12, 195, 25) != ERROR);
+            surface.Print(fixture.list);
+            REQUIRE(::RestoreDC(surface.dc, saved));
+            CHECK(bool(surface.Pixels() == first));
+            // Direct per-item rendering is deliberately uncached, unlike the list DIB.
+            NMLVCUSTOMDRAW direct{};
+            direct.nmcd.hdr.hwndFrom = fixture.list;
+            direct.nmcd.hdr.code = NM_CUSTOMDRAW;
+            direct.nmcd.dwDrawStage = CDDS_ITEMPREPAINT;
+            direct.nmcd.hdc = surface.dc;
+            REQUIRE(ListView_GetItemRect(fixture.list, 0, &direct.nmcd.rc, LVIR_BOUNDS));
+            REQUIRE(fixture.window.HandleCustomDrawNotification(reinterpret_cast<LPARAM>(&direct)) == CDRF_SKIPDEFAULT);
+            CHECK(bool(surface.Pixels() == first));
+            wchar_t display[513]{};
+            NMLVDISPINFOW info{};
+            info.hdr.hwndFrom = fixture.list;
+            info.hdr.code = LVN_GETDISPINFO;
+            info.item.mask = LVIF_TEXT;
+            info.item.pszText = display;
+            info.item.cchTextMax = 513;
+            REQUIRE(fixture.window.HandleListDataNotification(reinterpret_cast<LPARAM>(&info)));
+            CHECK(bool(text == display));
+        }
+    }
 }
 
 TEST_CASE("native UI windows release owned handles and preserve borrowed platform handles") {
