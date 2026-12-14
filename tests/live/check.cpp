@@ -241,6 +241,8 @@ void CheckDatabase(const std::filesystem::path& path) {
         const auto repeated = primed.ListPage(0, 0, L"conn", {}, 512, HistorySortMode::ListOrder, freshLimit);
         Require(repeated.empty() && repeated.totalCount == hint.totalCount &&
                 primeTimings.countPath == HistoryPageTimings::CountPath::ExactCache);
+        Require(primeTimings.reusedPrimeSelection == (hint.totalCount > 0));
+        std::cerr << "[real/read-only] repeated_prime_selection_hit=" << primeTimings.reusedPrimeSelection << '\n';
         Require(checkHistorySearch(primed, L"conn", limit) == hint.totalCount);
         Require(primeTimings.countPath == HistoryPageTimings::CountPath::ExactCache);
         Require(checkHistorySearch(primed, L"connect", freshLimit) == matchCount);

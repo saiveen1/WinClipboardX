@@ -97,6 +97,11 @@ function Assert-FirstPagePhases($phases, $paintSamples, [switch]$QueuedSuffix) {
                 ($d.worker_prime_returns -eq 0 -and ($d.worker_prime_count_ms -ne 0 -or $d.worker_post_count_prime_ms -ne 0)))) {
                 throw 'Invalid prefix count measurements.'
             }
+            if ($d.PSObject.Properties['worker_prime_selection_hits'] -and
+                (!$primeCounts -or !(Test-PerformanceCount $d.worker_prime_selection_hits) -or
+                $d.worker_prime_selection_hits -gt $d.worker_prime_count_hits)) {
+                throw 'Invalid prefix selection reuse count.'
+            }
             if ($QueuedSuffix -and ($d.model_dispatches -ne 1 -or $d.worker_first_page_starts -ne 1 -or
                 $d.worker_count_only_starts -ne 0 -or ($priming -and $d.worker_prime_starts -ne 0))) {
                 throw 'Queued suffix did not issue exactly one complete search.'

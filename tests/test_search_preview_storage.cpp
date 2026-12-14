@@ -264,8 +264,13 @@ TEST_CASE("history priming inspects only the requested first page and publishes 
     };
     CHECK_FALSE(prime(0));
     CHECK_FALSE(prime(1)); // A larger row beyond the first page is not eligible.
+    CHECK_FALSE(timing.reusedPrimeSelection);
+    CHECK_FALSE(prime(1));
+    CHECK(timing.reusedPrimeSelection); // The empty shortlist is also snapshot-bound.
     CHECK(prime(2));
+    CHECK_FALSE(timing.reusedPrimeSelection);
     CHECK_FALSE(prime(2)); // Already projected in this snapshot.
+    CHECK(timing.reusedPrimeSelection);
     const auto extended = history.ListPage(0, 2, L"connect", {}, 512);
     REQUIRE(extended.size() == 1);
     CHECK(extended[0].id == id);
@@ -276,10 +281,22 @@ TEST_CASE("history priming inspects only the requested first page and publishes 
     REQUIRE(different.size() == 1);
     CHECK(different[0].searchPreview.find(L"connector later") != std::wstring::npos);
     CHECK(timing.sparse.reusedFrameExcerpts == 0);
+    history.ListPage(0, 0, L"", {}, 256); // Evict projections, not the hint.
+    CHECK(prime(2));
+    CHECK(timing.reusedPrimeSelection);
+    const auto prefix = history.ListPage(0, 2, L"conn", {}, 512);
+    REQUIRE(prefix.size() == 2);
+    CHECK(prefix[1].id == id);
+    CHECK_FALSE(prime(2)); // Recompute the position after the ID vector was reordered.
+    CHECK_FALSE(timing.reusedPrimeSelection);
+    history.ListPage(0, 0, L"", {}, 256);
+    CHECK(prime(2));
+    CHECK(timing.reusedPrimeSelection);
     db->Execute("BEGIN");
     CHECK_FALSE(prime(2));
     db->Execute("ROLLBACK");
     CHECK(prime(2));
+    CHECK_FALSE(timing.reusedPrimeSelection);
     auto writer = db->Clone();
     auto update = writer->Prepare(L"UPDATE history_items SET text_content=? WHERE id=?");
     update.Bind(1, L"changed connection" + gap);
@@ -289,6 +306,8 @@ TEST_CASE("history priming inspects only the requested first page and publishes 
     REQUIRE(changed.size() == 1);
     CHECK(changed[0].searchPreview.find(L"changed connection") == 0);
     CHECK(timing.sparse.reusedFrameExcerpts == 0);
+    prime(2);
+    CHECK_FALSE(timing.reusedPrimeSelection);
 }
 
 TEST_CASE("packed excerpt reuse requires the original first body hit in the same snapshot") {

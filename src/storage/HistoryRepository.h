@@ -50,6 +50,7 @@ struct HistoryPageTimings {
     int candidateCount = 0;
     bool asciiBodyPrefilter = false;
     bool primedFrame = false;
+    bool reusedPrimeSelection = false;
 };
 
 struct HistoryPreviewReadTimings {
@@ -110,6 +111,8 @@ private:
         std::vector<long long> matchedIds;
         std::optional<int> unfilteredTotal = std::nullopt;
         int orderedRows = 0;
+        int primeRows = 0;
+        size_t primeIndex = 0; // matchedIds.size() if the shortlist had no eligible frame.
         void RememberListOrder(int offset, const std::vector<HistoryItem>& rows);
     };
 

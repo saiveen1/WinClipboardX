@@ -357,6 +357,7 @@ std::optional<long long> HistoryRepository::RefreshRecentImage(const std::wstrin
 }
 
 void HistoryRepository::CountCache::RememberListOrder(int offset, const std::vector<HistoryItem>& rows) {
+    primeRows = 0; // A swap can change the position of the priming candidate.
     // Put the proven list prefix first without dropping candidates or retaining
     // another ID vector. Both the set and each search here are bounded by 512.
     for (; orderedRows < offset + static_cast<int>(rows.size()); ++orderedRows) {
@@ -554,16 +555,28 @@ HistoryQueryPage HistoryRepository::ListPage(
     if (limit == 0) {
         // Only after the complete candidate set is cached, spend idle typing time on
         // one expensive excerpt. Never project a page or return a row to the UI.
-        if (!prime || !sparsePage || db_.IsCancellationRequested()) return page;
-        const auto head = AppendMatchedRowIds(L"SELECT id FROM history_items ", L"+id", matchedIds) +
-            L"ORDER BY " + order + L" LIMIT ?1";
-        // Rank by BLOB length without fetching payloads. Cap both the shortlist and the input.
-        auto candidate = db_.Prepare(L"SELECT h.id FROM (" + head + L") h JOIN history_bodies b ON b.doc=h.id "
-            L"WHERE length(b.frame)<=?2 ORDER BY length(b.frame) DESC,h.id LIMIT 1");
-        candidate.Bind(1, std::min(primeHistoryRows, 50));
-        candidate.Bind(2, kMaxPrimeFrameBytes);
-        if (!candidate.Step()) return page;
-        const auto id = candidate.ColumnInt64(0);
+        if (!prime || !sparsePage || !sparseCount_ || db_.IsCancellationRequested()) return page;
+        // The saved hint survives a clear. Remember only its shortlist choice,
+        // not whether the corresponding projection is still resident.
+        auto& hint = *sparseCount_;
+        const int rows = std::min(primeHistoryRows, 50);
+        if (hint.primeRows != rows) {
+            const auto head = AppendMatchedRowIds(L"SELECT id FROM history_items ", L"+id", hint.matchedIds) +
+                L"ORDER BY " + order + L" LIMIT ?1";
+            // Rank by BLOB length without fetching payloads. Cap both the shortlist and the input.
+            auto candidate = db_.Prepare(L"SELECT h.id FROM (" + head + L") h JOIN history_bodies b ON b.doc=h.id "
+                L"WHERE length(b.frame)<=?2 ORDER BY length(b.frame) DESC,h.id LIMIT 1");
+            candidate.Bind(1, rows);
+            candidate.Bind(2, kMaxPrimeFrameBytes);
+            const auto& ids = hint.matchedIds;
+            const auto found = candidate.Step() ? std::find(ids.begin(), ids.end(), candidate.ColumnInt64(0)) : ids.end();
+            hint.primeIndex = static_cast<size_t>(found - ids.begin());
+            hint.primeRows = rows;
+        } else if (timings_) {
+            timings_->reusedPrimeSelection = true;
+        }
+        if (hint.primeIndex >= hint.matchedIds.size()) return page;
+        const auto id = hint.matchedIds[hint.primeIndex];
         if (cachedRow(id, false) || db_.IsCancellationRequested()) return page;
         auto frame = db_.OpenHistoryFrame(id);
         if (!frame || frame->Size() > kMaxPrimeFrameBytes || db_.IsCancellationRequested()) return page;

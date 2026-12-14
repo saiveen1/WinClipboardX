@@ -137,6 +137,13 @@ try {
     $inputDispatch.worker_prime_count_hits = 1
     $inputDispatch.worker_prime_count_ms = 0.012
     Check valid_prime_count_hit (ToJson $real) 0 $true $true
+    $inputDispatch.worker_prime_selection_hits = 1
+    Check valid_prime_selection_hit (ToJson $real) 0 $true $true
+    $inputDispatch.worker_prime_selection_hits = 2
+    Check extra_prime_selection_hit (ToJson $real) 0 $true $false 'invalid report'
+    $inputDispatch.worker_prime_selection_hits = -1
+    Check negative_prime_selection_hits (ToJson $real) 0 $true $false 'invalid report'
+    $null = $inputDispatch.Remove('worker_prime_selection_hits')
     $inputDispatch.worker_prime_count_hits = 2
     Check extra_prime_count_hit (ToJson $real) 0 $true $false 'invalid report'
     $inputDispatch.worker_prime_count_hits = 0
@@ -155,6 +162,9 @@ try {
     $null = $inputDispatch.Remove('worker_prime_returns')
     $null = $inputDispatch.Remove('worker_prime_count_hits')
     $null = $inputDispatch.Remove('worker_prime_count_ms')
+    $inputDispatch.worker_prime_selection_hits = 0
+    Check prime_selection_without_counts (ToJson $real) 0 $true $false 'invalid report'
+    $null = $inputDispatch.Remove('worker_prime_selection_hits')
     $inputDispatch.worker_prime_starts = 0
     Check prime_time_without_job (ToJson $real) 0 $true $false 'invalid report'
     $inputDispatch.worker_post_count_prime_ms = 0

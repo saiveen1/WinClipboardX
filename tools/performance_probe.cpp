@@ -593,7 +593,7 @@ struct FirstPageTrace {
     unsigned modelDispatches = 0; // UI thread, all nonempty searches in the sample.
     std::atomic<unsigned> workerFirstPageStarts{0}, workerCountOnlyStarts{0};
     std::atomic<unsigned> workerPrimeStarts{0}, workerPrimedFrames{0};
-    std::atomic<unsigned> workerPrimeReturns{0}, workerPrimeCountHits{0};
+    std::atomic<unsigned> workerPrimeReturns{0}, workerPrimeCountHits{0}, workerPrimeSelectionHits{0};
     std::atomic<long long> workerPrimeCountMicros{0}, workerPrimeMicros{0};
     std::mutex mutex;
     std::pair<Clock::time_point, HistoryPageTimings> workerPage;
@@ -630,6 +630,7 @@ struct FirstPageTrace {
         workerPrimedFrames.store(0, std::memory_order_relaxed);
         workerPrimeReturns.store(0, std::memory_order_relaxed);
         workerPrimeCountHits.store(0, std::memory_order_relaxed);
+        workerPrimeSelectionHits.store(0, std::memory_order_relaxed);
         workerPrimeCountMicros.store(0, std::memory_order_relaxed);
         workerPrimeMicros.store(0, std::memory_order_relaxed);
         RecordPage({}, {});
@@ -673,6 +674,7 @@ public:
             trace_->workerPrimeReturns.fetch_add(1, std::memory_order_relaxed);
             if (repository.countPath == HistoryPageTimings::CountPath::ExactCache)
                 trace_->workerPrimeCountHits.fetch_add(1, std::memory_order_relaxed);
+            if (repository.reusedPrimeSelection) trace_->workerPrimeSelectionHits.fetch_add(1, std::memory_order_relaxed);
             trace_->workerPrimeCountMicros.fetch_add(count.count(), std::memory_order_relaxed);
             trace_->workerPrimeMicros.fetch_add(elapsed.count(), std::memory_order_relaxed);
             if (repository.primedFrame) trace_->workerPrimedFrames.fetch_add(1, std::memory_order_relaxed);
@@ -1462,6 +1464,7 @@ Json MeasureReal(const std::wstring& path, const std::wstring& term, bool queued
                                 {"worker_prime_starts", primeStarts},
                                 {"worker_prime_returns", trace.workerPrimeReturns.load(std::memory_order_relaxed)},
                                 {"worker_prime_count_hits", trace.workerPrimeCountHits.load(std::memory_order_relaxed)},
+                                {"worker_prime_selection_hits", trace.workerPrimeSelectionHits.load(std::memory_order_relaxed)},
                                 {"worker_prime_count_ms", trace.workerPrimeCountMicros.load(std::memory_order_relaxed) / 1000.0},
                                 {"worker_primed_frames", trace.workerPrimedFrames.load(std::memory_order_relaxed)},
                                 {"worker_post_count_prime_ms", trace.workerPrimeMicros.load(std::memory_order_relaxed) / 1000.0},
