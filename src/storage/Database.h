@@ -12,6 +12,9 @@ struct sqlite3_stmt;
 
 namespace winclipboardx {
 
+struct BodyProjection;
+class HistoryPrimeHandoff;
+
 enum class DatabaseOpenMode {
     ReadWriteCreate,
     ReadWrite,
@@ -94,6 +97,8 @@ public:
     std::optional<int> HistoryTextByteCount(long long id) const; // Read the storage size without materializing the field.
     // The caller pins the read snapshot. Nullopt means use native SQLite column decoding instead.
     std::optional<std::wstring> TryReadLargeHistoryText(long long id, std::chrono::steady_clock::time_point* loadStart) const;
+    std::optional<BodyProjection> TryPrimeHistoryFrame(long long id, int chars, std::wstring_view literal,
+                                                       HistoryPrimeHandoff* handoff) const;
     std::wstring TryHistoryProjectionPrefix(long long id, int chars, const std::wstring& query,
                                             const std::wstring& encoding, bool* largeBody = nullptr) const;
     void Execute(const char* sql) const;

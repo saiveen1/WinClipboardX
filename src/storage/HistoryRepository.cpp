@@ -492,15 +492,11 @@ HistoryQueryPage HistoryRepository::ListPage(
         auto candidate = db_.Prepare(L"SELECT h.id FROM (" + head + L") h JOIN history_bodies b ON b.doc=h.id "
             L"WHERE length(b.frame)<=?2 ORDER BY length(b.frame) DESC,h.id LIMIT 1");
         candidate.Bind(1, std::min(primeHistoryRows, 50));
-        candidate.Bind(2, 12 * 1024 * 1024);
+        candidate.Bind(2, kMaxPrimeFrameBytes);
         if (!candidate.Step()) return page;
         const auto id = candidate.ColumnInt64(0);
         if (cachedRow(id, false) || db_.IsCancellationRequested()) return page;
-        auto side = db_.Prepare(kSideFrameSql);
-        side.Bind(1, id);
-        if (!side.Step()) return page;
-        const auto projection = TryPrimeBodyFrame(side.ColumnBlob(0), textPreviewLength, needle,
-                                                  [&] { return db_.IsCancellationRequested(); }, handoff);
+        const auto projection = db_.TryPrimeHistoryFrame(id, textPreviewLength, needle, handoff);
         if (!projection) return page;
         auto row = PrepareProjectedRow(db_, needle);
         row.Bind(1, needle);

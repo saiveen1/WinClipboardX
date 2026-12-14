@@ -41,7 +41,11 @@ size_t Checked(size_t result) {
     Require(!Z(isError)(result), "Body frame codec error");
     return result;
 }
-struct Frame { const unsigned char* p; size_t n; };
+struct Frame {
+    const unsigned char* p;
+    size_t n;
+    const BodyFrameRefill* refill = nullptr; // Only for the cancellable projection stream.
+};
 size_t RawSize(Frame frame) {
     Require(frame.p && frame.n >= 6 && frame.n <= kMaxBytes && !std::memcmp(frame.p, "\x28\xb5\x2f\xfd", 4) &&
             (frame.p[4] & 0x1f) == 4, "Invalid body frame header"); // checksum required, no dictionary/reserved bits
@@ -50,7 +54,9 @@ size_t RawSize(Frame frame) {
     const auto base = 1ULL << (10 + (frame.p[5] >> 3));
     const auto window = (frame.p[4] & 0x20) ? raw : base + (base / 8) * (frame.p[5] & 7);
     Require(window <= kMaxWindow, "Body frame window exceeds codec limit");
-    Require(Checked(Z(findFrameCompressedSize)(frame.p, frame.n)) == frame.n, "Trailing or truncated body frame");
+    // With partial input, DecodeChunks must prove exact end-of-frame and EOF together.
+    if (!frame.refill)
+        Require(Checked(Z(findFrameCompressedSize)(frame.p, frame.n)) == frame.n, "Trailing or truncated body frame");
     return static_cast<size_t>(raw);
 }
 
@@ -132,6 +138,7 @@ template<class Visit> bool DecodeChunks(Frame frame, size_t expected, wchar_t* s
     if (!stream) throw std::bad_alloc();
     Checked(Z(initDStream)(stream.get()));
     InputBuffer src{frame.p, frame.n, 0};
+    size_t supplied = frame.n;
     auto* bytes = reinterpret_cast<unsigned char*>(scratch);
     size_t total = 0, carry = 0;
     for (;;) {
@@ -146,8 +153,18 @@ template<class Visit> bool DecodeChunks(Frame frame, size_t expected, wchar_t* s
         if (carry) bytes[0] = bytes[used - 1];
         if (!left) break;
         Require(prev != src.pos || dst.pos, "Stalled body frame decoder");
+        if (frame.refill && src.pos == src.size) {
+            const auto next = (*frame.refill)();
+            if (next.empty()) frame.refill = nullptr; // The decoder can still have buffered output.
+            else {
+                Require(next.size() <= kMaxBytes - supplied, "Body frame exceeds codec limit");
+                supplied += next.size();
+                src = {next.data(), next.size(), 0};
+            }
+        }
     }
     Require(src.pos == src.size && total == expected && !carry, "Incomplete UTF-16 body frame");
+    Require(!frame.refill || (*frame.refill)().empty(), "Trailing body frame data");
     return true;
 }
 std::wstring Prefix(Frame frame, int chars) {
@@ -453,9 +470,10 @@ BodyProjection ProjectBodyFrame(std::string_view frame, int chars, std::wstring_
 }
 
 std::optional<BodyProjection> TryPrimeBodyFrame(std::string_view frame, int chars, std::wstring_view literal,
-                                               const std::function<bool()>& cancelled, HistoryPrimeHandoff* handoff) {
+                                               const std::function<bool()>& cancelled, HistoryPrimeHandoff* handoff,
+                                               const BodyFrameRefill& refill) {
     if (!cancelled || cancelled() || chars <= 0 || chars > kMaxPrefix || literal.empty()) return {};
-    const Frame packed{reinterpret_cast<const unsigned char*>(frame.data()), frame.size()};
+    const Frame packed{reinterpret_cast<const unsigned char*>(frame.data()), frame.size(), refill ? &refill : nullptr};
     const auto bytes = RawSize(packed);
     if (bytes > 64u * 1024 * 1024) return {};
     auto result = StreamProjection(packed, bytes, chars, literal, cancelled, handoff);

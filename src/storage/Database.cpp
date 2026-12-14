@@ -874,6 +874,36 @@ std::optional<int> Database::HistoryTextByteCount(const long long id) const {
     return GetApi().blob_bytes(blob.get());
 }
 
+// The repository has pinned the snapshot. Read just enough compressed input
+// to recognize an early hit before committing to the rest of the validation.
+std::optional<BodyProjection> Database::TryPrimeHistoryFrame(long long id, int chars, std::wstring_view literal,
+                                                            HistoryPrimeHandoff* handoff) const {
+    auto marker = Prepare(L"SELECT 1 FROM main.history_items h JOIN main.history_bodies b ON b.doc=h.id "
+                          L"WHERE h.id=? AND length(h.text_z)=0 AND typeof(b.frame)='blob'");
+    marker.Bind(1, id);
+    if (!marker.Step() || IsCancellationRequested()) return {};
+    const auto& api = GetApi();
+    sqlite3_blob* raw = nullptr;
+    const int rc = api.blob_open(handle_, "main", "history_bodies", "frame", id, 0, &raw);
+    std::unique_ptr<sqlite3_blob, decltype(api.blob_close)> blob(raw, api.blob_close);
+    if (rc != kSqliteOk || !blob) throw MakeError(handle_, "Failed to open history body frame");
+    const int bytes = api.blob_bytes(blob.get());
+    if (bytes <= 0 || bytes > kMaxPrimeFrameBytes) return {};
+    const int capacity = std::min(bytes, 256 * 1024);
+    std::unique_ptr<char[]> input(new char[capacity]);
+    int offset = 0;
+    const auto read = [&]() -> std::string_view {
+        if (offset == bytes) return {};
+        const int length = std::min(capacity, bytes - offset);
+        if (api.blob_read(blob.get(), input.get(), length, offset) != kSqliteOk)
+            throw MakeError(handle_, "Failed to read history body frame");
+        offset += length;
+        return {input.get(), static_cast<size_t>(length)};
+    };
+    const auto first = read();
+    return TryPrimeBodyFrame(first, chars, literal, [&] { return IsCancellationRequested(); }, handoff, read);
+}
+
 std::optional<std::wstring> Database::TryReadLargeHistoryText(
     const long long id, std::chrono::steady_clock::time_point* loadStart) const {
     static_assert(sizeof(wchar_t) == 2, "Native Windows UTF-16 required");

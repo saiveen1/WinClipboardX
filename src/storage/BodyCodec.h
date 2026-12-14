@@ -39,9 +39,14 @@ struct BodyProjection {
     bool boundedScratch = false; // No full-sized decoded buffer was needed.
 };
 BodyProjection ProjectBodyFrame(std::string_view frame, int chars, std::wstring_view literal);
+inline constexpr int kMaxPrimeFrameBytes = 12 * 1024 * 1024;
 // Optional work only: abandon deep hits or obsolete requests without returning partial data.
+// For incremental input, frame must include the complete header. Each refill
+// returns the next borrowed slice (empty at EOF) and can reuse the previous buffer.
+using BodyFrameRefill = std::function<std::string_view()>;
 std::optional<BodyProjection> TryPrimeBodyFrame(std::string_view frame, int chars, std::wstring_view literal,
                                                const std::function<bool()>& cancelled,
-                                               HistoryPrimeHandoff* handoff = nullptr);
+                                               HistoryPrimeHandoff* handoff = nullptr,
+                                               const BodyFrameRefill& refill = {});
 
 } // namespace winclipboardx

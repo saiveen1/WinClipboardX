@@ -183,6 +183,55 @@ TEST_CASE("body format: large projections preserve deep hits and validate beyond
     check(body, L"needle", true);
 }
 
+TEST_CASE("body format: incremental prime reads only needed slices and accepts exactly one complete frame") {
+    constexpr size_t capacity = 256 * 1024;
+    std::wstring body(520000, L' ');
+    unsigned state = 123;
+    for (auto& c : body) {
+        state = state * 1664525u + 1013904223u;
+        c = static_cast<wchar_t>(0x400 + (state >> 20));
+    }
+    body.replace(20, 10, L"Connection");
+    body.replace(65535, 2, L"\U0001f60a");
+    const auto frame = checkedFrame(body);
+    REQUIRE(frame.size() > 2 * capacity);
+    const auto expected = ProjectBodyFrame(frame, 512, L"conn");
+    size_t readBytes = 0;
+    const auto prime = [&](std::string_view data, size_t slice, std::wstring_view word = L"conn", bool abandon = false) {
+        std::string buffer(slice, '\0');
+        readBytes = 0;
+        const auto read = [&]() -> std::string_view {
+            const auto n = data.copy(buffer.data(), slice, readBytes);
+            readBytes += n;
+            return {buffer.data(), n};
+        };
+        HistoryPrimeHandoff handoff;
+        handoff.SetSuccessor(L"connect");
+        const auto first = read();
+        return TryPrimeBodyFrame(first, 512, word, [&] { return abandon && handoff.CanFinish(); }, &handoff, read);
+    };
+    for (size_t slice : {capacity, size_t(65003), frame.size() - 2}) {
+        const auto result = prime(frame, slice);
+        REQUIRE(result);
+        CHECK(result->boundedScratch);
+        CHECK(result->prefix == expected.prefix);
+        CHECK(result->window == expected.window);
+        CHECK(readBytes == frame.size());
+    }
+    CHECK_FALSE(prime(frame, capacity, L"absent"));
+    CHECK(readBytes == capacity);
+    CHECK_FALSE(prime(frame, capacity, L"conn", true));
+    CHECK(readBytes == capacity);
+    CHECK_THROWS_AS(prime(frame + frame, frame.size()), std::runtime_error); // More data after a slice boundary.
+    CHECK_THROWS_AS(prime(frame + "x", capacity), std::runtime_error);
+    CHECK_THROWS_AS(prime(std::string_view(frame).substr(0, frame.size() - 2), capacity), std::runtime_error);
+    auto corrupt = frame;
+    corrupt.back() ^= 1;
+    CHECK_THROWS_AS(prime(corrupt, capacity), std::runtime_error);
+    body.back() = 0xd800;
+    CHECK_THROWS_AS(prime(checkedFrame(body), capacity), std::runtime_error);
+}
+
 TEST_CASE("body format: migrate v5, compare ordered queries, restore complete history and favorite independently") {
     using namespace winclipboardx;
     FixtureDir tmp;
