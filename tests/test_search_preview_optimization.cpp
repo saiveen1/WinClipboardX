@@ -109,6 +109,16 @@ TEST_CASE("packed preview windows agree with full-field SQLite across encodings 
         check(pad + L"\ufffd" + pad, std::wstring(1, static_cast<wchar_t>(0xd800)));
         check(pad + L"\ufffd" + pad, L"\ufffd");
         check(pad + L"🍬" + pad, L"🍬");
+
+        // Above the 2 MiB streaming threshold the first chunk may contain all,
+        // some, or none of the literal and its trailing context.
+        const std::wstring tail(1024 * 1024, L'x');
+        check(emoji + L"NeEdLe" + emoji + tail, L"needle");
+        check(pad.substr(0, pad.size() - 2) + L"NeEdLe" + tail, L"needle");
+        check(pad.substr(1) + L"🍬中文" + tail, L"🍬中文");
+        check(tail + L"\ufeff" + emoji + L"NeEdLe", L"needle");
+        check(std::wstring(L"abc\0", 4) + pad + L"NeEdLe" + tail, L"needle");
+        check(tail + pad, L"needle"); // The note is still the fallback on a miss.
     }
 }
 
@@ -116,7 +126,10 @@ TEST_CASE("packed preview returns only the hit window and evaluates the frame on
     auto db = Database::OpenInMemory();
     db->Execute("CREATE TABLE cases(text_z BLOB NOT NULL)");
     auto insert = db->Prepare(L"INSERT INTO cases VALUES(wc_pack(?))");
-    const auto body = std::wstring(131072, L'x') + L"NeEdLe" + std::wstring(512, L'界');
+    size_t padding = 0;
+    SUBCASE("direct frame") { padding = 131072; }
+    SUBCASE("streamed frame") { padding = 1024 * 1024; }
+    const auto body = std::wstring(padding, L'x') + L"NeEdLe" + std::wstring(512, L'界');
     insert.Bind(1, body);
     insert.Execute();
     auto sizes = db->Prepare(L"SELECT wc_utf16_bytes(wc_unpack(text_z)), wc_utf16_bytes(wc_match_window(text_z,'needle')), "

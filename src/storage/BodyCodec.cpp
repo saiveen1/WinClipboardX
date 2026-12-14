@@ -23,6 +23,7 @@ namespace {
 static_assert(sizeof(wchar_t) == 2, "Body frames contain Windows UTF-16LE");
 constexpr size_t kMaxBytes = 1'000'000'000; // Same value limit as P40, before allocation.
 constexpr size_t kMaxWindow = 8 * 1024 * 1024; // More than the level-3 encoder needs.
+constexpr size_t kDirectProjectionBytes = 2 * 1024 * 1024;
 constexpr int kMaxPrefix = 4096;
 
 void Require(bool ok, const char* error) { if (!ok) throw std::runtime_error(error); }
@@ -125,11 +126,13 @@ std::wstring_view DecodeInto(Frame frame, wchar_t* output, size_t bytes) {
     Validate(body);
     return body;
 }
-std::wstring Unpack(Frame frame) {
-    const size_t n = RawSize(frame);
+std::wstring Unpack(Frame frame, size_t n) {
     std::wstring out(n / 2, L'\0');
     DecodeInto(frame, out.data(), n);
     return out;
+}
+std::wstring Unpack(Frame frame) {
+    return Unpack(frame, RawSize(frame));
 }
 template<class Visit> bool DecodeChunks(Frame frame, size_t expected, wchar_t* scratch, size_t capacity, Visit visit) {
     using Stream = std::remove_pointer_t<decltype(Z(createDStream)())>;
@@ -415,9 +418,19 @@ template<Op op> void Evaluate(sqlite3_context* ctx, int, sqlite3_value** argv) n
         } else if constexpr (op == Op::Unpack) {
             ReturnText(ctx, Unpack(Blob(argv[0])));
         } else if constexpr (op == Op::MatchWindow) {
-            const auto body = Unpack(Blob(argv[0]));
-            const auto window = BodyMatchWindow(body, Text(argv[1]));
-            if (!window.empty()) ReturnText(ctx, window); // NULL on a miss lets SQL try metadata and paths.
+            const auto frame = Blob(argv[0]);
+            const auto bytes = RawSize(frame);
+            const auto literal = Text(argv[1]);
+            // Excerpt-only queries need no list prefix. Validate the entire stream even
+            // when the first chunk already holds the complete window. Misses stay NULL.
+            if (bytes > kDirectProjectionBytes) {
+                const auto result = StreamProjection(frame, bytes, 0, literal);
+                if (!result.window.empty()) ReturnText(ctx, result.window);
+            } else {
+                const auto body = Unpack(frame, bytes);
+                const auto window = BodyMatchWindow(body, literal);
+                if (!window.empty()) ReturnText(ctx, window);
+            }
         } else if constexpr (op == Op::Contains) {
             const auto word = Text(argv[1]);
             api.result_int(ctx, Contains(Unpack(Blob(argv[0])), word));
@@ -462,7 +475,7 @@ BodyProjection ProjectBodyFrame(std::string_view frame, int chars, std::wstring_
     Require(chars > 0 && chars <= kMaxPrefix && !literal.empty(), "Invalid search projection");
     const Frame packed{reinterpret_cast<const unsigned char*>(frame.data()), frame.size()};
     const auto bytes = RawSize(packed);
-    if (bytes > 2 * 1024 * 1024) return StreamProjection(packed, bytes, chars, literal);
+    if (bytes > kDirectProjectionBytes) return StreamProjection(packed, bytes, chars, literal);
     // C++17 make_unique would zero the entire large frame before zstd overwrites it.
     // DecodeInto verifies complete output before reading any of the scratch space.
     std::unique_ptr<wchar_t[]> scratch(new wchar_t[bytes / sizeof(wchar_t)]);
