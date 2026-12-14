@@ -239,6 +239,35 @@ bool Contains(std::wstring_view body, std::wstring_view literal) {
     return false;
 }
 
+bool ContainsFrame(Frame frame, size_t bytes, std::wstring_view word) {
+    if (bytes <= kDirectProjectionBytes) return Contains(Unpack(frame, bytes), word);
+    Require(!word.empty() && word.size() <= 64, "Invalid body search literal length");
+    // Preserve only starts which could still finish in the next output chunk.
+    // LIKE stops at NUL, but checksum and UTF-16 validation must reach EOF.
+    constexpr size_t chunkBytes = 128 * 1024;
+    const auto overlap = word.size() - 1;
+    std::unique_ptr<wchar_t[]> buffer(new wchar_t[overlap + chunkBytes / sizeof(wchar_t)]);
+    auto* const scratch = buffer.get() + overlap;
+    size_t carry = 0;
+    wchar_t high = 0;
+    bool matched = false, stopped = false;
+    DecodeChunks(frame, bytes, scratch, chunkBytes, [&](std::wstring_view part) {
+        ValidateChunk(part, high);
+        if (matched || stopped || part.empty()) return true;
+        const std::wstring_view block(scratch - carry, carry + part.size());
+        matched = Contains(block, word);
+        if (!matched) {
+            stopped = part.find(L'\0') != part.npos;
+            carry = std::min(overlap, block.size());
+            if (!stopped && carry)
+                std::memmove(scratch - carry, block.data() + block.size() - carry, carry * sizeof(wchar_t));
+        }
+        return true;
+    });
+    RequireText(!high, "Invalid trailing UTF-16 surrogate");
+    return matched;
+}
+
 // Use only symbols from Database's already selected SQLite implementation. No sqlite import library.
 struct sqlite3_context;
 struct sqlite3_value;
@@ -460,7 +489,8 @@ template<Op op> void Evaluate(sqlite3_context* ctx, int, sqlite3_value** argv) n
             }
         } else if constexpr (op == Op::Contains) {
             const auto word = Text(argv[1]);
-            api.result_int(ctx, Contains(Unpack(Blob(argv[0])), word));
+            const auto frame = Blob(argv[0]);
+            api.result_int(ctx, ContainsFrame(frame, RawSize(frame), word));
         } else {
             Require(api.value_type(argv[1]) == 1, "Body preview length must be INTEGER");
             const auto chars = api.value_int64(argv[1]);

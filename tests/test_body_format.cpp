@@ -116,6 +116,59 @@ TEST_CASE("body format: packed ASCII matching agrees with LIKE at every lane and
     }
 }
 
+TEST_CASE("body format: large packed predicates span output chunks and still validate the tail") {
+    auto db = Database::OpenInMemory();
+    auto query = db->Prepare(L"SELECT wc_contains(wc_pack(?1),?2), ?1 LIKE ('%' || ?2 || '%')");
+    const auto compare = [&](const std::wstring& text, const std::wstring& word, int expected) {
+        query.Bind(1, text);
+        query.Bind(2, word);
+        REQUIRE(query.Step());
+        CHECK(query.ColumnInt(0) == expected);
+        CHECK(query.ColumnInt(0) == query.ColumnInt(1));
+        query.Reset();
+    };
+    constexpr size_t chunk = 65536;
+    std::wstring body(16 * chunk + 1, L'.');
+    const std::wstring longest = L"1" + std::wstring(62, L'Q') + L"9";
+    body.replace(chunk - 63, 64, longest);
+    body.replace(2 * chunk - 1, 2, L"\U0001f60a");
+    body.replace(5 * chunk - 1, 6, L"NeEdLe");
+    body.back() = L'Z';
+    compare(body, L"1" + std::wstring(62, L'q') + L"9", 1);
+    compare(body, L"needle", 1);
+    compare(body, L"z", 1);
+    compare(body, L"absent", 0);
+    body[chunk - 63] = L'\x11'; // Digit lookalike at the beginning of the carry.
+    compare(body, longest, 0);
+    body[5 * chunk] = L'\0';
+    compare(body, L"needle", 0);
+    compare(body, L"z", 0);
+    body.replace(3, 6, L"needle");
+    compare(body, L"needle", 1);
+
+    // A valid checksum on invalid UTF-16 must fail even after an early hit or NUL.
+    const auto rejects = [&](const std::string& frame) {
+        constexpr wchar_t hex[] = L"0123456789abcdef";
+        std::wstring sql = L"SELECT wc_contains(X'";
+        for (unsigned char byte : frame) {
+            sql += hex[byte >> 4];
+            sql += hex[byte & 15];
+        }
+        auto broken = db->Prepare(sql + L"','needle')");
+        CHECK_THROWS_AS(broken.Step(), std::runtime_error);
+    };
+    auto frame = checkedFrame(body);
+    rejects(frame + frame);
+    rejects(frame.substr(0, frame.size() - 1));
+    frame.back() ^= 1;
+    rejects(frame);
+    body.back() = 0xd800;
+    rejects(checkedFrame(body));
+    body[0] = L'\0';
+    body.back() = 0xdc00;
+    rejects(checkedFrame(body));
+}
+
 TEST_CASE("body format: large projections preserve deep hits and validate beyond early ones") {
     constexpr size_t boundary = 65536, threshold = 1024 * 1024;
     auto db = Database::OpenInMemory();
