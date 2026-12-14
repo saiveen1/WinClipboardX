@@ -17,6 +17,7 @@ class HistoryPrimeHandoff;
 struct HistoryQueryPage {
     int totalCount = 0;
     std::vector<HistoryItem> items;
+    std::shared_ptr<const HistoryListIdentity> listIdentity{};
 
     bool empty() const noexcept { return items.empty(); }
     size_t size() const noexcept { return items.size(); }
@@ -113,6 +114,7 @@ private:
         int orderedRows = 0;
         int primeRows = 0;
         size_t primeIndex = 0; // matchedIds.size() if the shortlist had no eligible frame.
+        std::shared_ptr<const HistoryListIdentity> listIdentity{};
         void RememberListOrder(int offset, const std::vector<HistoryItem>& rows);
     };
 

@@ -30,6 +30,7 @@ struct HistoryPageResult {
     ClipboardPageRequest request{};
     int totalCount = 0;
     std::vector<HistoryItem> items;
+    std::shared_ptr<const HistoryListIdentity> listIdentity{};
 };
 
 struct FavoritesPageResult {

@@ -1311,6 +1311,7 @@ LRESULT CALLBACK ListControlSubclassProc(HWND hwnd, UINT message, WPARAM wParam,
 MainWindow::ListPaintBuffer::~ListPaintBuffer() { Reset(); }
 
 void MainWindow::ListPaintBuffer::Reset() {
+    titlePage.reset();
     if (previousBitmap != nullptr) ::SelectObject(dc, previousBitmap);
     if (bitmap != nullptr) ::DeleteObject(bitmap);
     if (dc != nullptr) ::DeleteDC(dc);
@@ -3541,6 +3542,10 @@ bool MainWindow::DrawVisibleListRows(HDC deviceContext) const {
 
     // CDRF_SKIPDEFAULT bypasses native row rendering. Reuse one off-screen surface,
     // but only draw and copy the invalid area instead of rebuilding the whole list.
+    // Keep the same DIB when the vertical scrollbar disappears during loading.
+    RECT outer{};
+    const auto bufferWidth = ::GetWindowRect(listControl_, &outer)
+        ? std::max(clientRect.right, outer.right - outer.left) : clientRect.right;
     struct BufferedFrame {
         HDC target;
         HDC buffer;
@@ -3551,7 +3556,7 @@ bool MainWindow::DrawVisibleListRows(HDC deviceContext) const {
                          buffer, dirty.left, dirty.top, SRCCOPY);
         }
     } frame{deviceContext,
-        listPaintBuffer_.Ensure(clientRect.right, clientRect.bottom) ? listPaintBuffer_.dc : nullptr, dirty};
+        listPaintBuffer_.Ensure(bufferWidth, clientRect.bottom) ? listPaintBuffer_.dc : nullptr, dirty};
     if (frame.buffer != nullptr) deviceContext = frame.buffer;
     auto savedDeviceContext = ::SaveDC(deviceContext);
     if (savedDeviceContext == 0 && frame.buffer != nullptr) {
@@ -3624,7 +3629,23 @@ bool MainWindow::DrawVisibleListRows(HDC deviceContext) const {
     return true;
 }
 
-void MainWindow::CachedResolvedRow::DrawSingleLineTitle(HDC dc, RECT bounds, UINT flags) const {
+MainWindow::TitleCut* MainWindow::RetainedTitleCut(int index, const CachedResolvedRow& row) const {
+    if (!contentModel_ || index < 0 || static_cast<size_t>(index) >= listPaintBuffer_.firstTitles.size() ||
+        !row.item || row.item->tab != PopupTab::History || row.item->kind != ItemKind::Text || state_.Search().empty())
+        return nullptr;
+    const auto& page = contentModel_->HistoryPage();
+    if (!page.listIdentity || page.request.offset != 0 || page.request.query != state_.Search() ||
+        static_cast<size_t>(index) >= page.items.size() || page.items[index].id != row.item->historyId) return nullptr;
+    // Keep only native cut points on this DIB. A new query or snapshot gets a
+    // different identity even if the row IDs, order and title lengths match.
+    if (listPaintBuffer_.titlePage != page.listIdentity) {
+        listPaintBuffer_.titlePage = page.listIdentity;
+        listPaintBuffer_.firstTitles = {};
+    }
+    return &listPaintBuffer_.firstTitles[index];
+}
+
+void MainWindow::CachedResolvedRow::DrawSingleLineTitle(HDC dc, RECT bounds, UINT flags, TitleCut* retained) const {
     const auto& text = row.primaryText;
     const int width = bounds.right - bounds.left;
     if (width <= 0 || text.size() < 96 || text.size() > kDisplayTextLimit || text.find(L'\0') != text.npos) {
@@ -3635,10 +3656,11 @@ void MainWindow::CachedResolvedRow::DrawSingleLineTitle(HDC dc, RECT bounds, UIN
     // The row owns immutable text, and the list DIB always uses ItemTitleFont.
     // Cache only the native cut point, not another copy of the clipboard text.
     wchar_t label[kDisplayTextLimit + 5]; // DT_MODIFYSTRING can add four characters.
-    if (titleWidth == width && titlePrefix >= 0) {
-        std::copy_n(text.data(), titlePrefix, label);
-        std::copy_n(L"...", 4, label + titlePrefix);
-        ::DrawTextW(dc, label, titlePrefix + 3, &bounds, flags & ~DT_END_ELLIPSIS);
+    if (retained && retained->width == width) titleCut = *retained;
+    if (titleCut.width == width && titleCut.prefix >= 0 && static_cast<size_t>(titleCut.prefix + 3) < text.size()) {
+        std::copy_n(text.data(), titleCut.prefix, label);
+        std::copy_n(L"...", 4, label + titleCut.prefix);
+        ::DrawTextW(dc, label, titleCut.prefix + 3, &bounds, flags & ~DT_END_ELLIPSIS);
         return;
     }
     std::copy(text.begin(), text.end(), label);
@@ -3647,8 +3669,8 @@ void MainWindow::CachedResolvedRow::DrawSingleLineTitle(HDC dc, RECT bounds, UIN
     const auto length = static_cast<size_t>(std::find(label, label + text.size() + 5, L'\0') - label);
     if (length >= 3 && length < text.size() && std::equal(label + length - 3, label + length, L"...") &&
         std::equal(label, label + length - 3, text.begin())) {
-        titleWidth = width;
-        titlePrefix = static_cast<int>(length - 3);
+        titleCut = {width, static_cast<int>(length - 3)};
+        if (retained) *retained = titleCut;
     }
 }
 
@@ -3749,7 +3771,7 @@ bool MainWindow::DrawResolvedListRow(
     auto oldFont = ::SelectObject(deviceContext, ItemTitleFont());
     if (::RectVisible(deviceContext, &titleRect)) {
         if (deviceContext == listPaintBuffer_.dc && oldFont && oldFont != HGDI_ERROR && (titleFlags & DT_SINGLELINE))
-            resolved->DrawSingleLineTitle(deviceContext, titleRect, titleFlags);
+            resolved->DrawSingleLineTitle(deviceContext, titleRect, titleFlags, RetainedTitleCut(rowIndex, *resolved));
         else ::DrawTextW(deviceContext, resolved->row.primaryText.c_str(), -1, &titleRect, titleFlags);
     }
 

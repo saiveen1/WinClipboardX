@@ -531,12 +531,14 @@ TEST_CASE("history projections preserve every field and stable order across sear
     };
 
     const auto first = checkPage(L"needle", 0, 3, 512, 5, {105, 103, 102});
+    REQUIRE(first.listIdentity);
     CHECK_FALSE(timing.sparse.reusedOrder);
     checkPage(L"needle", 1, 2, 512, 5, {103, 102});
     CHECK(timing.sparse.reusedOrder);
     checkPage(L"needle", 4, 1, 512, 5, {101}); // A gap cannot establish the order of the missing rows.
     CHECK_FALSE(timing.sparse.reusedOrder);
     const auto next = checkPage(L"needle", 3, 3, 512, 5, {104, 101});
+    CHECK_FALSE(next.listIdentity);
     CHECK_FALSE(timing.sparse.reusedOrder);
     CHECK(first[0].kind == ItemKind::Image);
     CHECK(first[1].importedLegacyId == 70103);
@@ -544,11 +546,13 @@ TEST_CASE("history projections preserve every field and stable order across sear
     CHECK_FALSE(next[1].importedLegacyId.has_value());  // stored NULL
     CHECK(next[1].dedupKey.empty());
     CHECK(next[1].textContent == bodies[0].substr(0, 513)); // 512 SQLite scalars include the emoji pair
-    checkPage(L"needle", 0, 5, 512, 5, {105, 103, 102, 104, 101}); // warm sparse page
+    const auto warm = checkPage(L"needle", 0, 5, 512, 5, {105, 103, 102, 104, 101});
+    CHECK(warm.listIdentity == first.listIdentity);
     CHECK(timing.sparse.reusedOrder);
     const auto timeline = history.ListPage(0, 1, L"needle", {}, 512, HistorySortMode::LastActivity);
     REQUIRE(timeline.size() == 1);
     CHECK(timeline.front().id == 101);
+    CHECK_FALSE(timeline.listIdentity);
     CHECK_FALSE(timing.sparse.reusedOrder);
     db.SetCancellationCheck([&] { return timing.sparse.reusedOrder; });
     CHECK_THROWS_AS(history.ListPage(0, 3, L"needle", {}, 512), std::runtime_error);
@@ -559,7 +563,9 @@ TEST_CASE("history projections preserve every field and stable order across sear
     checkPage(L"broadtoken", 2, 3, 512, 513, {102, 104, 101});
     CHECK_FALSE(timing.sparse.reusedOrder);
     checkPage(L"", 0, 5, 512, 513, {105, 103, 102, 104, 101});
-    checkPage(L"needle", 0, 5, 512, 5, {105, 103, 102, 104, 101}); // revisit
+    const auto revisit = checkPage(L"needle", 0, 5, 512, 5, {105, 103, 102, 104, 101});
+    REQUIRE(revisit.listIdentity);
+    CHECK(revisit.listIdentity != first.listIdentity);
 
     auto writer = db.Clone();
     REQUIRE(writer);
@@ -569,6 +575,8 @@ TEST_CASE("history projections preserve every field and stable order across sear
         "is_pinned=0, paste_count=77, order_rank=9999, created_at=1700000099999, updated_at=7777, "
         "imported_legacy_id=NULL, imported_legacy_uuid='writer-uuid' WHERE id=103");
     const auto changed = checkPage(L"needle", 0, 5, 512, 5, {105, 102, 104, 103, 101});
+    REQUIRE(changed.listIdentity);
+    CHECK(changed.listIdentity != revisit.listIdentity);
     CHECK_FALSE(timing.sparse.reusedOrder);
     CHECK(changed[3].sourceApp == L"writer-source");
     CHECK(changed[3].pasteCount == 77);

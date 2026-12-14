@@ -784,6 +784,10 @@ HistoryQueryPage HistoryRepository::ListPage(
             }
         }
         if (orderCache && !reuseOrder) orderCache->RememberListOrder(offset, page.items);
+        if (orderCache && !offset && !kindFilter && orderCache->orderedRows >= static_cast<int>(page.size())) {
+            if (!orderCache->listIdentity) orderCache->listIdentity = std::make_shared<const HistoryListIdentity>();
+            page.listIdentity = orderCache->listIdentity;
+        }
         if (timings_) {
             timings_->sparse.orderedIds += Clock::now() - segment;
             timings_->sparse.pageRows = page.items.size();

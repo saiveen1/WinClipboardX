@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <functional>
 #include <deque>
 #include <optional>
@@ -263,11 +264,17 @@ public:
     std::optional<LRESULT> HandleCustomDrawNotification(LPARAM lParam) const;
 
 private:
+    struct TitleCut {
+        int width = 0, prefix = -1;
+    };
+
     struct ListPaintBuffer {
         HDC dc = nullptr;
         HBITMAP bitmap = nullptr;
         HGDIOBJ previousBitmap = nullptr;
         SIZE size{};
+        std::shared_ptr<const HistoryListIdentity> titlePage;
+        std::array<TitleCut, 16> firstTitles{};
         ListPaintBuffer() = default;
         ~ListPaintBuffer();
         ListPaintBuffer(const ListPaintBuffer&) = delete;
@@ -279,9 +286,11 @@ private:
     struct CachedResolvedRow {
         ListViewRow row{};
         std::optional<ActivePageItemMetadata> item{};
-        mutable int titleWidth = 0, titlePrefix = -1;
-        void DrawSingleLineTitle(HDC dc, RECT bounds, UINT flags) const;
+        mutable TitleCut titleCut;
+        void DrawSingleLineTitle(HDC dc, RECT bounds, UINT flags, TitleCut* retained) const;
     };
+
+    TitleCut* RetainedTitleCut(int index, const CachedResolvedRow& row) const;
 
     bool SearchEditHasFocus() const;
     void ScheduleSearch(std::wstring text);

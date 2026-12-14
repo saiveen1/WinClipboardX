@@ -23,6 +23,7 @@ using namespace winclipboardx;
 struct SyntheticLoader : ClipboardPageLoader {
     mutable std::vector<std::wstring> queries;
     std::wstring text = L"synthetic text";
+    std::shared_ptr<const HistoryListIdentity> listIdentity;
     int writes = 0;
     bool failWrites = false;
     HistoryPageResult LoadHistoryPage(const ClipboardPageRequest& request) const override {
@@ -32,6 +33,7 @@ struct SyntheticLoader : ClipboardPageLoader {
         if (request.query != L"missing") {
             result.totalCount = 1;
             if (request.offset == 0) {
+                result.listIdentity = listIdentity;
                 HistoryItem item;
                 item.id = 1;
                 item.textContent = text;
@@ -206,7 +208,9 @@ TEST_CASE("repainting long list titles matches native ellipsis pixels across wid
         text += L"end";
         if (index == 0) text.resize(512, L'Z');
         fixture.loader.text = text;
-        fixture.window.SetSearch(std::to_wstring(++index));
+        fixture.loader.listIdentity = std::make_shared<const HistoryListIdentity>();
+        const auto query = std::to_wstring(++index);
+        fixture.window.SetSearch(query);
         for (int width : {420, 290, 640, 420}) {
             CAPTURE(index);
             CAPTURE(width);
@@ -214,6 +218,11 @@ TEST_CASE("repainting long list titles matches native ellipsis pixels across wid
                                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE));
             surface.Print(fixture.list);
             const auto first = surface.Pixels();
+            surface.Print(fixture.list);
+            CHECK(bool(surface.Pixels() == first));
+            fixture.window.SetSearch(L"missing");
+            surface.Print(fixture.list);
+            fixture.window.SetSearch(query);
             surface.Print(fixture.list);
             CHECK(bool(surface.Pixels() == first));
             const int saved = ::SaveDC(surface.dc);
@@ -242,6 +251,32 @@ TEST_CASE("repainting long list titles matches native ellipsis pixels across wid
             CHECK(bool(text == display));
         }
     }
+}
+
+TEST_CASE("retyping with the same row ID and title length cannot carry a cut into a new list identity") {
+    HiddenWindow fixture;
+    MemorySurface surface;
+    const auto show = [&](wchar_t glyph) {
+        fixture.window.SetSearch(L"missing");
+        fixture.loader.text.assign(220, glyph);
+        fixture.loader.listIdentity = std::make_shared<const HistoryListIdentity>();
+        fixture.window.SetSearch(L"same");
+        surface.Print(fixture.list);
+        const auto first = surface.Pixels();
+        // An uncached native item draw must agree even on the first frame after replacement.
+        NMLVCUSTOMDRAW direct{};
+        direct.nmcd.hdr.hwndFrom = fixture.list;
+        direct.nmcd.hdr.code = NM_CUSTOMDRAW;
+        direct.nmcd.dwDrawStage = CDDS_ITEMPREPAINT;
+        direct.nmcd.hdc = surface.dc;
+        REQUIRE(ListView_GetItemRect(fixture.list, 0, &direct.nmcd.rc, LVIR_BOUNDS));
+        REQUIRE(fixture.window.HandleCustomDrawNotification(reinterpret_cast<LPARAM>(&direct)) == CDRF_SKIPDEFAULT);
+        CHECK(bool(surface.Pixels() == first));
+        return first;
+    };
+    const auto wide = show(L'W');
+    CHECK(bool(show(L'i') != wide));
+    CHECK(bool(show(L'W') == wide));
 }
 
 TEST_CASE("native UI windows release owned handles and preserve borrowed platform handles") {

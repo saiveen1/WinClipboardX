@@ -21,6 +21,10 @@ enum class HistorySortMode {
     LastActivity,
 };
 
+// Equal owners identify the same ordered first-page projections, without
+// keeping their contents, search word or database handle alive.
+struct HistoryListIdentity {};
+
 inline const wchar_t* ToStorageValue(const ItemKind kind) {
     return kind == ItemKind::Image ? L"image" : L"text";
 }
