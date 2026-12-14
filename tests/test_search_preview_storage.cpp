@@ -359,8 +359,10 @@ TEST_CASE("packed excerpt reuse keeps the first prefix and one divergent extensi
     };
     check(L"con", 0);
     check(L"connect", 0);
+    CHECK(timing.sparse.sharedFrameRows == 1);
     check(L"con", 1);
     check(L"connection", 1);
+    CHECK(timing.sparse.sharedFrameRows == 0);
     check(L"conalias", 0); // An FTS alias without a rendered hit cannot replace the proof.
     check(L"connect", 1);
     check(L"conn", 0); // Earlier than the cached extension.

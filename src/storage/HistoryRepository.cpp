@@ -177,7 +177,7 @@ bool HistoryRepository::ExcerptHit::Matches(std::wstring_view preview, std::wstr
 
 void HistoryRepository::CachedProjection::RememberExtension(std::wstring_view word, const std::wstring& preview) {
     // A longer word can first appear elsewhere. Keep the shorter proof for backspacing.
-    // The excerpt-only SQL does not identify its source, so exclude both path fallbacks.
+    // Keep the second proof limited to unambiguous body-only rows.
     if (!first.units || word.size() <= first.units || !item.imageRelPath.empty() || !item.thumbRelPath.empty() ||
         !first.Matches(item.searchPreview, word.substr(0, first.units)) ||
         ProjectionUnits(item) + preview.size() > kMaxProjectionUnits) return;
@@ -609,7 +609,12 @@ HistoryQueryPage HistoryRepository::ListPage(
                 id, textPreviewLength, queryPlan.normalizedQuery, storeEncoding, &largeBody);
             const auto prefixEnd = timings_ ? Clock::now() : Clock::time_point{};
             auto* cached = cachedRow(id, largeBody);
-            const bool fromCache = cached != nullptr;
+            const bool knownSide = cached && plainWord && cached->first.units;
+            const bool primary = knownSide && cached->first.Matches(cached->item.searchPreview, needle);
+            const bool reuse = primary || (knownSide && cached->extended.Matches(cached->extendedPreview, needle));
+            // When the first hit moves, read the known side frame through the cancellable
+            // full-row projection rather than materializing its BLOB in the excerpt SQL.
+            const bool fromCache = cached && (!knownSide || reuse);
             HistoryPageTimings::SparseRowTimings* rowTiming = nullptr;
             if (timings_) {
                 const auto now = Clock::now();
@@ -622,8 +627,7 @@ HistoryQueryPage HistoryRepository::ListPage(
                 rowTiming->cacheReset += now - prefixEnd;
                 segment = now;
             }
-            const bool primary = cached && plainWord && cached->first.Matches(cached->item.searchPreview, needle);
-            if (primary || (cached && plainWord && cached->extended.Matches(cached->extendedPreview, needle))) {
+            if (reuse) {
                 page.items.push_back(cached->item);
                 if (!primary) page.items.back().searchPreview = cached->extendedPreview;
                 if (timings_) {
@@ -692,17 +696,18 @@ HistoryQueryPage HistoryRepository::ListPage(
             }
             if (!fromCache) {
                 page.items.push_back(ReadHistoryItem(row));
+                if (knownSide && shared && !shared->window.empty())
+                    cached->RememberExtension(needle, page.items.back().searchPreview);
             } else {
                 page.items.push_back(cached->item);
                 page.items.back().searchPreview = row.ColumnText(0);
-                if (plainWord) cached->RememberExtension(needle, page.items.back().searchPreview);
             }
             if (timings_) {
                 const auto now = Clock::now();
                 rowTiming->materialize += now - segment;
                 segment = now;
             }
-            if (!fromCache) remember(page.items.back(), largeBody, shared && !shared->window.empty());
+            if (!cached) remember(page.items.back(), largeBody, shared && !shared->window.empty());
             row.Reset();
             if (timings_) {
                 const auto now = Clock::now();

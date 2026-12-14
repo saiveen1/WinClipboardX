@@ -325,11 +325,21 @@ TEST_CASE("uncached side frame preview cancels, retries and stays on one WAL sna
 
     // The first visible page uses the same incremental input, but a deep hit
     // must complete instead of being abandoned like a speculative hint.
+    body.replace(30, 5, L"Needy");
     body.replace(70000, 6, L"Needle");
     replace(body);
     writer->Execute("UPDATE history_items SET search_terms='needle' WHERE id=1");
     HistoryPageTimings pageTiming;
     HistoryRepository pages(*reader, &pageTiming);
+    bool moved = false;
+    SUBCASE("no previous projection") {}
+    SUBCASE("new word moves the hit beyond the cached prefix") {
+        moved = true;
+        const auto prefix = pages.ListPage(0, 1, L"need", {}, 512);
+        REQUIRE(prefix.size() == 1);
+        CHECK(prefix.front().searchPreview.find(L"Needy") != std::wstring::npos);
+        CHECK(pageTiming.sparse.sharedFrameRows == 1);
+    }
     REQUIRE(pages.ListPage(0, 0, L"needle", {}, 512).totalCount == 1);
     const auto page = [&] { return pages.ListPage(0, 1, L"needle", {}, 512); };
     checks = 0;
@@ -337,6 +347,13 @@ TEST_CASE("uncached side frame preview cancels, retries and stays on one WAL sna
     CHECK_THROWS_WITH(page(), "History page read cancelled");
     reader->SetCancellationCheck({});
     CHECK(pageTiming.sparse.sharedFrameRows == 0);
+    if (moved) {
+        const auto original = pages.ListPage(0, 1, L"need", {}, 512);
+        REQUIRE(original.size() == 1);
+        CHECK(original.front().searchPreview.find(L"Needy") != std::wstring::npos);
+        CHECK(pageTiming.sparse.reusedFrameExcerpts == 1);
+        REQUIRE(pages.ListPage(0, 0, L"needle", {}, 512).totalCount == 1);
+    }
     checks = 0;
     reader->SetCancellationCheck([&] {
         if (++checks == 4) replace(L"new Needle");
