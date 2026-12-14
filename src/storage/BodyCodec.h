@@ -2,6 +2,7 @@
 
 #include <windows.h>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -11,6 +12,7 @@ struct sqlite3;
 namespace winclipboardx {
 
 class HistoryPrimeHandoff;
+struct DatabaseCancellation;
 
 // Only the two packing-trigger helpers, wc_pack_legacy and wc_utf16_bytes,
 // are schema-callable; all other codec functions are DIRECTONLY.
@@ -27,7 +29,8 @@ class HistoryPrimeHandoff;
 // like substr(text,1,n). Bounded preview output, NOT an integrity shortcut: even
 // for n=0 the entire frame, checksum and UTF-16 stream must validate.
 // Wrong storage classes, missing frames and invalid input are SQL errors.
-void RegisterBodyFunctions(sqlite3* db, HMODULE sqliteModule);
+void RegisterBodyFunctions(sqlite3* db, HMODULE sqliteModule,
+                           std::weak_ptr<const DatabaseCancellation> cancellation = {});
 
 // For incremental input, frame must include the complete header. Each refill
 // returns the next borrowed slice (empty at EOF) and can reuse the previous buffer.

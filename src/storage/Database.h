@@ -24,6 +24,14 @@ struct DatabaseOpenOptions {
     bool ensureSchema = true;
 };
 
+struct DatabaseCancellation {
+    std::function<bool()> check;
+    bool Requested() const noexcept {
+        try { return check && check(); }
+        catch (...) { return true; }
+    }
+};
+
 struct DatabaseChangeToken {
     long long dataVersion = 0;
     long long totalChanges = 0;
@@ -140,7 +148,8 @@ private:
     unsigned long long connectionSerial_ = 0;
     std::wstring location_{};
     bool uriLocation_ = false;
-    std::function<bool()> cancellationCheck_;
+    // Keep the callback slot stable across moves and replacement of the active job.
+    std::shared_ptr<DatabaseCancellation> cancellation_ = std::make_shared<DatabaseCancellation>();
     std::shared_ptr<InspectionFiles> inspection_;
 };
 

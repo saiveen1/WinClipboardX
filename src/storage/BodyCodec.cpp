@@ -1,5 +1,6 @@
 #include "storage/BodyCodec.h"
 #include "core/HistoryPrimeHandoff.h"
+#include "storage/Database.h"
 #include "storage/SearchMatchWindow.h"
 
 #include <algorithm>
@@ -239,8 +240,7 @@ bool Contains(std::wstring_view body, std::wstring_view literal) {
     return false;
 }
 
-bool ContainsFrame(Frame frame, size_t bytes, std::wstring_view word) {
-    if (bytes <= kDirectProjectionBytes) return Contains(Unpack(frame, bytes), word);
+bool ContainsLargeFrame(Frame frame, size_t bytes, std::wstring_view word, const DatabaseCancellation* cancellation) {
     Require(!word.empty() && word.size() <= 64, "Invalid body search literal length");
     // Preserve only starts which could still finish in the next output chunk.
     // LIKE stops at NUL, but checksum and UTF-16 validation must reach EOF.
@@ -252,6 +252,7 @@ bool ContainsFrame(Frame frame, size_t bytes, std::wstring_view word) {
     wchar_t high = 0;
     bool matched = false, stopped = false;
     DecodeChunks(frame, bytes, scratch, chunkBytes, [&](std::wstring_view part) {
+        if (cancellation && cancellation->Requested()) throw std::runtime_error("Body search cancelled");
         ValidateChunk(part, high);
         if (matched || stopped || part.empty()) return true;
         const std::wstring_view block(scratch - carry, carry + part.size());
@@ -271,6 +272,7 @@ bool ContainsFrame(Frame frame, size_t bytes, std::wstring_view word) {
 // Use only symbols from Database's already selected SQLite implementation. No sqlite import library.
 struct sqlite3_context;
 struct sqlite3_value;
+using CancellationSlot = std::weak_ptr<const DatabaseCancellation>;
 using Destroy = void (*)(void*);
 using Scalar = void (*)(sqlite3_context*, int, sqlite3_value**);
 struct SqlApi {
@@ -278,6 +280,7 @@ struct SqlApi {
 #define ENTRY(ret, name, sig) ret (__cdecl *name) sig = Symbol<decltype(name)>(module, "sqlite3_" #name)
     ENTRY(int, create_function_v2, (sqlite3*, const char*, int, int, void*, Scalar, Scalar, void (*)(sqlite3_context*), Destroy));
     ENTRY(int, value_type, (sqlite3_value*));
+    ENTRY(void*, user_data, (sqlite3_context*));
     ENTRY(sqlite3_value*, value_dup, (const sqlite3_value*));
     ENTRY(void, value_free, (sqlite3_value*));
     ENTRY(const unsigned char*, value_text, (sqlite3_value*));
@@ -490,7 +493,14 @@ template<Op op> void Evaluate(sqlite3_context* ctx, int, sqlite3_value** argv) n
         } else if constexpr (op == Op::Contains) {
             const auto word = Text(argv[1]);
             const auto frame = Blob(argv[0]);
-            api.result_int(ctx, ContainsFrame(frame, RawSize(frame), word));
+            const auto bytes = RawSize(frame);
+            if (bytes <= kDirectProjectionBytes) {
+                api.result_int(ctx, Contains(Unpack(frame, bytes), word));
+            } else {
+                // SQLite's VM progress handler cannot run inside this scalar function.
+                const auto check = static_cast<const CancellationSlot*>(api.user_data(ctx))->lock();
+                api.result_int(ctx, ContainsLargeFrame(frame, bytes, word, check.get()));
+            }
         } else {
             Require(api.value_type(argv[1]) == 1, "Body preview length must be INTEGER");
             const auto chars = api.value_int64(argv[1]);
@@ -557,7 +567,7 @@ std::optional<BodyProjection> TryPrimeBodyFrame(std::string_view frame, int char
     return result;
 }
 
-void RegisterBodyFunctions(sqlite3* db, HMODULE sqliteModule) {
+void RegisterBodyFunctions(sqlite3* db, HMODULE sqliteModule, CancellationSlot cancellation) {
     const auto& api = Sql(sqliteModule);
     constexpr int deterministic = 2 | 0x800; // UTF16LE | DETERMINISTIC
     constexpr int directOnly = 0x80000, innocuous = 0x200000;
@@ -568,12 +578,16 @@ void RegisterBodyFunctions(sqlite3* db, HMODULE sqliteModule) {
         {"wc_utf16_bytes", 1, innocuous, Evaluate<Op::Utf16Bytes>},
         {"wc_unpack", 1, directOnly, Evaluate<Op::Unpack>},
         {"wc_match_window", 2, directOnly, Evaluate<Op::MatchWindow>},
-        {"wc_contains", 2, directOnly, Evaluate<Op::Contains>},
         {"wc_prefix", 2, directOnly, Evaluate<Op::Prefix>}
     };
     for (const auto& fn : functions) {
         Require(api.create_function_v2(db, fn.name, fn.argc, deterministic | fn.access, nullptr, fn.callback,
                                        nullptr, nullptr, nullptr) == 0, "Could not register body codec functions");
     }
+    // A deferred inspection close can leave statements alive after their owner.
+    // SQLite owns only a weak reference, including on registration failure.
+    Require(api.create_function_v2(db, "wc_contains", 2, deterministic | directOnly,
+        new CancellationSlot(std::move(cancellation)), Evaluate<Op::Contains>, nullptr, nullptr,
+        [](void* slot) { delete static_cast<CancellationSlot*>(slot); }) == 0, "Could not register body search");
 }
 } // namespace winclipboardx

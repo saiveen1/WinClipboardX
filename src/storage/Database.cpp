@@ -331,9 +331,9 @@ const Api& GetApi() {
 
 // Used for every SQLite handle, including the raw backup destination and WAL inspection probe.
 // Foreign-key enforcement is per connection; setting it inside a transaction is a silent no-op.
-void InitializeStorage(sqlite3* db, bool writable) {
+void InitializeStorage(sqlite3* db, bool writable, std::weak_ptr<const DatabaseCancellation> cancellation = {}) {
     const auto& api = GetApi();
-    RegisterBodyFunctions(db, api.module);
+    RegisterBodyFunctions(db, api.module, std::move(cancellation));
     RegisterBodyScreen(db, api.module);
     if (!writable) return;
     if (!api.get_autocommit(db) || api.exec(db, "PRAGMA foreign_keys=ON", nullptr, nullptr, nullptr) != kSqliteOk)
@@ -470,8 +470,9 @@ Database::~Database() { Close(); }
 
 void Database::Close() noexcept {
     if (handle_ != nullptr) {
+        GetApi().progress_handler(handle_, 0, nullptr, nullptr);
+        cancellation_.reset();
         if (inspection_) {
-            GetApi().progress_handler(handle_, 0, nullptr, nullptr);
             inspection_->closeDeferred(handle_);
         } else {
             GetApi().close(handle_);
@@ -486,12 +487,8 @@ Database::Database(Database&& other) noexcept
       connectionSerial_(std::exchange(other.connectionSerial_, 0)),
       location_(std::move(other.location_)),
       uriLocation_(std::exchange(other.uriLocation_, false)),
-      cancellationCheck_(std::move(other.cancellationCheck_)),
-      inspection_(std::move(other.inspection_)) {
-    if (handle_ != nullptr && cancellationCheck_) {
-        GetApi().progress_handler(handle_, 1000, CheckCancellation, this);
-    }
-}
+      cancellation_(std::move(other.cancellation_)),
+      inspection_(std::move(other.inspection_)) {}
 
 Database& Database::operator=(Database&& other) noexcept {
     if (this != &other) {
@@ -500,11 +497,8 @@ Database& Database::operator=(Database&& other) noexcept {
         connectionSerial_ = std::exchange(other.connectionSerial_, 0);
         location_ = std::move(other.location_);
         uriLocation_ = std::exchange(other.uriLocation_, false);
-        cancellationCheck_ = std::move(other.cancellationCheck_);
+        cancellation_ = std::move(other.cancellation_);
         inspection_ = std::move(other.inspection_);
-        if (handle_ != nullptr && cancellationCheck_) {
-            GetApi().progress_handler(handle_, 1000, CheckCancellation, this);
-        }
     }
     return *this;
 }
@@ -528,7 +522,7 @@ std::unique_ptr<Database> Database::OpenAndInitialize(
         throw inspecting ? std::runtime_error(failureContext) : MakeError(handle, failureContext);
     }
     try {
-        InitializeStorage(handle, options.mode != DatabaseOpenMode::ReadOnly);
+        InitializeStorage(handle, options.mode != DatabaseOpenMode::ReadOnly, db->cancellation_);
         constexpr int kUtf8DeterministicDirectOnly = 1 | 0x800 | 0x80000;
         constexpr int kUtf16LeDeterministicDirectOnly = 2 | 0x800 | 0x80000;
         if (GetApi().create_function_v2(handle, "wcx_folded_instr", 2, kUtf8DeterministicDirectOnly,
@@ -665,23 +659,18 @@ bool Database::IsAutocommit() const {
 }
 
 void Database::SetCancellationCheck(std::function<bool()> check) {
-    cancellationCheck_ = std::move(check);
-    GetApi().progress_handler(
-        handle_, cancellationCheck_ ? 1000 : 0,
-        cancellationCheck_ ? CheckCancellation : nullptr, this);
+    cancellation_->check = std::move(check);
+    const bool enabled = static_cast<bool>(cancellation_->check);
+    GetApi().progress_handler(handle_, enabled ? 1000 : 0, enabled ? CheckCancellation : nullptr,
+                              cancellation_.get());
 }
 
 int Database::CheckCancellation(void* context) noexcept {
-    const auto* db = static_cast<const Database*>(context);
-    return db->IsCancellationRequested() ? 1 : 0;
+    return static_cast<const DatabaseCancellation*>(context)->Requested();
 }
 
 bool Database::IsCancellationRequested() const noexcept {
-    try {
-        return cancellationCheck_ && cancellationCheck_();
-    } catch (...) {
-        return true;
-    }
+    return cancellation_ && cancellation_->Requested();
 }
 
 void Database::BackupToFile(const std::wstring& path) const {

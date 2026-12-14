@@ -48,6 +48,24 @@ TEST_CASE("inspection reads a closed WAL database without creating sidecars") {
     CHECK_FALSE(HasSidecar(path));
 }
 
+TEST_CASE("inspection statements cannot retain a finished job through a deferred close") {
+    const auto path = TestPath(L"inspection-deferred.db");
+    CreateWalStore(path).reset();
+    auto db = Database::OpenForInspection(path);
+    auto statement = db->Prepare(L"SELECT wc_contains(wc_pack('needle'||hex(zeroblob(600000))),'needle')");
+    const std::weak_ptr<int> job = [&] {
+        auto token = std::make_shared<int>(0);
+        db->SetCancellationCheck([token] { return true; });
+        return std::weak_ptr<int>(token);
+    }();
+    REQUIRE_FALSE(job.expired());
+    db.reset();
+    CHECK(job.expired());
+    REQUIRE(statement.Step());
+    CHECK(statement.ColumnInt(0) == 1);
+    CHECK_FALSE(HasSidecar(path));
+}
+
 TEST_CASE("inspection does not create missing databases or repair a pending journal or WAL") {
     const auto path = TestPath(L"inspection-missing.db");
     CHECK_THROWS_WITH(Database::OpenForInspection(path), "Could not pin the SQLite database for inspection");

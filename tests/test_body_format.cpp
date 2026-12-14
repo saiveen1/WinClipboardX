@@ -169,6 +169,37 @@ TEST_CASE("body format: large packed predicates span output chunks and still val
     rejects(checkedFrame(body));
 }
 
+TEST_CASE("body format: large SQL predicates observe the active job across moves and retries") {
+    auto owner = Database::OpenInMemory();
+    owner->Execute("CREATE TABLE packed AS SELECT wc_pack('needle'||hex(zeroblob(600000))) AS frame");
+    const auto sql = L"SELECT wc_contains(frame,'needle') FROM packed";
+    int checks = 0;
+    owner->SetCancellationCheck([&] { return ++checks == 4; });
+    Database moved(std::move(*owner));
+    auto target = Database::OpenInMemory();
+    *target = std::move(moved);
+    auto clone = target->Clone();
+    CHECK(scalar(*clone, sql) == 1);
+    CHECK(checks == 0);
+    const auto run = [&] {
+        auto statement = target->Prepare(sql);
+        if (!statement.Step()) throw std::runtime_error("Missing predicate result");
+        return statement.ColumnInt(0);
+    };
+    // This one-row statement is too short to rely on the VM's 1000-step poll.
+    CHECK_THROWS_WITH(run(), "Failed to step SQLite statement: Body search cancelled");
+    CHECK(checks == 4); // The first chunk matched; tail validation must remain interruptible.
+    target->SetCancellationCheck([]() -> bool { throw std::runtime_error("callback detail"); });
+    CHECK_THROWS_WITH(run(), "Failed to step SQLite statement: Body search cancelled");
+    target->SetCancellationCheck([&] { ++checks; return false; });
+    CHECK(run() == 1);
+    CHECK(checks > 4);
+    const int previous = checks;
+    target->SetCancellationCheck({});
+    CHECK(run() == 1);
+    CHECK(checks == previous);
+}
+
 TEST_CASE("body format: large projections preserve deep hits and validate beyond early ones") {
     constexpr size_t boundary = 65536, threshold = 1024 * 1024;
     auto db = Database::OpenInMemory();
