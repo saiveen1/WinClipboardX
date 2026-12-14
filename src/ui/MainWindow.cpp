@@ -969,8 +969,13 @@ void ApplyListControlUpdate(const MainWindowListControlUpdate& request) {
     // to the old width and introduces a spurious horizontal scrollbar.
     ::GetClientRect(request.control, &clientRect);
     const auto fittedWidth = std::max<int>(0, static_cast<int>(clientRect.right - clientRect.left) - 8);
-    if (!request.content.columns.empty() && ListView_GetColumnWidth(request.control, 0) != fittedWidth) {
-        ListView_SetColumnWidth(request.control, 0, fittedWidth);
+    if (!request.content.columns.empty()) {
+        const int width = ListView_GetColumnWidth(request.control, 0);
+        // An empty virtual list draws its status across the client, not the column.
+        // Don't expand into the scrollbar's space just to shrink again on arrival.
+        if (width > fittedWidth || (width < fittedWidth && (!ownerData || rowCount > 0))) {
+            ListView_SetColumnWidth(request.control, 0, fittedWidth);
+        }
     }
     ::RedrawWindow(request.control, nullptr, nullptr, RDW_INVALIDATE | RDW_NOERASE);
 }

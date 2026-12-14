@@ -14,8 +14,8 @@ public:
     HistoryPageResult LoadHistoryPage(const ClipboardPageRequest& request) const override {
         HistoryPageResult page;
         page.request = request;
-        if (!request.query.empty()) return page;
-        page.totalCount = 17000;
+        if (!request.query.empty() && request.query != L"short") return page;
+        page.totalCount = request.query.empty() ? 17000 : 2;
         for (int index = request.offset; index < std::min(page.totalCount, request.offset + request.limit); ++index) {
             HistoryItem item;
             item.id = index + 1;
@@ -194,6 +194,42 @@ TEST_CASE("empty search then clear restores complete first row and separated sea
     fixture.CheckControlsSeparated();
     fixture.window.SetSearch(L"");
     fixture.CheckCompleteFirstRow("search cleared");
+}
+
+TEST_CASE("empty virtual results keep the last column width until populated or resized") {
+    GeometryWindow fixture;
+    fixture.Pump();
+    const auto width = [&] { return ListView_GetColumnWidth(fixture.list, 0); };
+    const auto fitted = [&] {
+        RECT client{};
+        REQUIRE(::GetClientRect(fixture.list, &client));
+        return static_cast<int>(client.right - client.left) - 8;
+    };
+    const auto populated = width();
+    REQUIRE(populated > 0);
+    REQUIRE(populated == fitted());
+    fixture.window.SetSearch(L"missing");
+    fixture.Pump();
+    REQUIRE(fixture.model.RowCount() == 0);
+    CHECK(ListView_GetItemCount(fixture.list) == 0);
+    CHECK(width() == populated);
+    CHECK(width() <= fitted());
+    fixture.CheckFittedControls();
+    fixture.window.SetSearch(L"short");
+    fixture.CheckCompleteFirstRow("two results after empty");
+    REQUIRE(fixture.model.RowCount() == 2);
+    CHECK(width() == fitted());
+    fixture.window.SetSearch(L"missing");
+    fixture.Pump();
+    REQUIRE(::SetWindowPos(fixture.window.Handle(), nullptr, 0, 0, 360, 540,
+        SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE));
+    fixture.Pump();
+    CHECK(width() == fitted());
+    fixture.CheckFittedControls();
+    fixture.window.SetSearch(L"");
+    fixture.CheckCompleteFirstRow("full results after empty resize");
+    CHECK(width() == fitted());
+    fixture.CheckFittedControls();
 }
 
 TEST_CASE("favorite compact and detailed metrics keep the first card completely visible") {
