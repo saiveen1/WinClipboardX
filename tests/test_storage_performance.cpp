@@ -777,6 +777,64 @@ TEST_CASE("history suffix edits reuse the complete saved prefix without losing o
     edit(L"none", Path::ExactCache);
 }
 
+TEST_CASE("clearing a typed suffix retains its IDs only for the matching search snapshot") {
+    using namespace winclipboardx;
+    using Path = HistoryPageTimings::CountPath;
+    auto db = Database::OpenInMemory();
+    db->Execute("INSERT INTO history_items(id,item_kind,text_content,search_terms,image_rel_path,dedup_key,order_rank,created_at,updated_at) VALUES"
+        "(1,'text','xxNested','',NULL,'a',1,1,1),"
+        "(2,'text','alias','nested',NULL,'b',2,2,2),"
+        "(3,'image',NULL,'','nested.png','c',3,3,3),"
+        "(4,'text','nest','',NULL,'d',4,4,4),"
+        "(5,'text','other','',NULL,'e',5,5,5)");
+    HistoryPageTimings t;
+    HistoryRepository h(*db, &t);
+    const auto check = [&](const std::wstring& word, Path path, int offset = 0, std::optional<ItemKind> filter = {}) {
+        const auto ids = OriginalHistorySearch(*db, word, filter);
+        const auto page = h.ListPage(offset, 2, word, filter, 512);
+        CHECK(t.countPath == path);
+        REQUIRE(page.totalCount == static_cast<int>(ids.size()));
+        REQUIRE(page.size() == static_cast<size_t>(std::clamp(page.totalCount - offset, 0, 2)));
+        for (size_t i = 0; i < page.size(); ++i) CHECK(page[i].id == ids[offset + i]);
+    };
+    const auto hint = [&] { return h.ListPage(0, 0, L"nest", {}, 512, HistorySortMode::ListOrder, 50).totalCount; };
+    REQUIRE(hint() == 4);
+    check(L"nested", Path::Narrow);
+    check(L"", Path::Full);
+    check(L"", Path::ExactCache, 2);
+    SUBCASE("cleared pages never use the matched IDs and retyping keeps both sets") {
+        check(L"", Path::ExactCache, 4);
+        CHECK(hint() == 4);
+        CHECK(t.countPath == Path::ExactCache);
+        check(L"NeStEd", Path::ExactCache, 1);
+        check(L"nesting", Path::Narrow);
+        CHECK(t.candidateCount == 4);
+        check(L"", Path::Full);
+        check(L"nesting", Path::ExactCache); // An empty suffix result, not the five unfiltered rows.
+        check(L"nested", Path::Narrow);
+    }
+    SUBCASE("filter changes cannot read the unfiltered total or the other suffix") {
+        check(L"", Path::Full, 0, ItemKind::Image);
+        check(L"nested", Path::Full, 0, ItemKind::Text);
+        check(L"nested", Path::Narrow);
+    }
+    SUBCASE("a changed snapshot invalidates both totals and the candidate IDs") {
+        auto writer = db->Clone();
+        writer->Execute("DELETE FROM history_items WHERE id=3");
+        check(L"", Path::Full);
+        check(L"nested", Path::Full);
+        REQUIRE(hint() == 3);
+        check(L"nested", Path::Narrow);
+        check(L"", Path::Full);
+        db->Execute("BEGIN; DELETE FROM history_items WHERE id=1");
+        check(L"", Path::Full);
+        check(L"nested", Path::Full);
+        db->Execute("ROLLBACK");
+        check(L"nested", Path::Full);
+        check(L"", Path::Full);
+    }
+}
+
 TEST_CASE("identical in-flight counts yield to the page before starting a speculative frame") {
     using namespace winclipboardx;
     auto db = Database::OpenInMemory();

@@ -397,10 +397,17 @@ HistoryQueryPage HistoryRepository::ListPage(
         ? &*countCache_ : nullptr;
     const CountCache* result = current && current->query == needle ? current : nullptr;
     if (!result && saved && saved->query == needle) result = saved;
+    // Clearing a typed suffix needs only a total, never the suffix IDs. Keep
+    // both complete sets for retyping, with the total tied to the same token.
+    const bool clearSuffix = needle.empty() && saved && current && saved->query.size() == 4 &&
+        current->query.size() <= 64 && IsAsciiWordExtension(saved->query, current->query);
     HistoryQueryPage page;
     bool useCjkCandidates = false;
     std::vector<long long> collectedIds;
-    if (result) {
+    if (clearSuffix && current->unfilteredTotal) {
+        if (timings_) timings_->countPath = HistoryPageTimings::CountPath::ExactCache;
+        page.totalCount = *current->unfilteredTotal;
+    } else if (result) {
         if (timings_) timings_->countPath = HistoryPageTimings::CountPath::ExactCache;
         page.totalCount = result->totalCount;
         useCjkCandidates = result->useCjkCandidates;
@@ -466,7 +473,9 @@ HistoryQueryPage HistoryRepository::ListPage(
             }
         }
         if (timings_) timings_->asciiBodyPrefilter = asciiBodyPrefilter;
-        if (canCache) {
+        if (clearSuffix) {
+            countCache_->unfilteredTotal = page.totalCount;
+        } else if (canCache) {
             // After a medium prefix settles, a pasted or queued suffix can skip
             // priming. Keep both sets without displacing a hint or adding a slot.
             const bool keepParent = !sparseCount_ && candidates && candidates->totalCount > kSparsePageIdLimit &&

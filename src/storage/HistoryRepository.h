@@ -107,6 +107,7 @@ private:
         int totalCount = 0;
         bool useCjkCandidates = false;
         std::vector<long long> matchedIds;
+        std::optional<int> unfilteredTotal = std::nullopt;
     };
 
     struct PreviewRef {

@@ -228,13 +228,22 @@ void CheckDatabase(const std::filesystem::path& path) {
               << " reused_primed_excerpt=" << primeTimings.sparse.reusedFrameExcerpts << '\n';
     if (version >= 6 && hint.totalCount <= 512) {
         // Simulate clearing and retyping. Verify the restored IDs against the same independent SQL.
-        Require(primed.ListPage(0, 0, L"", {}, 512).totalCount == count);
+        ids.Reset();
+        for (int offset : {0, limit}) {
+            const auto cleared = primed.ListPage(offset, limit, L"", {}, 512);
+            checkPage(cleared, count, offset);
+            for (const auto& row : cleared) Require(ids.Step() && ids.ColumnInt64(0) == row.id);
+            if (offset) Require(primeTimings.countPath == HistoryPageTimings::CountPath::ExactCache);
+        }
+        Require(!ids.Step());
         const auto repeated = primed.ListPage(0, 0, L"conn", {}, 512, HistorySortMode::ListOrder, freshLimit);
         Require(repeated.empty() && repeated.totalCount == hint.totalCount &&
                 primeTimings.countPath == HistoryPageTimings::CountPath::ExactCache);
         Require(checkHistorySearch(primed, L"conn", limit) == hint.totalCount);
         Require(primeTimings.countPath == HistoryPageTimings::CountPath::ExactCache);
         Require(checkHistorySearch(primed, L"connect", freshLimit) == matchCount);
+        Require(primeTimings.countPath == HistoryPageTimings::CountPath::ExactCache);
+        std::cerr << "[real/read-only] retyped_suffix_count_hit=1\n";
         // A backspace does not trigger a new hint. Check both a shorter extension
         // and the saved prefix against the independent original rows.
         Require(checkHistorySearch(primed, L"connec", limit) == expected[5].count);
