@@ -44,7 +44,7 @@ size_t Checked(size_t result) {
 struct Frame {
     const unsigned char* p;
     size_t n;
-    const BodyFrameRefill* refill = nullptr; // Only for the cancellable projection stream.
+    const BodyFrameRefill* refill = nullptr; // Only for cancellable streaming reads.
 };
 size_t RawSize(Frame frame) {
     Require(frame.p && frame.n >= 6 && frame.n <= kMaxBytes && !std::memcmp(frame.p, "\x28\xb5\x2f\xfd", 4) &&
@@ -434,12 +434,13 @@ template<Op op> void Evaluate(sqlite3_context* ctx, int, sqlite3_value** argv) n
 }
 } // namespace
 
-std::wstring DecodeBodyPreview(std::string_view frame, const std::function<bool()>& cancelled) {
+std::wstring DecodeBodyPreview(std::string_view frame, const std::function<bool()>& cancelled,
+                               const BodyFrameRefill& refill) {
     const auto check = [&] {
         if (cancelled && cancelled()) throw std::runtime_error("History preview read cancelled");
     };
     check();
-    const Frame packed{reinterpret_cast<const unsigned char*>(frame.data()), frame.size()};
+    const Frame packed{reinterpret_cast<const unsigned char*>(frame.data()), frame.size(), refill ? &refill : nullptr};
     const auto bytes = RawSize(packed);
     constexpr size_t chunkBytes = 128 * 1024;
     std::unique_ptr<wchar_t[]> chunk(new wchar_t[chunkBytes / sizeof(wchar_t)]);

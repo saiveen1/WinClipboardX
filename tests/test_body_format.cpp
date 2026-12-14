@@ -228,8 +228,22 @@ TEST_CASE("body format: incremental prime reads only needed slices and accepts e
     auto corrupt = frame;
     corrupt.back() ^= 1;
     CHECK_THROWS_AS(prime(corrupt, capacity), std::runtime_error);
+    const auto preview = [&](std::string_view data, size_t cut) {
+        const auto first = data.substr(0, cut);
+        data.remove_prefix(first.size());
+        return DecodeBodyPreview(first, {}, [&] {
+            const auto part = data.substr(0, 8191);
+            data.remove_prefix(part.size());
+            return part;
+        });
+    };
+    CHECK(bool(preview(frame, 18) == body));
+    CHECK_THROWS_AS(preview(corrupt, capacity), std::runtime_error);
+    CHECK_THROWS_AS(preview(frame + frame, frame.size()), std::runtime_error);
+    CHECK_THROWS_AS(preview(std::string_view(frame).substr(0, frame.size() - 2), 18), std::runtime_error);
     body.back() = 0xd800;
     CHECK_THROWS_AS(prime(checkedFrame(body), capacity), std::runtime_error);
+    CHECK_THROWS_AS(preview(checkedFrame(body), capacity), std::runtime_error);
 }
 
 TEST_CASE("body format: migrate v5, compare ordered queries, restore complete history and favorite independently") {

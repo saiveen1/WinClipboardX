@@ -233,15 +233,13 @@ std::shared_ptr<const std::wstring> HistoryRepository::LoadSharedPreviewText(con
     }
     auto text = raw ? db_.TryReadLargeHistoryText(id, timings ? &loadStart : nullptr) : std::optional<std::wstring>{};
     if (sideFrame) {
-        // Keep the statement alive while the decoder borrows the compressed BLOB.
-        // Avoid copying the full decoded value through a transient SQLite result.
+        // Check for a superseding selection between input slices as well as output chunks.
         if (db_.IsCancellationRequested()) throw std::runtime_error("History preview read cancelled");
-        auto side = db_.Prepare(kSideFrameSql);
-        side.Bind(1, id);
-        if (!side.Step()) throw std::runtime_error("Missing history preview frame");
-        const auto frame = side.ColumnBlob(0);
+        auto frame = db_.OpenHistoryFrame(id);
+        if (!frame) throw std::runtime_error("Missing history preview frame");
         if (timings) loadStart = Clock::now();
-        text = DecodeBodyPreview(frame, [&] { return db_.IsCancellationRequested(); });
+        text = DecodeBodyPreview(frame->Next(), [&] { return db_.IsCancellationRequested(); },
+                                 [&] { return frame->Next(); });
         if (timings) *timings = {HistoryPreviewReadTimings::Path::SideFrame, loadStart - began, Clock::now() - loadStart};
     } else if (text) {
         if (timings) *timings = {HistoryPreviewReadTimings::Path::IncrementalUtf16le, loadStart - began, Clock::now() - loadStart};
@@ -496,7 +494,10 @@ HistoryQueryPage HistoryRepository::ListPage(
         if (!candidate.Step()) return page;
         const auto id = candidate.ColumnInt64(0);
         if (cachedRow(id, false) || db_.IsCancellationRequested()) return page;
-        const auto projection = db_.TryPrimeHistoryFrame(id, textPreviewLength, needle, handoff);
+        auto frame = db_.OpenHistoryFrame(id);
+        if (!frame || frame->Size() > kMaxPrimeFrameBytes || db_.IsCancellationRequested()) return page;
+        const auto projection = TryPrimeBodyFrame(frame->Next(), textPreviewLength, needle,
+            [&] { return db_.IsCancellationRequested(); }, handoff, [&] { return frame->Next(); });
         if (!projection) return page;
         auto row = PrepareProjectedRow(db_, needle);
         row.Bind(1, needle);

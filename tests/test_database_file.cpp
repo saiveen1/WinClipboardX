@@ -256,6 +256,12 @@ TEST_CASE("uncached side frame preview cancels, retries and stays on one WAL sna
     auto writer = Database::OpenFile(path);
     writer->Execute("PRAGMA journal_mode=WAL");
     std::wstring body(400000, L'x');
+    // Fill several input slices as well as several decoded chunks.
+    unsigned state = 123;
+    for (auto& c : body) {
+        state = state * 1664525u + 1013904223u;
+        c = static_cast<wchar_t>(0x400 + (state >> 20));
+    }
     body.front() = 0xfeff;
     body.replace(65535, 2, L"\U0001f600"); // Surrogate pair split across two decoder outputs.
     body[131071] = L'\0';
@@ -269,6 +275,19 @@ TEST_CASE("uncached side frame preview cancels, retries and stays on one WAL sna
                     "VALUES(1,'text','start','fixture',1,1,1)");
     replace(body);
     auto reader = Database::OpenFile(path, {DatabaseOpenMode::ReadOnly, false});
+    {
+        auto frame = reader->OpenHistoryFrame(1);
+        REQUIRE(frame);
+        REQUIRE(frame->Size() > 2 * 256 * 1024);
+        size_t received = 0;
+        while (const auto length = frame->Next().size()) {
+            REQUIRE(length <= 256 * 1024);
+            received += length;
+            REQUIRE(received <= static_cast<size_t>(frame->Size()));
+        }
+        CHECK(received == static_cast<size_t>(frame->Size()));
+        CHECK(frame->Next().empty());
+    }
     HistoryRepository repository(*reader);
     HistoryPreviewReadTimings timings;
     int checks = 0;
@@ -298,6 +317,7 @@ TEST_CASE("uncached side frame preview cancels, retries and stays on one WAL sna
     CHECK(repository.LoadSharedPreviewText(1, &timings) == current);
     CHECK(timings.path == Path::Reused);
     replace(std::wstring(2048, L'y'));
+    CHECK_FALSE(reader->OpenHistoryFrame(1));
     const auto small = repository.LoadSharedPreviewText(1, &timings);
     REQUIRE(small);
     CHECK(timings.path == Path::Column);

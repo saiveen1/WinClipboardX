@@ -29,9 +29,14 @@ class HistoryPrimeHandoff;
 // Wrong storage classes, missing frames and invalid input are SQL errors.
 void RegisterBodyFunctions(sqlite3* db, HMODULE sqliteModule);
 
+// For incremental input, frame must include the complete header. Each refill
+// returns the next borrowed slice (empty at EOF) and can reuse the previous buffer.
+using BodyFrameRefill = std::function<std::string_view()>;
+
 // Decode a complete preview directly into its owner, validating every chunk.
 // Cancellation or a malformed frame throws; no partial text is returned.
-std::wstring DecodeBodyPreview(std::string_view frame, const std::function<bool()>& cancelled);
+std::wstring DecodeBodyPreview(std::string_view frame, const std::function<bool()>& cancelled,
+                               const BodyFrameRefill& refill = {});
 
 // Both fields come from one fully validated frame. An empty window means no literal hit.
 struct BodyProjection {
@@ -41,9 +46,6 @@ struct BodyProjection {
 BodyProjection ProjectBodyFrame(std::string_view frame, int chars, std::wstring_view literal);
 inline constexpr int kMaxPrimeFrameBytes = 12 * 1024 * 1024;
 // Optional work only: abandon deep hits or obsolete requests without returning partial data.
-// For incremental input, frame must include the complete header. Each refill
-// returns the next borrowed slice (empty at EOF) and can reuse the previous buffer.
-using BodyFrameRefill = std::function<std::string_view()>;
 std::optional<BodyProjection> TryPrimeBodyFrame(std::string_view frame, int chars, std::wstring_view literal,
                                                const std::function<bool()>& cancelled,
                                                HistoryPrimeHandoff* handoff = nullptr,

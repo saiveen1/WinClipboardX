@@ -8,12 +8,10 @@
 #include <string_view>
 
 struct sqlite3;
+struct sqlite3_blob;
 struct sqlite3_stmt;
 
 namespace winclipboardx {
-
-struct BodyProjection;
-class HistoryPrimeHandoff;
 
 enum class DatabaseOpenMode {
     ReadWriteCreate,
@@ -40,6 +38,22 @@ class Database {
     struct InspectionFiles;
 
 public:
+    class HistoryFrame {
+    public:
+        HistoryFrame(HistoryFrame&&) noexcept = default;
+        HistoryFrame& operator=(HistoryFrame&&) = delete;
+        int Size() const noexcept { return bytes_; }
+        std::string_view Next(); // Borrowed until the next read or destruction, empty at EOF.
+
+    private:
+        friend class Database;
+        HistoryFrame(const Database& db, sqlite3_blob* blob);
+        std::shared_ptr<InspectionFiles> inspection_; // Release only after closing the BLOB.
+        std::unique_ptr<sqlite3_blob, int (*)(sqlite3_blob*)> blob_;
+        std::unique_ptr<char[]> buffer_;
+        int bytes_ = 0, offset_ = 0;
+    };
+
     class Statement {
     public:
         Statement(Statement&& other) noexcept;
@@ -97,8 +111,7 @@ public:
     std::optional<int> HistoryTextByteCount(long long id) const; // Read the storage size without materializing the field.
     // The caller pins the read snapshot. Nullopt means use native SQLite column decoding instead.
     std::optional<std::wstring> TryReadLargeHistoryText(long long id, std::chrono::steady_clock::time_point* loadStart) const;
-    std::optional<BodyProjection> TryPrimeHistoryFrame(long long id, int chars, std::wstring_view literal,
-                                                       HistoryPrimeHandoff* handoff) const;
+    std::optional<HistoryFrame> OpenHistoryFrame(long long id) const;
     std::wstring TryHistoryProjectionPrefix(long long id, int chars, const std::wstring& query,
                                             const std::wstring& encoding, bool* largeBody = nullptr) const;
     void Execute(const char* sql) const;
