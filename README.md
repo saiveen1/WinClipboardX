@@ -42,7 +42,7 @@ While you type, the worker can prepare one large excerpt. If the next search sti
 
 **Clearing and retyping a search:** The worker now remembers one complete set of up to 512 matching IDs for a four-character prefix while the database snapshot is unchanged. In a separate four-pair comparison against `bd040dc`, all 24 repeat searches reused that count. Median background work after opening the snapshot fell from **80.67 to 1.16 ms**. Most of this work overlaps typing: repeat first-page median fell from **95.26 to 85.75 ms**, while P95 across all searches rose slightly (114.90 to 116.73 ms).
 
-**Extending a settled search:** The first match for a longer word can be farther down the same clip. History can now reuse both excerpts without caching the full text. In four alternating pairs against `c8782a0`, the `QueuedSearch` check waited for `con` to settle, then sent `nect` together. Across 24 repeats per build, median time from the last key to first paint fell from **108.77 to 45.02 ms** (P95: 183.24 to 50.81 ms). The first extension in each window still had to find the new match and was not faster (median 116.49 vs. 120.73 ms).
+**Extending a settled search:** A longer word can first match farther down the same clip. While checking a large entry, History can save one alternate excerpt from text it already decoded. In four alternating pairs against `345fdc6`, `QueuedSearch` waited for `con` to settle, then sent `nect` together. The first extension in each window reused one additional excerpt. Median time from the last key to first paint fell from **141.14 to 55.12 ms**. Across all 28 searches per build, P95 fell from **167.65 to 71.15 ms**. Other words may need a new read.
 
 ## Build from source
 

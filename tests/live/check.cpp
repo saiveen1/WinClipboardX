@@ -267,8 +267,16 @@ void CheckDatabase(const std::filesystem::path& path) {
     if (version >= 6 && settledPrefixCount <= 2048 && matchCount > 0 && matchCount <= kLastPageCheckLimit) {
         if (settledPrefixCount > freshLimit)
             Require(medium.ListPage(freshLimit, freshLimit, L"con", {}, 512).totalCount == settledPrefixCount);
-        Require(medium.ListPage(0, freshLimit, L"connect", {}, 512).totalCount == matchCount);
+        const auto firstSuffix = medium.ListPage(0, freshLimit, L"connect", {}, 512);
+        Require(firstSuffix.totalCount == matchCount);
+        std::cerr << "[real/read-only] first_suffix_reused_excerpts=" << mediumTimings.sparse.reusedFrameExcerpts << '\n';
         repeatedSuffix = medium.ListPage(0, freshLimit, L"connect", {}, 512);
+        Require(firstSuffix.size() == repeatedSuffix->size());
+        for (size_t i = 0; i < firstSuffix.size(); ++i) {
+            const auto& repeated = (*repeatedSuffix)[i];
+            Require(firstSuffix[i].id == repeated.id && firstSuffix[i].textContent == repeated.textContent &&
+                    firstSuffix[i].searchPreview == repeated.searchPreview);
+        }
         std::cerr << "[real/read-only] repeated_suffix_reused_excerpts=" << mediumTimings.sparse.reusedFrameExcerpts << '\n';
     }
     Require(checkHistorySearch(narrowed, L"connect", freshLimit, repeatedSuffix ? &*repeatedSuffix : nullptr) == matchCount);

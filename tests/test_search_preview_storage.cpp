@@ -393,6 +393,45 @@ TEST_CASE("packed excerpt reuse keeps the first prefix and one divergent extensi
     check(L"connect", 0);
 }
 
+TEST_CASE("medium history projections reuse only the first proved alternate continuation") {
+    auto db = Database::OpenInMemory();
+    db->Execute("WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<512) "
+        "INSERT INTO history_items(item_kind,text_content,dedup_key,search_terms,order_rank,created_at,updated_at) "
+        "SELECT 'text','short cat','key','cat',x,x,x FROM n");
+    std::wstring body = L"Cater cat- CATeR " + std::wstring(12000, L'界') + L"🍬 CaTcher" +
+        std::wstring(300, L' ') + L"catwalk" + std::wstring(1024 * 1024, L'.');
+    bool reusable = false, overBudget = false;
+    SUBCASE("first alternate reaches a longer word") { reusable = true; }
+    SUBCASE("the same continuation has an earlier different hit") { body.insert(500, L"catcall"); }
+    SUBCASE("the alternate exceeds the existing row budget") { overBudget = true; }
+    auto insert = db->Prepare(L"INSERT INTO history_items(item_kind,text_content,dedup_key,search_terms,"
+        L"order_rank,created_at,updated_at) VALUES('text',?,'key','cater catcher catwalk',1000,1,1)");
+    insert.Bind(1, body);
+    insert.Execute();
+    if (overBudget)
+        db->Execute("UPDATE history_items SET source_app=hex(zeroblob(3650)) WHERE order_rank=1000");
+    HistoryPageTimings timing;
+    HistoryRepository history(*db, &timing);
+    const auto check = [&](const std::wstring& word, int total, bool hit) {
+        const auto page = history.ListPage(0, 1, word, {}, 512);
+        REQUIRE(page.size() == 1);
+        CHECK(page.totalCount == total);
+        CHECK(timing.sparse.reusedFrameExcerpts == static_cast<size_t>(hit));
+        CHECK(timing.sparse.sharedFrameRows == static_cast<size_t>(!hit));
+        auto sql = db->Prepare(L"SELECT " + test::ReferenceSearchPreviewSql({L"?2"}));
+        sql.Bind(1, word);
+        sql.Bind(2, body);
+        REQUIRE(sql.Step());
+        CHECK(bool(page[0].searchPreview == sql.ColumnText(0)));
+    };
+    check(L"cat", 513, false);
+    REQUIRE(timing.sparse.filteredOrder);
+    check(L"catch", 1, reusable);
+    check(L"cater", 1, true);
+    check(L"catwalk", 1, false);
+    check(L"cat", 513, true);
+}
+
 TEST_CASE("history projections preserve every field and stable order across search paths and writes") {
     PreviewRepositoryFixture fixture;
     auto& db = *fixture.database;

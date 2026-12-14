@@ -183,6 +183,31 @@ TEST_CASE("body format: large projections preserve deep hits and validate beyond
     check(body, L"needle", true);
 }
 
+TEST_CASE("body format: an alternate continuation requires a complete checked first block window") {
+    std::wstring body(1024 * 1024 + 1, L'.');
+    body.replace(0, 6, L"aaaaBb"); // The alternate starts inside the first occurrence.
+    body.replace(1024, 5, L"aaa7x");
+    const auto project = [](std::string_view frame) { return ProjectBodyFrame(frame, 512, L"aaa", {}, {}, true); };
+    const auto frame = checkedFrame(body);
+    const auto result = project(frame);
+    CHECK(result.continuation == L'b');
+    CHECK(result.continuationWindow == ProjectBodyFrame(frame, 512, L"aaab").window);
+    CHECK(ProjectBodyFrame(frame, 512, L"aaa").continuationWindow.empty());
+    auto corrupt = frame;
+    corrupt.back() ^= 1;
+    CHECK_THROWS_AS(project(corrupt), std::runtime_error);
+    CHECK_THROWS_WITH(ProjectBodyFrame(frame, 512, L"aaa", [n=0]() mutable { return ++n == 3; }, {}, true),
+                      "History page read cancelled");
+    body.replace(0, 6, L"aaa...");
+    CHECK(project(checkedFrame(body)).continuation == L'7');
+    body.replace(1024, 5, L".....");
+    body.replace(65500, 5, L"aaa7x");
+    CHECK(project(checkedFrame(body)).continuationWindow.empty()); // Context crosses the block.
+    body.replace(1024, 5, L"aaa7x");
+    body[33] = L'\0';
+    CHECK(project(checkedFrame(body)).continuationWindow.empty());
+}
+
 TEST_CASE("body format: incremental prime reads only needed slices and accepts exactly one complete frame") {
     constexpr size_t capacity = 256 * 1024;
     std::wstring body(520000, L' ');

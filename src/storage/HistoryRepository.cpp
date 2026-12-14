@@ -493,13 +493,22 @@ HistoryQueryPage HistoryRepository::ListPage(
         return &*row; // Splicing preserves the row, without copying its fields.
     };
     // Ordinary prefetch must not evict every expensive projection. Both lists share the original cap.
-    const auto remember = [&](const HistoryItem& item, bool largeBody = false, bool sideHit = false) {
+    const auto remember = [&](const HistoryItem& item, bool largeBody = false, const BodyProjection* side = nullptr) {
         if (!canCache || textPreviewLength <= 0 || item.textContent.size() < static_cast<size_t>(textPreviewLength) ||
             ProjectionUnits(item) > kMaxProjectionUnits || cachedRow(item.id, largeBody)) return false;
         if (projections_.size() + largeProjections_.size() == kProjectionRows) projections_.pop_front();
         projections_.push_back({item});
         auto& entry = projections_.back();
-        if (sideHit && plainWord) entry.first = ExcerptHit::Locate(item.searchPreview, needle);
+        if (side && !side->window.empty() && plainWord) {
+            entry.first = ExcerptHit::Locate(item.searchPreview, needle);
+            if (entry.first.units && side->continuation && item.imageRelPath.empty() && item.thumbRelPath.empty()) {
+                const auto longer = needle + side->continuation;
+                auto preview = db_.Prepare(L"SELECT " + SearchPreviewSql({L"?2"}, longer));
+                preview.Bind(1, longer);
+                preview.Bind(2, side->continuationWindow);
+                if (preview.Step()) entry.RememberExtension(longer, preview.ColumnText(0));
+            }
+        }
         if (!entry.first.units) entry.item.searchPreview.clear();
         if (largeBody || entry.first.units) protect(std::prev(projections_.end()));
         return entry.first.units != 0;
@@ -533,7 +542,7 @@ HistoryQueryPage HistoryRepository::ListPage(
         row.Bind(3, id);
         row.Bind(4, projection->window);
         if (row.Step() && !db_.IsCancellationRequested()) {
-            const bool saved = remember(ReadHistoryItem(row), false, true);
+            const bool saved = remember(ReadHistoryItem(row), false, &*projection);
             if (timings_) timings_->primedFrame = saved;
         }
         return page;
@@ -662,7 +671,8 @@ HistoryQueryPage HistoryRepository::ListPage(
                         };
                     }
                     shared = ProjectBodyFrame(first, textPreviewLength, needle,
-                                              [&] { return db_.IsCancellationRequested(); }, refill);
+                                              [&] { return db_.IsCancellationRequested(); }, refill,
+                                              filteredPage && !cached && plainWord);
                     if (timings_) {
                         timings_->sparse.sideFrameRead += reads;
                         timings_->sparse.sideFrameProjection += Clock::now() - readStart - reads;
@@ -707,7 +717,7 @@ HistoryQueryPage HistoryRepository::ListPage(
                 rowTiming->materialize += now - segment;
                 segment = now;
             }
-            if (!cached) remember(page.items.back(), largeBody, shared && !shared->window.empty());
+            if (!cached) remember(page.items.back(), largeBody, shared ? &*shared : nullptr);
             row.Reset();
             if (timings_) {
                 const auto now = Clock::now();
