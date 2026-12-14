@@ -337,6 +337,84 @@ TEST_CASE("async history prefetch repaints only when the extra page affects the 
     window.AttachContentModel(nullptr);
 }
 
+TEST_CASE("async history prefetch preserves visible pixels and discards reloaded or evicted rows") {
+    struct ThreePages : PagedLoader {
+        using PagedLoader::PagedLoader;
+        HistoryPageResult LoadHistoryPage(const ClipboardPageRequest& request) const override {
+            auto page = PagedLoader::LoadHistoryPage(request);
+            page.totalCount = 150;
+            for (auto& item : page.items)
+                item.textContent = std::to_wstring(calls->load()) + L" " + std::wstring(200, L'界');
+            return page;
+        }
+    };
+    auto calls = std::make_shared<std::atomic<int>>(0);
+    std::promise<void> arrivals[6];
+    int notified = 0;
+    ThreePages actions(calls);
+    MainWindowContentModel model(actions, ClipboardPageRequest{0, 50});
+    MainWindow window;
+    REQUIRE(window.Create(::GetModuleHandleW(nullptr)));
+    const auto list = ::FindWindowExW(window.Handle(), nullptr, WC_LISTVIEWW, nullptr);
+    REQUIRE(list != nullptr);
+    model.EnableAsync([calls] { return std::make_unique<ThreePages>(calls); }, [&] {
+        if (notified < 6) arrivals[notified++].set_value();
+    });
+    const auto deliver = [&](int batch) {
+        REQUIRE(arrivals[batch - 1].get_future().wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+        model.DrainAsyncResults();
+    };
+    const auto label = [&](int index) {
+        wchar_t text[256]{};
+        NMLVDISPINFOW info{};
+        info.hdr.hwndFrom = list;
+        info.hdr.code = LVN_GETDISPINFO;
+        info.item.iItem = index;
+        info.item.mask = LVIF_TEXT;
+        info.item.pszText = text;
+        info.item.cchTextMax = 256;
+        REQUIRE(window.HandleListDataNotification(reinterpret_cast<LPARAM>(&info)));
+        return std::wstring(text);
+    };
+    window.AttachContentModel(&model);
+    deliver(1);
+    MemorySurface surface;
+    surface.Print(list);
+    const auto pixels = surface.Pixels();
+    deliver(2);
+    surface.Print(list);
+    CHECK(bool(pixels == surface.Pixels()));
+    CHECK(model.IsHistoryItemResident(0, 1));
+    CHECK_FALSE(model.IsHistoryItemResident(0, 2));
+    CHECK(label(0).find(L"1 ") == 0);
+
+    // Trim page 2 without a notification, then reload it offscreen with the same IDs.
+    model.PrimeVisibleRange(50, 57);
+    deliver(3);
+    CHECK(label(100).find(L"3 ") == 0);
+    model.PrimeVisibleRange(0, 7);
+    CHECK_FALSE(model.IsHistoryItemResident(100, 101));
+    CHECK_FALSE(model.IsLoading());
+    model.PrimeVisibleRange(50, 57);
+    deliver(4);
+    CHECK(label(100).find(L"4 ") == 0);
+
+    // Move the cache window ahead of the native viewport. The previous first row
+    // must not remain available to the list while its page is no longer resident.
+    model.PrimeVisibleRange(0, 7);
+    model.PrimeVisibleRange(100, 107);
+    deliver(5);
+    CHECK_FALSE(model.IsHistoryItemResident(0, 1));
+    CHECK(label(0).empty());
+    CHECK_FALSE(model.IsLoading());
+    model.PrimeVisibleRange(0, 7);
+    deliver(6);
+    CHECK(label(0).find(L"6 ") == 0);
+    CHECK(calls->load() == 6);
+    model.StopAsync();
+    window.AttachContentModel(nullptr);
+}
+
 TEST_CASE("async list settles across page boundaries without resetting native count or repaint-query loops") {
     auto calls = std::make_shared<std::atomic<int>>(0);
     PagedLoader actions(calls);

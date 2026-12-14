@@ -2149,7 +2149,7 @@ void MainWindow::AttachContentModel(MainWindowContentModel* contentModel) {
                     const auto bottom = ResolveListRowRect(last);
                     if ((RectHasArea(top) && top.top >= client.bottom) ||
                         (RectHasArea(bottom) && bottom.bottom <= client.top)) {
-                        ClearResolvedRowCache();
+                        PruneResolvedHistoryRows(first, last);
                         SyncPreviewWindow(); // A preview can arrive in the same batch.
                         return;
                     }
@@ -2807,6 +2807,22 @@ std::vector<ListViewRow> MainWindow::BuildActiveRows() const {
 void MainWindow::ClearResolvedRowCache() const {
     resolvedRowCache_.clear();
     resolvedRowCacheOrder_.clear();
+}
+
+void MainWindow::PruneResolvedHistoryRows(int firstChanged, int lastChanged) const {
+    // A single added page leaves the other resident rows and their title layouts
+    // intact. Drop replacements even when their IDs match, and purge evicted pages.
+    const auto stale = [&](int index) {
+        const auto row = resolvedRowCache_.find(index);
+        if (row == resolvedRowCache_.end()) return true;
+        const auto& item = row->second.item;
+        if ((index < firstChanged || index > lastChanged) && item && item->historyId &&
+            contentModel_->IsHistoryItemResident(index, *item->historyId)) return false;
+        resolvedRowCache_.erase(row);
+        return true;
+    };
+    auto& order = resolvedRowCacheOrder_;
+    order.erase(std::remove_if(order.begin(), order.end(), stale), order.end());
 }
 
 const MainWindow::CachedResolvedRow* MainWindow::ResolveCachedRowAt(const int index) const {

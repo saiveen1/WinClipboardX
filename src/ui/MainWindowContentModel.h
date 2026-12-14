@@ -64,6 +64,8 @@ public:
     const std::vector<std::wstring>& AvailableFavoriteGroups() const noexcept;
     const std::wstring& FavoriteGroupFilter() const noexcept;
     FavoriteSortMode FavoriteSortModeSelection() const noexcept;
+    // Unlike ActivePageItemAt, this lookup never queues a load for a trimmed page.
+    bool IsHistoryItemResident(int index, long long id) const noexcept;
     std::optional<ActivePageItemMetadata> ActivePageItemAt(int index) const;
     std::optional<ActivePageItemMetadata> ActivePageItemForEdit(int index) const;
     // Shared with the visible preview; invalidating the selection cannot invalidate a window callback.

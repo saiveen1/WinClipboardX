@@ -433,6 +433,12 @@ FavoriteSortMode MainWindowContentModel::FavoriteSortModeSelection() const noexc
     return request_.favoriteSortMode;
 }
 
+bool MainWindowContentModel::IsHistoryItemResident(int index, long long id) const noexcept {
+    if (activeTab_ != PopupTab::History || index < 0 || index >= RowCount()) return false;
+    const auto* item = historyCache_.ItemAt(PageIndexForRow(index), index - PageOffsetForRow(index));
+    return item && item->id == id;
+}
+
 std::optional<ActivePageItemMetadata> MainWindowContentModel::ActivePageItemAt(const int index) const {
     if (!async_) anchorIndex_ = ClampAnchorIndex(index);
     if (activeTab_ == PopupTab::Favorites) {

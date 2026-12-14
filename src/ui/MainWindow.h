@@ -295,6 +295,7 @@ private:
     MainWindowVisibilityRequest BuildHideRequest() const;
     std::vector<ListViewRow> BuildActiveRows() const;
     void ClearResolvedRowCache() const;
+    void PruneResolvedHistoryRows(int firstChanged, int lastChanged) const;
     const CachedResolvedRow* ResolveCachedRowAt(int index) const;
     RECT BuildPreviewAnchorRect() const;
     std::optional<POINT> ResolveAnchorPoint() const;
