@@ -222,6 +222,15 @@ void CheckDatabase(const std::filesystem::path& path) {
     Require(primeTimings.sparse.reusedFrameExcerpts <= static_cast<size_t>(saved));
     std::cerr << "[real/read-only] primed_frame=" << saved
               << " reused_primed_excerpt=" << primeTimings.sparse.reusedFrameExcerpts << '\n';
+    if (version >= 6 && hint.totalCount <= 512) {
+        // Simulate clearing and retyping. Verify the restored IDs against the same independent SQL.
+        Require(primed.ListPage(0, 0, L"", {}, 512).totalCount == count);
+        const auto repeated = primed.ListPage(0, 0, L"conn", {}, 512, HistorySortMode::ListOrder, freshLimit);
+        Require(repeated.empty() && repeated.totalCount == hint.totalCount &&
+                primeTimings.countPath == HistoryPageTimings::CountPath::ExactCache);
+        Require(checkHistorySearch(primed, L"connect", freshLimit) == matchCount);
+        std::cerr << "[real/read-only] repeated_prime_count_hit=1\n";
+    }
     HistoryPageTimings mediumTimings;
     HistoryRepository medium(*db, &mediumTimings);
     Require(checkHistorySearch(medium, L"con", freshLimit) == settledPrefixCount);

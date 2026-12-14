@@ -88,6 +88,15 @@ function Assert-FirstPagePhases($phases, $paintSamples, [switch]$QueuedSuffix) {
                 !(Test-PerformanceCount $d.worker_primed_frames) -or !(Test-PerformanceNumber $d.worker_post_count_prime_ms) -or
                 $d.worker_primed_frames -gt $d.worker_prime_starts -or
                 ($d.worker_prime_starts -eq 0 -and $d.worker_post_count_prime_ms -ne 0))) { throw 'Invalid prefix priming measurements.' }
+            $primeCounts = $d.PSObject.Properties['worker_prime_returns'] -or $d.PSObject.Properties['worker_prime_count_hits'] -or
+                $d.PSObject.Properties['worker_prime_count_ms']
+            if ($primeCounts -and (!$priming -or !(Test-PerformanceCount $d.worker_prime_returns) -or
+                !(Test-PerformanceCount $d.worker_prime_count_hits) -or !(Test-PerformanceNumber $d.worker_prime_count_ms) -or
+                $d.worker_prime_returns -gt $d.worker_prime_starts -or $d.worker_prime_count_hits -gt $d.worker_prime_returns -or
+                $d.worker_primed_frames -gt $d.worker_prime_returns -or
+                ($d.worker_prime_returns -eq 0 -and ($d.worker_prime_count_ms -ne 0 -or $d.worker_post_count_prime_ms -ne 0)))) {
+                throw 'Invalid prefix count measurements.'
+            }
             if ($QueuedSuffix -and ($d.model_dispatches -ne 1 -or $d.worker_first_page_starts -ne 1 -or
                 $d.worker_count_only_starts -ne 0 -or ($priming -and $d.worker_prime_starts -ne 0))) {
                 throw 'Queued suffix did not issue exactly one complete search.'

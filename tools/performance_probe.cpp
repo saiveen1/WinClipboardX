@@ -589,7 +589,8 @@ struct FirstPageTrace {
     unsigned modelDispatches = 0; // UI thread, all nonempty searches in the sample.
     std::atomic<unsigned> workerFirstPageStarts{0}, workerCountOnlyStarts{0};
     std::atomic<unsigned> workerPrimeStarts{0}, workerPrimedFrames{0};
-    std::atomic<long long> workerPrimeMicros{0};
+    std::atomic<unsigned> workerPrimeReturns{0}, workerPrimeCountHits{0};
+    std::atomic<long long> workerPrimeCountMicros{0}, workerPrimeMicros{0};
     std::mutex mutex;
     std::pair<Clock::time_point, HistoryPageTimings> workerPage;
     struct PrefixRead { bool first; size_t rows; Clock::time_point returned; HistoryPageTimings repository; };
@@ -623,6 +624,9 @@ struct FirstPageTrace {
         workerCountOnlyStarts.store(0, std::memory_order_relaxed);
         workerPrimeStarts.store(0, std::memory_order_relaxed);
         workerPrimedFrames.store(0, std::memory_order_relaxed);
+        workerPrimeReturns.store(0, std::memory_order_relaxed);
+        workerPrimeCountHits.store(0, std::memory_order_relaxed);
+        workerPrimeCountMicros.store(0, std::memory_order_relaxed);
         workerPrimeMicros.store(0, std::memory_order_relaxed);
         RecordPage({}, {});
     }
@@ -661,6 +665,11 @@ public:
         auto page = loader_->LoadHistoryPage(r);
         if (trace_ && r.primeHistoryRows > 0 && RepositoryTimingsEnabled()) {
             const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - repository.countReady);
+            const auto count = std::chrono::duration_cast<std::chrono::microseconds>(repository.countReady - repository.snapshotReady);
+            trace_->workerPrimeReturns.fetch_add(1, std::memory_order_relaxed);
+            if (repository.countPath == HistoryPageTimings::CountPath::ExactCache)
+                trace_->workerPrimeCountHits.fetch_add(1, std::memory_order_relaxed);
+            trace_->workerPrimeCountMicros.fetch_add(count.count(), std::memory_order_relaxed);
             trace_->workerPrimeMicros.fetch_add(elapsed.count(), std::memory_order_relaxed);
             if (repository.primedFrame) trace_->workerPrimedFrames.fetch_add(1, std::memory_order_relaxed);
         }
@@ -1417,6 +1426,9 @@ Json MeasureReal(const std::wstring& path, const std::wstring& term, bool queued
                                 {"model_dispatches", trace.modelDispatches},
                                 {"worker_first_page_starts", firstPageStarts},
                                 {"worker_prime_starts", primeStarts},
+                                {"worker_prime_returns", trace.workerPrimeReturns.load(std::memory_order_relaxed)},
+                                {"worker_prime_count_hits", trace.workerPrimeCountHits.load(std::memory_order_relaxed)},
+                                {"worker_prime_count_ms", trace.workerPrimeCountMicros.load(std::memory_order_relaxed) / 1000.0},
                                 {"worker_primed_frames", trace.workerPrimedFrames.load(std::memory_order_relaxed)},
                                 {"worker_post_count_prime_ms", trace.workerPrimeMicros.load(std::memory_order_relaxed) / 1000.0},
                                 {"worker_count_only_starts", countOnlyStarts}}}});
@@ -1471,6 +1483,7 @@ Json MeasureReal(const std::wstring& path, const std::wstring& term, bool queued
                 "Model dispatch is entry to SetSearch; worker page return is the completed first-page loader call. The final phase includes result delivery, UI updates and off-screen paint.",
                 "Input phases use the final key and final schedule, apply and model hooks; requested wait is nominal and not additive.",
                 "Worker counts are sampled just after first-page paint and include nonempty attempts since the settled clear, including cancellations.",
+                "Prime returns, count hits and times include only hints that returned with repository timings. Count and post-count work may overlap typing.",
                 "Result observation is the probe's Await return, not necessarily the instant the UI applied the result.",
                 "Budgets are probe thresholds: dispatch 50 ms, scheduled delay 35 ms, key blocking 50 ms, first paint 200 ms, preview 500 ms; strict checks only available metrics."}}};
 }

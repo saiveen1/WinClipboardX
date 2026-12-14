@@ -606,6 +606,63 @@ TEST_CASE("medium history prefixes narrow only complete candidates from the curr
     CHECK(timings.countPath == Path::Full);
 }
 
+TEST_CASE("repeated history hints keep only one complete sparse prefix in the same snapshot") {
+    using namespace winclipboardx;
+    using Path = HistoryPageTimings::CountPath;
+    auto db = Database::OpenInMemory();
+    HistoryPageTimings timings;
+    HistoryRepository history(*db, &timings);
+    InsertSearchFixture(*db);
+    const auto hint = [&](const std::wstring& word, int expected, Path path) {
+        const auto page = history.ListPage(0, 0, word, {}, 512, HistorySortMode::ListOrder, 50);
+        CHECK(page.empty());
+        CHECK(page.totalCount == expected);
+        CHECK(timings.countPath == path);
+    };
+    const auto clear = [&] { history.ListPage(0, 0, L"", {}, 512); };
+    db->Execute("UPDATE history_items SET text_content='xxnesting' WHERE id<=510;"
+                "UPDATE history_items SET search_terms='nested' WHERE id=511;"
+                "UPDATE history_items SET image_rel_path='images/nested' WHERE id=512");
+    hint(L"nest", 512, Path::Full);
+    CHECK(history.ListPage(0, 0, L"nesting").totalCount == 510);
+    clear();
+    hint(L"NeST", 512, Path::ExactCache);
+    const auto suffix = history.ListPage(0, 50, L"nested", {}, 512);
+    REQUIRE(suffix.size() == 2);
+    CHECK(timings.countPath == Path::Narrow);
+    CHECK(timings.candidateCount == 512);
+    CHECK(suffix[0].id == 512);
+    CHECK(suffix[1].id == 511);
+    clear();
+    CHECK(history.ListPage(0, 0, L"nest", ItemKind::Image, 512, HistorySortMode::ListOrder, 50).totalCount == 0);
+    CHECK(timings.countPath == Path::Full);
+    hint(L"none", 0, Path::Full);
+    clear();
+    hint(L"none", 0, Path::ExactCache);
+    hint(L"nest", 512, Path::Full); // The prior prefix was evicted.
+    clear();
+    db->Execute("BEGIN");
+    hint(L"nest", 512, Path::Full);
+    db->Execute("ROLLBACK");
+    hint(L"nest", 512, Path::Full);
+    clear();
+    auto other = db->Clone();
+    other->Execute("UPDATE history_items SET text_content='nested' WHERE id=513");
+    hint(L"nest", 513, Path::Full);
+    clear();
+    hint(L"nest", 513, Path::Full); // Still eligible for immediate narrowing, not for the spare slot.
+    db->Execute("UPDATE history_items SET text_content='plain' WHERE id=513");
+    hint(L"nest", 512, Path::Full);
+    clear();
+    db->Execute("UPDATE history_items SET text_content='plain' WHERE id=1");
+    hint(L"nest", 511, Path::Full);
+    clear();
+    db->SetCancellationCheck([] { return true; });
+    CHECK_THROWS_AS(history.ListPage(0, 0, L"synt", {}, 512, HistorySortMode::ListOrder, 50), std::runtime_error);
+    db->SetCancellationCheck({});
+    hint(L"synt", 600, Path::Full);
+}
+
 TEST_CASE("incremental sparse searches avoid a second full count scan") {
     using namespace winclipboardx;
     auto db = Database::OpenInMemory();

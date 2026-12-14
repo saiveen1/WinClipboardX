@@ -132,6 +132,29 @@ try {
     $inputDispatch.worker_primed_frames = 2
     Check too_many_primed_frames (ToJson $real) 0 $true $false 'invalid report'
     $inputDispatch.worker_primed_frames = 0
+    $inputDispatch.worker_prime_returns = 1
+    Check incomplete_prime_counts (ToJson $real) 0 $true $false 'invalid report'
+    $inputDispatch.worker_prime_count_hits = 1
+    $inputDispatch.worker_prime_count_ms = 0.012
+    Check valid_prime_count_hit (ToJson $real) 0 $true $true
+    $inputDispatch.worker_prime_count_hits = 2
+    Check extra_prime_count_hit (ToJson $real) 0 $true $false 'invalid report'
+    $inputDispatch.worker_prime_count_hits = 0
+    $inputDispatch.worker_prime_returns = 2
+    Check extra_prime_return (ToJson $real) 0 $true $false 'invalid report'
+    $inputDispatch.worker_prime_returns = 0
+    $inputDispatch.worker_post_count_prime_ms = 0
+    Check prime_count_time_without_return (ToJson $real) 0 $true $false 'invalid report'
+    $inputDispatch.worker_prime_count_ms = 0
+    Check interrupted_prime_count (ToJson $real) 0 $true $true
+    $inputDispatch.worker_primed_frames = 1
+    Check frame_without_prime_return (ToJson $real) 0 $true $false 'invalid report'
+    $inputDispatch.worker_primed_frames = 0
+    $inputDispatch.worker_post_count_prime_ms = 13.75
+    Check post_count_without_prime_return (ToJson $real) 0 $true $false 'invalid report'
+    $null = $inputDispatch.Remove('worker_prime_returns')
+    $null = $inputDispatch.Remove('worker_prime_count_hits')
+    $null = $inputDispatch.Remove('worker_prime_count_ms')
     $inputDispatch.worker_prime_starts = 0
     Check prime_time_without_job (ToJson $real) 0 $true $false 'invalid report'
     $inputDispatch.worker_post_count_prime_ms = 0

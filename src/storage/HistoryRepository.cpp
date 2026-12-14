@@ -333,6 +333,16 @@ HistoryQueryPage HistoryRepository::ListPage(
     if (!canCache) {
         countCache_.reset();
     }
+    const auto& needle = queryPlan.normalizedQuery;
+    const bool prime = canCache && !limit && primeHistoryRows > 0 && !offset && !kindFilter &&
+        sortMode == HistorySortMode::ListOrder && textPreviewLength == 512 && needle.size() == 4 &&
+        UsePackedLiteral(queryPlan, packed);
+    // Clearing the search and loading the suffix both replace the active count.
+    // Restore only an identical hint in the same pinned snapshot; a new suffix
+    // still narrows the complete set with the original predicates.
+    if (primedCount_ && (!canCache || !(primedCount_->token == token) || (prime && primedCount_->query != needle)))
+        primedCount_.reset();
+    if (prime && primedCount_) countCache_ = primedCount_;
     HistoryQueryPage page;
     bool useCjkCandidates = false;
     std::vector<long long> collectedIds;
@@ -395,6 +405,8 @@ HistoryQueryPage HistoryRepository::ListPage(
             countCache_ = CountCache{token, queryPlan.normalizedQuery, kindFilter, page.totalCount, useCjkCandidates, std::move(collectedIds)};
         }
     }
+    if (prime && !primedCount_ && page.totalCount <= kSparsePageIdLimit &&
+        countCache_->matchedIds.size() == static_cast<size_t>(page.totalCount)) primedCount_ = countCache_;
     if (timings_) timings_->countReady = std::chrono::steady_clock::now();
     if (page.totalCount == 0 || offset >= page.totalCount || (limit == 0 && primeHistoryRows <= 0)) {
         return page;
@@ -402,7 +414,6 @@ HistoryQueryPage HistoryRepository::ListPage(
 
     const auto& matchedIds = canCache ? countCache_->matchedIds : collectedIds;
     const bool sparsePage = !matchedIds.empty() && matchedIds.size() <= kSparsePageIdLimit;
-    const auto& needle = queryPlan.normalizedQuery;
     const bool plainWord = UsePackedLiteral(queryPlan, packed);
     const auto protect = [&](std::list<CachedProjection>::iterator row) {
         largeProjections_.splice(largeProjections_.end(), projections_, row);
@@ -460,8 +471,7 @@ HistoryQueryPage HistoryRepository::ListPage(
     if (limit == 0) {
         // Only after the complete candidate set is cached, spend idle typing time on
         // one expensive excerpt. Never project a page or return a row to the UI.
-        if (!canCache || !sparsePage || !plainWord || needle.size() != 4 || offset || kindFilter ||
-            sortMode != HistorySortMode::ListOrder || textPreviewLength != 512 || db_.IsCancellationRequested()) return page;
+        if (!prime || !sparsePage || db_.IsCancellationRequested()) return page;
         const auto head = AppendMatchedRowIds(L"SELECT id FROM history_items ", L"+id", matchedIds) +
             L"ORDER BY " + order + L" LIMIT ?1";
         // Rank by BLOB length without fetching payloads. Cap both the shortlist and the input.

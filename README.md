@@ -26,7 +26,7 @@ The portable build is a single `WinClipboardX.exe`; no installer or companion DL
 
 **Database size (0.4.1, format 7):** 21,890 history entries and 33 favorites. After compaction, the closed database occupied **146.92 MiB** (154,054,656 bytes), **37.16% less** than the 233.79 MiB pre-compression baseline. This counts the SQLite database and its sidecar files, not image files, thumbnails, or backups.
 
-**Search latency (December 15, 2026, UTC+8):** In a read-only Release comparison on the active database, first-page P95 fell from **135.04 to 113.04 ms** versus `103eeb5`. The median for the first search in each window fell from **123.56 to 101.55 ms**. Repeat searches were not faster (median 89.38 vs. 90.98 ms). The table shows the new build.
+**Search latency (December 15, 2026, UTC+8):** In a read-only Release comparison on the active database, first-page P95 fell from **135.04 to 113.04 ms** versus `103eeb5`. The median for the first search in each window fell from **123.56 to 101.55 ms**. Repeat searches were not faster in that comparison (median 89.38 vs. 90.98 ms). The table shows `8fdbecb`.
 
 | Operation | Samples | Median (ms) | P95 (ms) | P95 target (ms) |
 | --- | ---: | ---: | ---: | ---: |
@@ -39,6 +39,8 @@ The portable build is a single `WinClipboardX.exe`; no installer or companion DL
 The two builds ran serially on one machine in four alternating pairs (AB/BA/AB/BA). Each run used a new hidden native window and seven searches for `connect` at 35 ms per character, each returning 199 matches. First-page and preview P95 are the 27th of 28 sorted samples per build. Timings exclude cold start and desktop composition.
 
 While you type, the worker can prepare one large excerpt. If the next search still matches at the first hit, the worker can finish checking the text instead of decoding it twice. In a separate faster-typing experiment (26 ms per character), first-search median fell from **148.29 to 108.55 ms**. Five of six pairs improved; the slowest new search took 163.88 ms. The independent standard `Performance -EnforceBudgets` check passed all five targets, with a first-page P95 of **98.47 ms**. See **Verify a change** to repeat the standard check.
+
+**Clearing and retyping a search:** The worker now remembers one complete set of up to 512 matching IDs for a four-character prefix while the database snapshot is unchanged. In a separate four-pair comparison against `bd040dc`, all 24 repeat searches reused that count. Median background work after opening the snapshot fell from **80.67 to 1.16 ms**. Most of this work overlaps typing: repeat first-page median fell from **95.26 to 85.75 ms**, while P95 across all searches rose slightly (114.90 to 116.73 ms).
 
 ## Build from source
 
