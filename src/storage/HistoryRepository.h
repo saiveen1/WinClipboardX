@@ -36,6 +36,7 @@ struct HistoryPageTimings {
     struct SparsePageTimings {
         bool measured = false;
         bool filteredOrder = false; // Medium list pages select ordered IDs using the original predicates.
+        bool reusedOrder = false;
         Clock::duration setup{}, orderedIds{};
         // Nested inside full-row bind/step. No body sizes, IDs or match positions.
         Clock::duration sideFrameRead{}, sideFrameProjection{};
@@ -108,6 +109,8 @@ private:
         bool useCjkCandidates = false;
         std::vector<long long> matchedIds;
         std::optional<int> unfilteredTotal = std::nullopt;
+        int orderedRows = 0;
+        void RememberListOrder(int offset, const std::vector<HistoryItem>& rows);
     };
 
     struct PreviewRef {

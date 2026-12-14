@@ -633,6 +633,11 @@ TEST_CASE("medium history and its narrowed word share only the existing sparse s
         CHECK(t.candidateCount == 2048);
         check(L"arc", 2048, Path::ExactCache, 2039);
         check(L"Arcade", 512, Path::ExactCache, 500);
+        CHECK_FALSE(t.sparse.reusedOrder);
+        check(L"arcade", 512, Path::ExactCache, 25);
+        CHECK_FALSE(t.sparse.reusedOrder); // Overlap extends the ordered prefix to 75.
+        check(L"arcade", 512, Path::ExactCache, 25);
+        CHECK(t.sparse.reusedOrder);
         check(L"arc", 2048, Path::ExactCache);
         check(L"arcadey", 1, Path::Narrow);
         CHECK(t.candidateCount == 512);

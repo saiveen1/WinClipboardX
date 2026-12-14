@@ -224,6 +224,8 @@ void CheckDatabase(const std::filesystem::path& path) {
     const bool saved = primeTimings.primedFrame;
     Require(checkHistorySearch(primed, L"connect", freshLimit) == matchCount);
     Require(primeTimings.sparse.reusedFrameExcerpts <= static_cast<size_t>(saved));
+    const bool reusableOrder = primeTimings.sparse.measured && !primeTimings.sparse.filteredOrder &&
+        !primeTimings.sparse.fullLarge.rows && !primeTimings.sparse.cachedLarge.rows;
     std::cerr << "[real/read-only] primed_frame=" << saved
               << " reused_primed_excerpt=" << primeTimings.sparse.reusedFrameExcerpts << '\n';
     if (version >= 6 && hint.totalCount <= 512) {
@@ -243,6 +245,8 @@ void CheckDatabase(const std::filesystem::path& path) {
         Require(primeTimings.countPath == HistoryPageTimings::CountPath::ExactCache);
         Require(checkHistorySearch(primed, L"connect", freshLimit) == matchCount);
         Require(primeTimings.countPath == HistoryPageTimings::CountPath::ExactCache);
+        Require(primeTimings.sparse.reusedOrder == reusableOrder);
+        std::cerr << "[real/read-only] retyped_list_order_hit=" << primeTimings.sparse.reusedOrder << '\n';
         std::cerr << "[real/read-only] retyped_suffix_count_hit=1\n";
         // A backspace does not trigger a new hint. Check both a shorter extension
         // and the saved prefix against the independent original rows.

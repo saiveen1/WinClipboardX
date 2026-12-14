@@ -356,6 +356,17 @@ std::optional<long long> HistoryRepository::RefreshRecentImage(const std::wstrin
     return id;
 }
 
+void HistoryRepository::CountCache::RememberListOrder(int offset, const std::vector<HistoryItem>& rows) {
+    // Put the proven list prefix first without dropping candidates or retaining
+    // another ID vector. Both the set and each search here are bounded by 512.
+    for (; orderedRows < offset + static_cast<int>(rows.size()); ++orderedRows) {
+        const auto next = matchedIds.begin() + orderedRows;
+        const auto found = std::find(next, matchedIds.end(), rows[orderedRows - offset].id);
+        if (found == matchedIds.end()) break;
+        std::iter_swap(next, found);
+    }
+}
+
 HistoryQueryPage HistoryRepository::ListPage(
     const int offset,
     const int limit,
@@ -392,10 +403,10 @@ HistoryQueryPage HistoryRepository::ListPage(
     // in place: copying the sparse set over its parent would lose the wider word.
     if (sparseCount_ && (!canCache || !(sparseCount_->token == token) || (prime && sparseCount_->query != needle)))
         sparseCount_.reset();
-    const auto* saved = sparseCount_ && !kindFilter ? &*sparseCount_ : nullptr;
-    const auto* current = countCache_ && countCache_->token == token && countCache_->kindFilter == kindFilter
+    auto* saved = sparseCount_ && !kindFilter ? &*sparseCount_ : nullptr;
+    auto* current = countCache_ && countCache_->token == token && countCache_->kindFilter == kindFilter
         ? &*countCache_ : nullptr;
-    const CountCache* result = current && current->query == needle ? current : nullptr;
+    CountCache* result = current && current->query == needle ? current : nullptr;
     if (!result && saved && saved->query == needle) result = saved;
     // Clearing a typed suffix needs only a total, never the suffix IDs. Keep
     // both complete sets for retyping, with the total tied to the same token.
@@ -574,16 +585,24 @@ HistoryQueryPage HistoryRepository::ListPage(
     const bool filteredPage = matchedIds.size() > kSparsePageIdLimit && sortMode == HistorySortMode::ListOrder &&
                               limit <= kSparsePageIdLimit;
     if ((sparsePage || filteredPage) && textPreviewLength > 0 && limit > 0) {
-        const bool orderKeysAvailable = sortMode == HistorySortMode::ListOrder && matchedIds.size() > static_cast<size_t>(limit);
-        const std::wstring selectIds = orderKeysAvailable ? L"SELECT id,is_pinned,order_rank,updated_at FROM history_items "
-                                                          : L"SELECT id FROM history_items ";
-        const auto idSql = filteredPage ? AppendHistoryFilters(packed, selectIds, queryPlan, kindFilter, useCjkCandidates)
-                                        : AppendMatchedRowIds(selectIds, orderKeysAvailable ? L"+id" : L"id", matchedIds);
-        auto ordered = db_.Prepare(idSql + L"ORDER BY " + order + L" LIMIT ? OFFSET ?");
-        int bind = 1;
-        if (filteredPage) BindHistoryFilters(packed, ordered, bind, queryPlan, kindFilter, useCjkCandidates);
-        ordered.Bind(bind++, limit);
-        ordered.Bind(bind, offset);
+        auto* orderCache = sparsePage && plainWord && textPreviewLength == 512 && sortMode == HistorySortMode::ListOrder &&
+            result && offset >= 0 && offset <= result->orderedRows ? result : nullptr;
+        const int end = orderCache ? offset + std::min(limit, page.totalCount - offset) : 0;
+        const bool reuseOrder = orderCache && end <= orderCache->orderedRows;
+        const bool orderKeysAvailable = !reuseOrder && sortMode == HistorySortMode::ListOrder &&
+                                        matchedIds.size() > static_cast<size_t>(limit);
+        std::optional<Database::Statement> ordered;
+        if (!reuseOrder) {
+            const std::wstring selectIds = orderKeysAvailable ? L"SELECT id,is_pinned,order_rank,updated_at FROM history_items "
+                                                              : L"SELECT id FROM history_items ";
+            const auto idSql = filteredPage ? AppendHistoryFilters(packed, selectIds, queryPlan, kindFilter, useCjkCandidates)
+                                            : AppendMatchedRowIds(selectIds, orderKeysAvailable ? L"+id" : L"id", matchedIds);
+            ordered.emplace(db_.Prepare(idSql + L"ORDER BY " + order + L" LIMIT ? OFFSET ?"));
+            int bind = 1;
+            if (filteredPage) BindHistoryFilters(packed, *ordered, bind, queryPlan, kindFilter, useCjkCandidates);
+            ordered->Bind(bind++, limit);
+            ordered->Bind(bind, offset);
+        }
         auto encoding = db_.Prepare(L"PRAGMA main.encoding");
         const auto storeEncoding = encoding.Step() ? encoding.ColumnText(0) : std::wstring{};
         const auto body = L"CASE WHEN ?2 IS NOT NULL AND typeof(text_content)='text' THEN ?2 ELSE text_content END";
@@ -626,11 +645,13 @@ HistoryQueryPage HistoryRepository::ListPage(
             segment = Clock::now();
             timings_->sparse.measured = true;
             timings_->sparse.filteredOrder = filteredPage;
+            timings_->sparse.reusedOrder = reuseOrder;
             timings_->sparse.setup = segment - timings_->countReady;
         }
-        while (ordered.Step()) {
+        int position = offset;
+        while (ordered ? ordered->Step() : position < end) {
             if (db_.IsCancellationRequested()) throw std::runtime_error("History page read cancelled");
-            const auto id = ordered.ColumnInt64(0);
+            const auto id = ordered ? ordered->ColumnInt64(0) : matchedIds[position++];
             if (timings_) {
                 const auto now = Clock::now();
                 timings_->sparse.orderedIds += now - segment;
@@ -639,6 +660,7 @@ HistoryQueryPage HistoryRepository::ListPage(
             bool largeBody = false;
             const auto prefix = db_.TryHistoryProjectionPrefix(
                 id, textPreviewLength, queryPlan.normalizedQuery, storeEncoding, &largeBody);
+            if (largeBody) orderCache = nullptr; // Keep the ordered cursor's metadata proof for large raw rows.
             const auto prefixEnd = timings_ ? Clock::now() : Clock::time_point{};
             auto* cached = cachedRow(id, largeBody);
             const bool knownSide = cached && plainWord && cached->first.units;
@@ -672,7 +694,7 @@ HistoryQueryPage HistoryRepository::ListPage(
             }
             std::optional<long long> capture;
             if (orderKeysAvailable && largeBody && !fromCache) {
-                capture = verifiedCapture(id, ordered.ColumnInt64(2), ordered.ColumnInt64(3));
+                capture = verifiedCapture(id, ordered->ColumnInt64(2), ordered->ColumnInt64(3));
                 if (capture && !indexedFull)
                     indexedFull.emplace(db_.Prepare(HistorySelectSql(packed, textPreviewLength, queryPlan.normalizedQuery, body, true) + L"WHERE id=?3"));
             }
@@ -708,10 +730,10 @@ HistoryQueryPage HistoryRepository::ListPage(
             }
             auto& row = fromCache ? excerpt : capture ? *indexedFull : shared ? *projected : full;
             if (capture) {
-                row.Bind(4, ordered.ColumnInt(1));
-                row.Bind(5, ordered.ColumnInt64(2));
+                row.Bind(4, ordered->ColumnInt(1));
+                row.Bind(5, ordered->ColumnInt64(2));
                 row.Bind(6, *capture);
-                row.Bind(7, ordered.ColumnInt64(3));
+                row.Bind(7, ordered->ColumnInt64(3));
                 if (timings_) ++timings_->sparse.verifiedCreatedRows;
             }
             row.Bind(1, queryPlan.normalizedQuery);
@@ -748,6 +770,7 @@ HistoryQueryPage HistoryRepository::ListPage(
                 segment = now;
             }
         }
+        if (orderCache && !reuseOrder) orderCache->RememberListOrder(offset, page.items);
         if (timings_) {
             timings_->sparse.orderedIds += Clock::now() - segment;
             timings_->sparse.pageRows = page.items.size();

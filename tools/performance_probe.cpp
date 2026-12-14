@@ -412,6 +412,7 @@ Json RepositoryPhases(const HistoryPageTimings& t, Clock::time_point returned) {
         };
         result[s.filteredOrder ? "filtered_page" : "sparse_page"] = {
             {"setup_ms", ms(s.setup)}, {"ordered_id_iteration_ms", ms(s.orderedIds)},
+            {"reused_list_order", s.reusedOrder},
             {"large_rows", s.fullLarge.rows + s.cachedLarge.rows},
             {"large_rows_with_accepted_prefix", s.fullLarge.acceptedPrefixes + s.cachedLarge.acceptedPrefixes},
             {"index_verified_created_rows", s.verifiedCreatedRows},
