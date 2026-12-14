@@ -21,6 +21,9 @@ constexpr size_t kProjectionRows = 64;
 constexpr size_t kProtectedLargeRows = kProjectionRows / 4;
 constexpr auto kSideFrameSql = L"SELECT frame FROM history_bodies WHERE doc=?1 AND EXISTS("
     L"SELECT 1 FROM history_items WHERE id=?1 AND length(text_z)=0)";
+constexpr auto kPathMatchesSql = L"SELECT id FROM history_items "
+    L"WHERE (image_rel_path IS NOT NULL OR thumb_rel_path IS NOT NULL) "
+    L"AND (image_rel_path LIKE ? OR thumb_rel_path LIKE ?)";
 
 Database::Statement PrepareProjectedRow(Database& db, std::wstring_view needle) {
     return db.Prepare(HistoryRowSql(L"?2", HistorySearchPreviewSql(false, needle, L"?4"), true, false) + L"WHERE id=?3");
@@ -51,6 +54,13 @@ bool UnambiguousCaptureKey(long long key) {
     return key < 1000000000000LL || key > 9999999999000LL || key % 1000 != 0;
 }
 
+std::wstring HistoryTextMatchSql(const SearchQueryPlan& plan, bool packed, bool asciiBodyPrefilter) {
+    std::wstring sql = L"item_kind = 'text' AND (";
+    if (!plan.ftsQuery.empty())
+        sql += L"id IN (SELECT rowid FROM history_fts WHERE history_fts MATCH ?) OR ";
+    return sql + BodyMatchSql(plan, packed, BodyStore::History, asciiBodyPrefilter) + L")";
+}
+
 std::wstring AppendHistoryFilters(
     bool packed,
     std::wstring sql,
@@ -71,16 +81,12 @@ std::wstring AppendHistoryFilters(
             sql += L"SELECT h.id FROM history_fts CROSS JOIN history_items h ON h.id = history_fts.rowid "
                 L"WHERE history_fts MATCH ? AND h.item_kind = 'text' UNION ALL ";
         }
-        sql += L"SELECT id FROM history_items "
-            L"WHERE (image_rel_path IS NOT NULL OR thumb_rel_path IS NOT NULL) "
-            L"AND (image_rel_path LIKE ? OR thumb_rel_path LIKE ?)) ";
+        sql += kPathMatchesSql;
+        sql += L") ";
     } else if (!queryPlan.normalizedQuery.empty()) {
         sql += hasWhereClause ? L"AND (" : L"WHERE (";
         if (kindFilter != ItemKind::Image) {
-            sql += L"(item_kind = 'text' AND (";
-            if (!queryPlan.ftsQuery.empty())
-                sql += L"id IN (SELECT rowid FROM history_fts WHERE history_fts MATCH ?) OR ";
-            sql += BodyMatchSql(queryPlan, packed, BodyStore::History, asciiBodyPrefilter) + L")) OR ";
+            sql += L"(" + HistoryTextMatchSql(queryPlan, packed, asciiBodyPrefilter) + L") OR ";
         }
         sql += SearchPathPredicate(queryPlan);
         sql += L") ";
@@ -397,13 +403,21 @@ HistoryQueryPage HistoryRepository::ListPage(
             // Keep the original broad-page plan; only enumerate a medium prefix if its FTS set fits.
             const bool collectIds = searching && (!broadFts || kindFilter.has_value() ||
                 (retainPrefix && !HasBroadFtsMatches(db_, queryPlan, L"history_fts", retainLimit)));
-            std::wstring countSql = collectIds ? L"SELECT id FROM history_items " : BaseHistoryCountSql();
             asciiBodyPrefilter = collectIds && canScreenBody();
-            // Enumerated ASCII prefixes need body fields, but their IDs need no display ordering.
-            if (searching && !useCjkCandidates)
-                countSql += (broadFts && !asciiBodyPrefilter) || kindFilter ? L"INDEXED BY idx_history_items_kind_order " : L"NOT INDEXED ";
-            auto countStatement = db_.Prepare(AppendHistoryFilters(
-                packed, countSql, queryPlan, kindFilter, useCjkCandidates, false, asciiBodyPrefilter));
+            std::wstring countSql;
+            if (packed && asciiBodyPrefilter && !broadFts && !queryPlan.ftsQuery.empty()) {
+                // Defer table reads until the body screen passes. UNION counts overlapping
+                // path hits once. Keep the sequential scan for larger FTS sets.
+                countSql = L"SELECT id FROM history_items INDEXED BY idx_history_items_kind_order WHERE " +
+                    HistoryTextMatchSql(queryPlan, packed, asciiBodyPrefilter) + L" UNION " + kPathMatchesSql;
+            } else {
+                countSql = collectIds ? L"SELECT id FROM history_items " : BaseHistoryCountSql();
+                if (searching && !useCjkCandidates)
+                    countSql += (broadFts && !asciiBodyPrefilter) || kindFilter ? L"INDEXED BY idx_history_items_kind_order " : L"NOT INDEXED ";
+                countSql = AppendHistoryFilters(packed, std::move(countSql), queryPlan, kindFilter,
+                                                useCjkCandidates, false, asciiBodyPrefilter);
+            }
+            auto countStatement = db_.Prepare(countSql);
             int countBindIndex = 1;
             BindHistoryFilters(packed, countStatement, countBindIndex, queryPlan, kindFilter, useCjkCandidates, asciiBodyPrefilter);
             if (collectIds) {

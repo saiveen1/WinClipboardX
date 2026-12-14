@@ -909,6 +909,62 @@ TEST_CASE("fresh sparse ASCII history counts and pages match native SQL across e
     }
 }
 
+TEST_CASE("packed history counts merge text and path hits once before narrowing") {
+    using namespace winclipboardx;
+    using Path = HistoryPageTimings::CountPath;
+    auto db = Database::OpenInMemory({DatabaseOpenMode::ReadWriteCreate, false});
+    db->Execute("PRAGMA encoding='UTF-16le'");
+    test::CreateLegacyV5Fixture(*db);
+    db->Execute("WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<10) "
+        "INSERT INTO history_items(id,item_kind,text_content,search_terms,image_rel_path,thumb_rel_path,"
+        "dedup_key,is_pinned,order_rank,created_at,updated_at) "
+        "SELECT x,CASE WHEN x IN (4,5,7) THEN 'image' ELSE 'text' END,"
+        "CASE WHEN x IN (2,6) THEN hex(zeroblob(4096))||'NeEdLe' "
+        "WHEN x=8 THEN hex(zeroblob(70000))||'needle' WHEN x IN (7,9) THEN 'needle' END,"
+        "CASE WHEN x IN (1,6,7) THEN 'needle' ELSE 'noise' END,"
+        "CASE WHEN x IN (3,4,6) THEN 'Needle.png' END,CASE WHEN x IN (5,6,9) THEN 'needle.jpg' END,"
+        "'key',x%2,x,x,x FROM n");
+    // Reference the uncompressed logical text before migration, including the image exclusions.
+    const auto expected = OriginalHistorySearch(*db, L"needle", {});
+    REQUIRE(expected.size() == 8);
+    EnsureSchema(*db);
+    REQUIRE(Scalar(*db, L"SELECT count(*) FROM history_items WHERE length(text_z)>0") == 2);
+    REQUIRE(Scalar(*db, L"SELECT count(*) FROM history_bodies") == 1);
+    db->Execute("DELETE FROM history_body_screen WHERE doc=2"); // Missing evidence must fall back to the body.
+    HistoryPageTimings timing;
+    HistoryRepository history(*db, &timing);
+    const auto check = [&](const wchar_t* query, Path path) {
+        const auto page = history.ListPage(0, 50, query, {}, 512);
+        CHECK(timing.countPath == path);
+        CHECK(timing.asciiBodyPrefilter == (path == Path::Full));
+        CHECK(page.totalCount == static_cast<int>(expected.size()));
+        REQUIRE(page.size() == expected.size());
+        for (size_t i = 0; i < expected.size(); ++i) CHECK(page[i].id == expected[i]);
+    };
+    check(L"nee", Path::Full);
+    check(L"needle", Path::Narrow);
+    check(L"needle", Path::ExactCache);
+    db->Execute("UPDATE history_items SET thumb_rel_path='needle' WHERE id=10");
+    CHECK(history.ListPage(0, 0, L"needle").totalCount == 9);
+    CHECK(timing.countPath == Path::Full);
+
+    // A small FTS set does not bound the number of path matches. Never narrow a partial set.
+    db->Execute("WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<2049) "
+        "INSERT INTO history_items(item_kind,search_terms,image_rel_path,dedup_key,order_rank,created_at,updated_at) "
+        "SELECT 'text',CASE WHEN x=1 THEN 'band wide' ELSE 'wide' END,"
+        "CASE WHEN x=2049 THEN 'bandage' ELSE 'band' END,'key',x,x,x FROM n");
+    db->SetCancellationCheck([] { return true; });
+    CHECK_THROWS_AS(history.ListPage(0, 0, L"band"), std::runtime_error);
+    db->SetCancellationCheck({});
+    CHECK(history.ListPage(0, 0, L"band").totalCount == 2049);
+    CHECK(timing.countPath == Path::Full);
+    CHECK(timing.asciiBodyPrefilter);
+    CHECK(history.ListPage(0, 0, L"bandage").totalCount == 1);
+    CHECK(timing.countPath == Path::Full);
+    CHECK(history.ListPage(0, 0, L"wide").totalCount == 2049);
+    CHECK_FALSE(timing.asciiBodyPrefilter);
+}
+
 TEST_CASE("medium narrowed body screening leaves sparse, filtered and broad searches alone") {
     using namespace winclipboardx;
     auto db = Database::OpenInMemory({DatabaseOpenMode::ReadWriteCreate, false});
