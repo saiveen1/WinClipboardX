@@ -248,6 +248,62 @@ TEST_CASE("uncached incremental history preview cancels between chunks and stays
     CHECK(timings.path == HistoryPreviewReadTimings::Path::Reused);
 }
 
+TEST_CASE("uncached side frame preview cancels, retries and stays on one WAL snapshot") {
+    using namespace winclipboardx;
+    using Path = HistoryPreviewReadTimings::Path;
+    ScopedTempDir temp;
+    const auto path = (temp.Path() / L"side-preview.db").wstring();
+    auto writer = Database::OpenFile(path);
+    writer->Execute("PRAGMA journal_mode=WAL");
+    std::wstring body(400000, L'x');
+    body.front() = 0xfeff;
+    body.replace(65535, 2, L"\U0001f600"); // Surrogate pair split across two decoder outputs.
+    body[131071] = L'\0';
+    body.append(L"\r\nend");
+    const auto replace = [&](const std::wstring& text) {
+        auto update = writer->Prepare(L"UPDATE history_items SET text_content=? WHERE id=1");
+        update.Bind(1, text);
+        update.Execute();
+    };
+    writer->Execute("INSERT INTO history_items(id,item_kind,text_content,dedup_key,order_rank,created_at,updated_at) "
+                    "VALUES(1,'text','start','fixture',1,1,1)");
+    replace(body);
+    auto reader = Database::OpenFile(path, {DatabaseOpenMode::ReadOnly, false});
+    HistoryRepository repository(*reader);
+    HistoryPreviewReadTimings timings;
+    int checks = 0;
+    reader->SetCancellationCheck([&] { return ++checks == 5; });
+    CHECK_THROWS_WITH(repository.LoadSharedPreviewText(1), "History preview read cancelled");
+    reader->SetCancellationCheck({});
+    CHECK(checks == 5);
+
+    auto changed = body;
+    changed.back() = L'!';
+    checks = 0;
+    reader->SetCancellationCheck([&] {
+        if (++checks == 5) replace(changed);
+        return false;
+    });
+    const auto before = repository.LoadSharedPreviewText(1, &timings);
+    reader->SetCancellationCheck({});
+    REQUIRE(checks > 5);
+    REQUIRE(before);
+    CHECK(timings.path == Path::SideFrame);
+    CHECK(bool(*before == body));
+    const auto current = repository.LoadSharedPreviewText(1, &timings);
+    REQUIRE(current);
+    CHECK(timings.path == Path::SideFrame);
+    CHECK(bool(*current == changed));
+    CHECK(repository.ReadPreviewText(1) == changed);
+    CHECK(repository.LoadSharedPreviewText(1, &timings) == current);
+    CHECK(timings.path == Path::Reused);
+    replace(std::wstring(2048, L'y'));
+    const auto small = repository.LoadSharedPreviewText(1, &timings);
+    REQUIRE(small);
+    CHECK(timings.path == Path::Column);
+    CHECK(bool(*small == std::wstring(2048, L'y')));
+}
+
 TEST_CASE("preview text reads match full records for history and favorites") {
     using namespace winclipboardx;
     ScopedTempDir tempDir;

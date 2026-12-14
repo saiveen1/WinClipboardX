@@ -29,6 +29,10 @@ class HistoryPrimeHandoff;
 // Wrong storage classes, missing frames and invalid input are SQL errors.
 void RegisterBodyFunctions(sqlite3* db, HMODULE sqliteModule);
 
+// Decode a complete preview directly into its owner, validating every chunk.
+// Cancellation or a malformed frame throws; no partial text is returned.
+std::wstring DecodeBodyPreview(std::string_view frame, const std::function<bool()>& cancelled);
+
 // Both fields come from one fully validated frame. An empty window means no literal hit.
 struct BodyProjection {
     std::wstring prefix, window;

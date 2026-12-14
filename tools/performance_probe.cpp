@@ -20,6 +20,7 @@
 #include <utility>
 #include <vector>
 #include <nlohmann/json.hpp>
+#include <zstd.h>
 
 #include "app/AppPaths.h"
 #include "app/DataRootLocator.h"
@@ -460,7 +461,9 @@ Json MeasureUncachedPreview(Database& db, HistoryRepository& repository, const H
     const auto returned = Clock::now();
     Require(::GetProcessIoCounters(::GetCurrentProcess(), &after) != FALSE, "Fresh page process I/O measurement failed");
     const auto mem = FreshPageMemory();
-    Require(body && phases.path != HistoryPreviewReadTimings::Path::Reused && phases.lookup + phases.materialize <= returned - began &&
+    Require(body && (phases.path == HistoryPreviewReadTimings::Path::Column ||
+                     phases.path == HistoryPreviewReadTimings::Path::IncrementalUtf16le) &&
+            phases.lookup + phases.materialize <= returned - began &&
             after.ReadOperationCount >= before.ReadOperationCount && after.ReadTransferCount >= before.ReadTransferCount,
             "Invalid fresh preview measurement");
     auto reference = db.Prepare(L"SELECT text_content FROM main.history_items WHERE id=?");
@@ -988,6 +991,32 @@ struct EditSetTextTrace {
     ~EditSetTextTrace() { ::RemoveWindowSubclass(edit, Observe, 1); }
 };
 
+// A packed history body lives in the side table when text_z is an empty BLOB.
+// Only inspect its declared size here. Full validation belongs in the timed read
+// and the independent SQL comparison after display, not in cohort selection.
+std::optional<int> SidePreviewBytes(Database& db, long long id) {
+    auto header = db.Prepare(L"SELECT substr(b.frame,1,18) FROM main.history_bodies b "
+        L"JOIN main.history_items h ON h.id=b.doc WHERE b.doc=? AND h.item_kind='text' AND length(h.text_z)=0");
+    header.Bind(1, id);
+    if (!header.Step()) return {};
+    const auto frame = header.ColumnBlob(0);
+    const auto bytes = ZSTD_getFrameContentSize(frame.data(), frame.size());
+    Require(bytes != ZSTD_CONTENTSIZE_ERROR && bytes != ZSTD_CONTENTSIZE_UNKNOWN && !(bytes & 1),
+            "Invalid selection preview frame header");
+    if (bytes > 64 * 1024 * 1024) return {};
+    return static_cast<int>(bytes);
+}
+
+void VerifySelectionPreview(Database& db, long long id, const std::wstring& body) {
+    auto reference = db.Prepare(HasPackedBodies(db)
+        ? L"SELECT CASE WHEN h.text_z IS NULL THEN h.text_content ELSE wc_unpack(b.frame) END "
+          L"FROM main.history_items h LEFT JOIN main.history_bodies b ON b.doc=h.id "
+          L"WHERE h.id=? AND h.item_kind='text' AND ((h.text_z IS NULL AND typeof(h.text_content)='text') OR length(h.text_z)=0)"
+        : L"SELECT text_content FROM main.history_items WHERE id=? AND item_kind='text' AND typeof(text_content)='text'");
+    reference.Bind(1, id);
+    Require(reference.Step() && body == reference.ColumnText(0), "Selection preview differs from native SQL");
+}
+
 Json MeasureSupersededPreview(RealFixture& f, Database& db, int bridge, std::pair<int, long long> from,
                               std::pair<int, long long> to) {
     auto& watch = *f.trace.switching;
@@ -1037,9 +1066,7 @@ Json MeasureSupersededPreview(RealFixture& f, Database& db, int bridge, std::pai
                     "Unexpected superseded preview sequence");
             const auto stale = std::count_if(watch.shows.begin(), watch.shows.end(), [&](const auto& seen) { return seen.lock() != body; });
             Require(!watch.shows.empty() && stale == 0, "Superseded preview showed a stale result");
-            auto reference = db.Prepare(L"SELECT text_content FROM main.history_items WHERE id=? AND item_kind='text' AND typeof(text_content)='text'");
-            reference.Bind(1, targetId);
-            Require(reference.Step() && *body == reference.ColumnText(0), "Superseded preview differs from native SQL");
+            VerifySelectionPreview(db, targetId, *body);
             if (switchItem) {
                 const auto& old = reads.front();
                 Require(old.id == from.second && !old.reusedObject && firstSelected <= old.began && old.began <= watch.signal &&
@@ -1081,23 +1108,31 @@ Json MeasureSelectionPreview(const std::wstring& path, const std::wstring& term,
     std::vector<int> shortRows;
     int largestBytes = 0;
     size_t largestSlot = 0;
+    const bool packed = HasPackedBodies(*db);
+    size_t sideTargets = 0;
     for (int i = 0; i < std::min(50, fixture.model.RowCount()); ++i) {
         const auto item = fixture.model.ActivePageItemAt(i);
         if (!item || !item->historyId || item->kind != ItemKind::Text || item->textContent.empty()) continue;
         if (item->textContent.size() < 512) { shortRows.push_back(i); continue; }
         if (targets.size() == 4) continue;
         const auto id = *item->historyId;
-        const auto bytes = db->HistoryTextByteCount(id);
+        auto bytes = db->HistoryTextByteCount(id);
+        const bool side = packed && !bytes;
+        if (side) bytes = SidePreviewBytes(*db, id);
         if (!bytes || *bytes <= 64 * 1024 || *bytes > 64 * 1024 * 1024) continue;
-        auto type = db->Prepare(L"SELECT 1 FROM main.history_items WHERE id=? AND item_kind='text' AND typeof(text_content)='text'");
-        type.Bind(1, id);
-        if (!type.Step()) continue;
+        if (side) ++sideTargets;
+        else {
+            auto type = db->Prepare(L"SELECT 1 FROM main.history_items WHERE id=? AND item_kind='text' AND typeof(text_content)='text'");
+            type.Bind(1, id);
+            if (!type.Step()) continue;
+        }
         Require(std::none_of(targets.begin(), targets.end(), [id](const auto& target) { return target.second == id; }),
                 "Selection preview cohort is not distinct");
         if (superseded && *bytes > largestBytes) { largestBytes = *bytes; largestSlot = targets.size(); }
         targets.emplace_back(i, id);
     }
     Require(targets.size() >= 2, "Selection preview requires multiple bounded long texts");
+    std::cerr << "phase=preview_cohort side_frames=" << sideTargets << " total=" << targets.size() << std::endl;
 
     int bridge = -1;
     for (const int i : shortRows) {
@@ -1148,9 +1183,7 @@ Json MeasureSelectionPreview(const std::wstring& path, const std::wstring& term,
                     selected <= read.began && read.began <= read.returned && read.returned <= shown &&
                     read.samePrevious == (scenario != "first") && (!read.reusedObject || scenario == "held"),
                     "Invalid selection preview handoff");
-            auto reference = db->Prepare(L"SELECT text_content FROM main.history_items WHERE id=? AND item_kind='text' AND typeof(text_content)='text'");
-            reference.Bind(1, id);
-            Require(reference.Step() && *body == reference.ColumnText(0), "Selection preview differs from native SQL");
+            VerifySelectionPreview(*db, id, *body);
             samples.push_back({{"slot", slot + 1}, {"scenario", scenario}, {"same_previous", read.samePrevious},
                 {"reused_object", read.reusedObject}, {"reference_equal", true}, {"read_calls", read.readCalls}, {"read_bytes", read.readBytes},
                 {"edit_set_text_calls", editTrace.calls}, {"edit_set_text_ms", std::chrono::duration<double, std::milli>(editTrace.elapsed).count()},

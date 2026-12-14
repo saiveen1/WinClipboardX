@@ -222,14 +222,28 @@ std::shared_ptr<const std::wstring> HistoryRepository::LoadSharedPreviewText(con
     auto loadStart = began;
     const bool packed = HasPackedBodies(db_);
     bool raw = !packed;
+    bool sideFrame = false;
     if (packed) {
-        auto marker = db_.Prepare(L"SELECT text_z IS NULL FROM history_items WHERE id=?");
+        auto marker = db_.Prepare(L"SELECT text_z IS NULL, length(text_z)=0, item_kind FROM history_items WHERE id=?");
         marker.Bind(1, id);
         if (!marker.Step()) return {};
         raw = marker.ColumnInt(0) != 0;
+        sideFrame = marker.ColumnInt(1) != 0;
+        if (sideFrame && ItemKindFromStorage(marker.ColumnText(2)) != ItemKind::Text) return {};
     }
     auto text = raw ? db_.TryReadLargeHistoryText(id, timings ? &loadStart : nullptr) : std::optional<std::wstring>{};
-    if (text) {
+    if (sideFrame) {
+        // Keep the statement alive while the decoder borrows the compressed BLOB.
+        // Avoid copying the full decoded value through a transient SQLite result.
+        if (db_.IsCancellationRequested()) throw std::runtime_error("History preview read cancelled");
+        auto side = db_.Prepare(kSideFrameSql);
+        side.Bind(1, id);
+        if (!side.Step()) throw std::runtime_error("Missing history preview frame");
+        const auto frame = side.ColumnBlob(0);
+        if (timings) loadStart = Clock::now();
+        text = DecodeBodyPreview(frame, [&] { return db_.IsCancellationRequested(); });
+        if (timings) *timings = {HistoryPreviewReadTimings::Path::SideFrame, loadStart - began, Clock::now() - loadStart};
+    } else if (text) {
         if (timings) *timings = {HistoryPreviewReadTimings::Path::IncrementalUtf16le, loadStart - began, Clock::now() - loadStart};
     } else {
         if (db_.IsCancellationRequested()) throw std::runtime_error("History preview read cancelled");

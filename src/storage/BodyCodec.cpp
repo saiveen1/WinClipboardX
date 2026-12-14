@@ -417,6 +417,29 @@ template<Op op> void Evaluate(sqlite3_context* ctx, int, sqlite3_value** argv) n
 }
 } // namespace
 
+std::wstring DecodeBodyPreview(std::string_view frame, const std::function<bool()>& cancelled) {
+    const auto check = [&] {
+        if (cancelled && cancelled()) throw std::runtime_error("History preview read cancelled");
+    };
+    check();
+    const Frame packed{reinterpret_cast<const unsigned char*>(frame.data()), frame.size()};
+    const auto bytes = RawSize(packed);
+    constexpr size_t chunkBytes = 128 * 1024;
+    std::unique_ptr<wchar_t[]> chunk(new wchar_t[chunkBytes / sizeof(wchar_t)]);
+    std::wstring text;
+    text.reserve(bytes / sizeof(wchar_t));
+    wchar_t high = 0;
+    DecodeChunks(packed, bytes, chunk.get(), chunkBytes, [&](std::wstring_view part) {
+        check();
+        ValidateChunk(part, high);
+        text.append(part);
+        return true;
+    });
+    RequireText(!high, "Invalid trailing UTF-16 surrogate");
+    check();
+    return text;
+}
+
 BodyProjection ProjectBodyFrame(std::string_view frame, int chars, std::wstring_view literal) {
     Require(chars > 0 && chars <= kMaxPrefix && !literal.empty(), "Invalid search projection");
     const Frame packed{reinterpret_cast<const unsigned char*>(frame.data()), frame.size()};

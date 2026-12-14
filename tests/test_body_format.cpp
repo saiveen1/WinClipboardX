@@ -141,6 +141,10 @@ TEST_CASE("body format: large projections preserve deep hits and validate beyond
     check(body, L"🍬a", true);
     const auto frame = checkedFrame(body);
     const auto active = [] { return false; };
+    CHECK(bool(DecodeBodyPreview(frame, active) == body));
+    int previewChecks = 0;
+    CHECK_THROWS_WITH(DecodeBodyPreview(frame, [&] { return ++previewChecks == 3; }), "History preview read cancelled");
+    CHECK(previewChecks == 3);
     REQUIRE(TryPrimeBodyFrame(frame, 512, L"needle", active));
     int checks = 0;
     CHECK_FALSE(TryPrimeBodyFrame(frame, 512, L"needle", [&] { return ++checks == 3; }));
@@ -148,6 +152,9 @@ TEST_CASE("body format: large projections preserve deep hits and validate beyond
     CHECK_FALSE(TryPrimeBodyFrame(frame, 512, L"absent", active));
     auto corrupt = frame;
     corrupt.back() ^= 1;
+    CHECK_THROWS_AS(DecodeBodyPreview(corrupt, active), std::runtime_error);
+    CHECK_THROWS_AS(DecodeBodyPreview(frame + frame, active), std::runtime_error);
+    CHECK_THROWS_AS(DecodeBodyPreview(std::string_view(frame).substr(0, frame.size() - 1), active), std::runtime_error);
     CHECK_THROWS_AS(ProjectBodyFrame(corrupt, 512, L"needle"), std::runtime_error);
     CHECK_THROWS_AS(TryPrimeBodyFrame(corrupt, 512, L"needle", active), std::runtime_error);
     // A matching successor can keep the tail running, but never bypass integrity checks.
@@ -160,9 +167,11 @@ TEST_CASE("body format: large projections preserve deep hits and validate beyond
     CHECK(checkpoints > 3);
     auto malformed = body;
     malformed[boundary] = L'x'; // High surrogate at the end of the first chunk.
+    CHECK_THROWS_AS(DecodeBodyPreview(checkedFrame(malformed), active), std::runtime_error);
     CHECK_THROWS_AS(ProjectBodyFrame(checkedFrame(malformed), 512, L"needle"), std::runtime_error);
     malformed = body;
     malformed.back() = 0xdc00;
+    CHECK_THROWS_AS(DecodeBodyPreview(checkedFrame(malformed), active), std::runtime_error);
     CHECK_THROWS_AS(ProjectBodyFrame(checkedFrame(malformed), 512, L"needle"), std::runtime_error);
     for (auto offset : {boundary - 100, boundary - 2, boundary + 1, threshold - 5}) {
         std::wstring deep(threshold + 1, L'x');
@@ -258,7 +267,9 @@ TEST_CASE("body format: threshold, update, nested rollback, missing and corrupt 
     db->Execute("SAVEPOINT check_body"); update(L"xy"); CHECK(scalar(*db,L"SELECT count(*) FROM history_bodies")==0);
     db->Execute("ROLLBACK TO check_body; RELEASE check_body"); auto value=h.ReadPreviewText(id); REQUIRE(value); CHECK(bool(*value==large));
     db->Execute("SAVEPOINT corrupt; UPDATE history_bodies SET frame=x'1234'"); CHECK_THROWS_AS(h.GetById(id),std::runtime_error);
+    CHECK_THROWS_AS(h.LoadSharedPreviewText(id), std::runtime_error);
     db->Execute("ROLLBACK TO corrupt; RELEASE corrupt; SAVEPOINT missing; DELETE FROM history_bodies");
+    CHECK_THROWS_AS(h.LoadSharedPreviewText(id), std::runtime_error);
     CHECK_THROWS_AS(h.GetById(id),std::runtime_error); db->Execute("ROLLBACK TO missing; RELEASE missing");
     auto nul=sample(4096); nul+=L'\0'; nul+=L"hiddenneedle"; update(nul);
     auto text=h.ReadPreviewText(id); REQUIRE(text); CHECK(bool(*text==nul));

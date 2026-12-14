@@ -52,7 +52,7 @@ struct HistoryPageTimings {
 
 struct HistoryPreviewReadTimings {
     using Clock = std::chrono::steady_clock;
-    enum class Path { Column, IncrementalUtf16le, Reused } path = Path::Column;
+    enum class Path { Column, IncrementalUtf16le, SideFrame, Reused } path = Path::Column;
     Clock::duration lookup{}, materialize{};
 };
 
