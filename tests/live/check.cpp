@@ -235,6 +235,14 @@ void CheckDatabase(const std::filesystem::path& path) {
         Require(checkHistorySearch(primed, L"conn", limit) == hint.totalCount);
         Require(primeTimings.countPath == HistoryPageTimings::CountPath::ExactCache);
         Require(checkHistorySearch(primed, L"connect", freshLimit) == matchCount);
+        // A backspace does not trigger a new hint. Check both a shorter extension
+        // and the saved prefix against the independent original rows.
+        Require(checkHistorySearch(primed, L"connec", limit) == expected[5].count);
+        Require(primeTimings.countPath == HistoryPageTimings::CountPath::Narrow &&
+                primeTimings.candidateCount == hint.totalCount);
+        Require(checkHistorySearch(primed, L"conn", limit) == hint.totalCount);
+        Require(primeTimings.countPath == HistoryPageTimings::CountPath::ExactCache);
+        std::cerr << "[real/read-only] backspace_narrow_and_exact=1\n";
         std::cerr << "[real/read-only] repeated_prime_count_hit=1\n";
     }
     HistoryPageTimings mediumTimings;

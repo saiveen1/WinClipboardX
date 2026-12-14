@@ -664,6 +664,59 @@ TEST_CASE("repeated history hints keep only one complete sparse prefix in the sa
     hint(L"synt", 600, Path::Full);
 }
 
+TEST_CASE("history suffix edits reuse the complete saved prefix without losing other matches") {
+    using namespace winclipboardx;
+    using Path = HistoryPageTimings::CountPath;
+    auto db = Database::OpenInMemory();
+    db->Execute("INSERT INTO history_items(id,item_kind,text_content,search_terms,image_rel_path,dedup_key,order_rank,created_at,updated_at) VALUES"
+        "(1,'text','xxNestIng','',NULL,'a',1,1,1),"
+        "(2,'text','alias','nested',NULL,'b',2,2,2),"
+        "(3,'image',NULL,'','nested.png','c',3,3,3),"
+        "(4,'text','nest','',NULL,'d',4,4,4)");
+    HistoryPageTimings t;
+    HistoryRepository h(*db, &t);
+    const auto prime = [&](const std::wstring& word) {
+        return h.ListPage(0, 0, word, {}, 512, HistorySortMode::ListOrder, 50).totalCount;
+    };
+    const auto edit = [&](const std::wstring& word, Path path, std::optional<ItemKind> kind = {}) {
+        const auto expected = OriginalHistorySearch(*db, word, kind);
+        const auto page = h.ListPage(0, 50, word, kind, 512);
+        CHECK(t.countPath == path);
+        CHECK(page.totalCount == static_cast<int>(expected.size()));
+        REQUIRE(page.size() == expected.size());
+        for (size_t i = 0; i < expected.size(); ++i) CHECK(page[i].id == expected[i]);
+    };
+    REQUIRE(prime(L"nest") == 4);
+    edit(L"nesting", Path::Narrow);
+    edit(L"neste", Path::Narrow); // Both the FTS alias and the image return.
+    CHECK(t.candidateCount == 4);
+    edit(L"nested", Path::Narrow);
+    CHECK(t.candidateCount == 2); // Prefer the complete active set.
+    edit(L"NEsT", Path::ExactCache);
+    edit(L"nesting", Path::Narrow);
+    edit(L"nest", Path::Full, ItemKind::Image);
+    edit(L"nested", Path::Full, ItemKind::Text);
+    edit(L"ne_t", Path::Full);
+    edit(L"nest%", Path::Full);
+    edit(L"nes", Path::Full);
+    edit(L"", Path::Full);
+    edit(L"nested", Path::Narrow);
+    db->Execute("BEGIN");
+    edit(L"nest", Path::Full);
+    db->Execute("ROLLBACK");
+    edit(L"nesting", Path::Full);
+    REQUIRE(prime(L"nest") == 4);
+    edit(L"nesting", Path::Narrow);
+    auto writer = db->Clone();
+    writer->Execute("UPDATE history_items SET text_content='plain' WHERE id=4");
+    edit(L"nest", Path::Full);
+    REQUIRE(prime(L"none") == 0);
+    edit(L"", Path::Full);
+    edit(L"nonempty", Path::Narrow);
+    CHECK(t.candidateCount == 0);
+    edit(L"none", Path::ExactCache);
+}
+
 TEST_CASE("identical in-flight counts yield to the page before starting a speculative frame") {
     using namespace winclipboardx;
     auto db = Database::OpenInMemory();

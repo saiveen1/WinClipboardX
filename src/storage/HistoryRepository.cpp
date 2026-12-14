@@ -388,17 +388,18 @@ HistoryQueryPage HistoryRepository::ListPage(
     const bool prime = canCache && !limit && primeHistoryRows > 0 && !offset && !kindFilter &&
         sortMode == HistorySortMode::ListOrder && textPreviewLength == 512 && needle.size() == 4 &&
         UsePackedLiteral(queryPlan, packed);
-    // Clearing the search and loading the suffix both replace the active count.
-    // Restore only an identical hint in the same pinned snapshot; a new suffix
-    // still narrows the complete set with the original predicates.
+    // Backspacing or replacing a suffix may skip the typing hint entirely. The
+    // saved count is complete and unfiltered, and only valid in this snapshot.
     if (primedCount_ && (!canCache || !(primedCount_->token == token) || (prime && primedCount_->query != needle)))
         primedCount_.reset();
-    if (prime && primedCount_) countCache_ = primedCount_;
+    const auto* savedPrefix = primedCount_ && !kindFilter ? &*primedCount_ : nullptr;
+    const bool currentValid = countCache_ && countCache_->token == token && countCache_->kindFilter == kindFilter;
+    const bool exact = currentValid && countCache_->query == needle;
     HistoryQueryPage page;
     bool useCjkCandidates = false;
     std::vector<long long> collectedIds;
-    if (countCache_.has_value() && countCache_->token == token &&
-        countCache_->query == queryPlan.normalizedQuery && countCache_->kindFilter == kindFilter) {
+    if (exact || (savedPrefix && savedPrefix->query == needle)) {
+        if (!exact) countCache_ = *savedPrefix;
         if (timings_) timings_->countPath = HistoryPageTimings::CountPath::ExactCache;
         page.totalCount = countCache_->totalCount;
         useCjkCandidates = countCache_->useCjkCandidates;
@@ -411,19 +412,22 @@ HistoryQueryPage HistoryRepository::ListPage(
             return encoding.Step() && encoding.ColumnText(0) == L"UTF-16le";
         };
         bool asciiBodyPrefilter = false;
-        if (canCache && countCache_ && countCache_->token == token &&
-            countCache_->kindFilter == kindFilter &&
-            countCache_->matchedIds.size() == static_cast<size_t>(countCache_->totalCount) &&
-            IsAsciiWordExtension(countCache_->query, queryPlan.normalizedQuery)) {
+        // Prefer the active candidates. A shorter edit cannot use a longer result
+        // set, but can still extend the saved word. Always recheck all predicates.
+        const CountCache* candidates = nullptr;
+        if (currentValid && countCache_->matchedIds.size() == static_cast<size_t>(countCache_->totalCount) &&
+            IsAsciiWordExtension(countCache_->query, needle)) candidates = &*countCache_;
+        else if (savedPrefix && IsAsciiWordExtension(savedPrefix->query, needle)) candidates = savedPrefix;
+        if (candidates) {
             if (timings_) {
                 timings_->countPath = HistoryPageTimings::CountPath::Narrow;
-                timings_->candidateCount = countCache_->totalCount;
+                timings_->candidateCount = candidates->totalCount;
             }
-            if (!countCache_->matchedIds.empty()) {
+            if (!candidates->matchedIds.empty()) {
                 // A medium prefix can still leave large non-FTS bodies to transcode for LIKE.
-                asciiBodyPrefilter = countCache_->totalCount > kSparsePageIdLimit && canScreenBody() &&
+                asciiBodyPrefilter = candidates->totalCount > kSparsePageIdLimit && canScreenBody() &&
                                      !HasBroadFtsMatches(db_, queryPlan, L"history_fts");
-                auto sql = AppendMatchedRowIds(L"SELECT id FROM history_items NOT INDEXED ", L"id", countCache_->matchedIds);
+                auto sql = AppendMatchedRowIds(L"SELECT id FROM history_items NOT INDEXED ", L"id", candidates->matchedIds);
                 auto statement = db_.Prepare(AppendHistoryFilters(packed, std::move(sql), queryPlan, kindFilter, false, true, asciiBodyPrefilter));
                 int bind = 1;
                 BindHistoryFilters(packed, statement, bind, queryPlan, kindFilter, false, asciiBodyPrefilter);
