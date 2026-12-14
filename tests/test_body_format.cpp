@@ -74,6 +74,48 @@ TEST_CASE("body format: validate UTF-16 across packed blocks, tails and early hi
     CHECK(withNul.window == std::wstring(L"x\0hidden", 8));
 }
 
+TEST_CASE("body format: packed ASCII matching agrees with LIKE at every lane and NUL boundary") {
+    auto db = Database::OpenInMemory();
+    auto query = db->Prepare(L"SELECT wc_contains(wc_pack(?1),?2), ?1 LIKE ('%' || ?2 || '%')");
+    const auto check = [&](const std::wstring& body, const std::wstring& word) {
+        query.Bind(1, body);
+        query.Bind(2, word);
+        REQUIRE(query.Step());
+        CHECK(query.ColumnInt(0) == query.ColumnInt(1));
+        query.Reset();
+    };
+    const std::wstring tail(256, L'.'); // Ensure wc_pack always yields a frame.
+    for (const auto& word : std::vector<std::wstring>{L"1", L"a", L"2Z", L"3A9", L"AbC123", L"9" + std::wstring(62, L'z') + L"8"}) {
+        auto mixed = word;
+        for (auto& c : mixed) {
+            if (c >= L'A' && c <= L'Z') c += 32;
+            else if (c >= L'a' && c <= L'z') c -= 32;
+        }
+        for (size_t lane = 0; lane < 8; ++lane) {
+            const auto head = tail + std::wstring(lane, L'.');
+            check(head + mixed, word);
+            check(head + mixed + tail, word);
+            check(head + mixed + L'\0' + tail, word);
+            check(head + L'\0' + mixed + tail, word);
+            check(head + mixed.substr(0, mixed.size() / 2) + L'\0' + mixed + tail, word);
+            auto decoy = mixed;
+            decoy[0] = static_cast<wchar_t>(decoy[0] & ~0x20);
+            if (mixed[0] <= L'9') check(head + decoy + tail, word);
+            decoy = mixed;
+            decoy.back() = static_cast<wchar_t>(decoy.back() & ~0x20);
+            if (mixed.back() <= L'9') check(head + decoy + tail, word);
+        }
+    }
+    check(tail + L"ab\x11" L"cd", L"ab1cd");
+    check(tail + L"a表cAbC", L"abc");
+    for (const auto& word : std::vector<std::wstring>{L"", L"a_b", L"表", std::wstring(65, L'z')}) {
+        auto invalid = db->Prepare(L"SELECT wc_contains(wc_pack(?1),?2)");
+        invalid.Bind(1, tail);
+        invalid.Bind(2, word);
+        CHECK_THROWS_AS(invalid.Step(), std::runtime_error);
+    }
+}
+
 TEST_CASE("body format: large projections preserve deep hits and validate beyond early ones") {
     constexpr size_t boundary = 65536, threshold = 1024 * 1024;
     auto db = Database::OpenInMemory();

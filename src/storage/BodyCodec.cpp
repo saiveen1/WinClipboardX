@@ -170,14 +170,43 @@ wchar_t Fold(wchar_t c) { return c >= L'A' && c <= L'Z' ? static_cast<wchar_t>(c
 bool Contains(std::wstring_view body, std::wstring_view literal) {
     Require(!literal.empty() && literal.size() <= 64, "Invalid body search literal length");
     std::array<wchar_t, 64> word{};
-    std::array<size_t, 128> shift;
     const auto n = literal.size();
-    shift.fill(n);
     for (size_t i = 0; i < n; ++i) {
         const wchar_t c = word[i] = Fold(literal[i]);
         Require((c >= L'a' && c <= L'z') || (c >= L'0' && c <= L'9'), "Body search requires an ASCII alphanumeric literal");
-        if (i + 1 < n) shift[c] = n - 1 - i;
     }
+#if defined(__SSE2__) || defined(_M_X64)
+    // Check eight starts at once. ORing 0x20 is a filter only: it can turn a
+    // control character into a digit, so verify all units of each candidate.
+    const auto first = _mm_set1_epi16(word[0]);
+    const auto last = _mm_set1_epi16(word[n - 1]);
+    const auto bit = _mm_set1_epi16(0x20);
+    const auto matches = [&](const wchar_t* p) {
+        for (size_t i = 0; i < n; ++i) if (Fold(p[i]) != word[i]) return false;
+        return true;
+    };
+    while (body.size() >= n + 7) {
+        __m128i starts, ends;
+        std::memcpy(&starts, body.data(), sizeof(starts));
+        // LIKE stops at NUL. Leave this group for the scalar tail. A match
+        // starting in an earlier group cannot straddle NUL in an ASCII word.
+        if (_mm_movemask_epi8(_mm_cmpeq_epi16(starts, _mm_setzero_si128()))) break;
+        std::memcpy(&ends, body.data() + n - 1, sizeof(ends));
+        const auto candidates = _mm_and_si128(_mm_cmpeq_epi16(_mm_or_si128(starts, bit), first),
+                                              _mm_cmpeq_epi16(_mm_or_si128(ends, bit), last));
+        auto p = body.data();
+        for (int mask = _mm_movemask_epi8(candidates); mask; mask >>= 2, ++p)
+            if ((mask & 1) && matches(p)) return true;
+        body.remove_prefix(8);
+    }
+    while (body.size() >= n && body.front()) {
+        if (matches(body.data())) return true;
+        body.remove_prefix(1);
+    }
+#else
+    std::array<size_t, 128> shift;
+    shift.fill(n);
+    for (size_t i = 0; i + 1 < n; ++i) shift[word[i]] = n - 1 - i;
     const size_t length = std::min(body.size(), body.find(L'\0'));
     for (size_t end = n; end <= length;) {
         size_t k = n;
@@ -186,6 +215,7 @@ bool Contains(std::wstring_view body, std::wstring_view literal) {
         const auto last = Fold(body[end - 1]);
         end += last < 128 ? shift[last] : n;
     }
+#endif
     return false;
 }
 
