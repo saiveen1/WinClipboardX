@@ -2,6 +2,7 @@
 
 #include "core/SearchNormalizer.h"
 #include "core/ContentFingerprint.h"
+#include "core/HistoryPrimeHandoff.h"
 #include "storage/BodyCodec.h"
 #include "storage/SearchCandidates.h"
 #include "storage/HistoryProjection.h"
@@ -467,6 +468,7 @@ HistoryQueryPage HistoryRepository::ListPage(
     }
     if (prime && !primedCount_ && page.totalCount <= kSparsePageIdLimit &&
         countCache_->matchedIds.size() == static_cast<size_t>(page.totalCount)) primedCount_ = countCache_;
+    if (handoff) handoff->CountReady();
     if (timings_) timings_->countReady = std::chrono::steady_clock::now();
     if (page.totalCount == 0 || offset >= page.totalCount || (limit == 0 && primeHistoryRows <= 0)) {
         return page;

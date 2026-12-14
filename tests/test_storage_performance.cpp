@@ -1,6 +1,7 @@
 #include <doctest/doctest.h>
 
 #include "LegacySchemaFixture.h"
+#include "core/HistoryPrimeHandoff.h"
 #include "storage/Database.h"
 #include "storage/Schema.h"
 #include "storage/HistoryRepository.h"
@@ -661,6 +662,45 @@ TEST_CASE("repeated history hints keep only one complete sparse prefix in the sa
     CHECK_THROWS_AS(history.ListPage(0, 0, L"synt", {}, 512, HistorySortMode::ListOrder, 50), std::runtime_error);
     db->SetCancellationCheck({});
     hint(L"synt", 600, Path::Full);
+}
+
+TEST_CASE("identical in-flight counts yield to the page before starting a speculative frame") {
+    using namespace winclipboardx;
+    auto db = Database::OpenInMemory();
+    HistoryPageTimings timings;
+    HistoryRepository history(*db, &timings);
+    InsertSearchFixture(*db);
+    history.InsertText(L"Needle" + std::wstring(132000, L'x'), L"large", false, 1000);
+    REQUIRE(Scalar(*db, L"SELECT count(*) FROM history_bodies") == 1);
+    HistoryPrimeHandoff handoff(L"need");
+    handoff.SetSuccessor(L"need");
+    int continued = 0, yielded = 0;
+    db->SetCancellationCheck([&] {
+        if (handoff.CanFinish()) { ++continued; return false; }
+        ++yielded;
+        return true;
+    });
+    const auto hint = history.ListPage(0, 0, L"need", {}, 512, HistorySortMode::ListOrder, 50, &handoff);
+    db->SetCancellationCheck({});
+    REQUIRE(continued > 0);
+    CHECK(yielded == 1);
+    CHECK_FALSE(handoff.CanFinish());
+    CHECK(hint.empty());
+    CHECK(hint.totalCount == 1);
+    CHECK_FALSE(timings.primedFrame);
+    SUBCASE("unchanged snapshot") {
+        const auto page = history.ListPage(0, 50, L"need", {}, 512);
+        REQUIRE(page.size() == 1);
+        CHECK(timings.countPath == HistoryPageTimings::CountPath::ExactCache);
+        CHECK(timings.sparse.sharedFrameRows == 1);
+        CHECK(page.front().searchPreview.find(L"Needle") == 0);
+    }
+    SUBCASE("external write before dispatch") {
+        auto writer = db->Clone();
+        writer->Execute("UPDATE history_items SET text_content='needle' WHERE id=1");
+        CHECK(history.ListPage(0, 50, L"need", {}, 512).totalCount == 2);
+        CHECK(timings.countPath == HistoryPageTimings::CountPath::Full);
+    }
 }
 
 TEST_CASE("incremental sparse searches avoid a second full count scan") {

@@ -83,7 +83,7 @@ void MainWindowContentModel::EnableAsync(PageLoaderFactory factory, std::functio
                 if (!loader) loader = factory();
                 if (!loader) throw std::runtime_error("Page loader unavailable");
                 if (job.request.limit == 0 && job.request.primeHandoff) {
-                    // Only a zero-row hint can keep validating its tail for the very next search.
+                    // Only a zero-row hint can finish the same count or a matching excerpt.
                     // Acquiring the generation publishes the UI's one-shot successor to this worker.
                     const std::weak_ptr<HistoryPrimeHandoff> hint = job.request.primeHandoff;
                     loader->SetCancellationCheck([state, expected = job.generation, hint] {
@@ -243,7 +243,7 @@ void MainWindowContentModel::PrimeSearchCount(const std::wstring& prefix) {
         std::lock_guard<std::mutex> lock(async_->mutex);
         if (!async_->jobs.empty()) return; // Never displace visible work.
         if (request.primeHistoryRows > 0 && prefix.size() == 4) {
-            request.primeHandoff = std::make_shared<HistoryPrimeHandoff>();
+            request.primeHandoff = std::make_shared<HistoryPrimeHandoff>(prefix);
             async_->pendingPrime = request.primeHandoff;
         }
         async_->jobs.push_back({async_->generation.load(), activeTab_, -1, std::move(request), std::nullopt});

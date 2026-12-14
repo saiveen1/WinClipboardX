@@ -10,7 +10,7 @@ try {
     $entry = Join-Path $scripts 'run-check.ps1'
     Copy-Item -LiteralPath (Join-Path (Split-Path $PSScriptRoot) 'run-check.ps1') -Destination $entry
     function Assert-Run([string]$check, [string]$body, [int]$expected, [string]$detail, [string[]]$options = @()) {
-        $name = if ($check -in 'Performance','QueuedSearch','FreshPage','SelectionPreview','SupersededPreview') { 'measure-performance.ps1' } else { 'test-debug.ps1' }
+        $name = if ($check -in 'Performance','QueuedSearch','TypedPrefix','FreshPage','SelectionPreview','SupersededPreview') { 'measure-performance.ps1' } else { 'test-debug.ps1' }
         [IO.File]::WriteAllText((Join-Path $scripts $name), $body)
         $output = & (Join-Path $PSHOME 'pwsh.exe') -NoProfile -NonInteractive -File $entry $check @options 2>&1 | Out-String
         if ($LASTEXITCODE -ne $expected -or -not $output.Contains($detail)) {
@@ -164,6 +164,16 @@ $report = Join-Path $PSScriptRoot 'results.json'
 Get-Item -LiteralPath $report
 '@
     Assert-Run Performance $publish 0 '[Performance] verified.' @('-SkipBuild','-EnforceBudgets')
+    $typedPrefix = @'
+param([string]$Term, [switch]$PassThru, [switch]$SkipBuild)
+if ($Term -cne 'conn' -or !$PassThru -or !$SkipBuild) { throw 'Typed prefix options did not arrive.' }
+$report = Join-Path $PSScriptRoot 'results.json'
+[IO.File]::WriteAllText($report, '{}')
+Get-Item -LiteralPath $report
+'@
+    Assert-Run TypedPrefix $typedPrefix 0 '[TypedPrefix] verified.' @('-SkipBuild')
+    Assert-Run TypedPrefix "Write-Host 'no report'" 1 'Missing validated performance report'
+    Assert-NoLaunch TypedPrefix @{EnforceBudgets=$true} '-EnforceBudgets requires Performance.'
     $publishFresh = @'
 param([switch]$FreshPage, [switch]$PassThru, [switch]$SkipBuild, [string]$MappingMiB, [switch]$PreviewMiss)
 if (!$FreshPage -or !$PassThru) { throw 'Fresh-page worker options did not arrive.' }

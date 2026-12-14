@@ -860,7 +860,7 @@ TEST_CASE("prefix count priming runs on the worker without publishing a page") {
     CHECK(model.Search().empty());
 }
 
-TEST_CASE("prefix count priming can finish only a matching first hit for the next search") {
+TEST_CASE("prefix count priming can finish only the same count or a matching first hit for the next search") {
     struct Gate {
         std::promise<void> entered, release, published;
         std::promise<bool> cancelled;
@@ -873,7 +873,10 @@ TEST_CASE("prefix count priming can finish only a matching first hit for the nex
         void SetCancellationCheck(std::function<bool()> check) override { cancelled = std::move(check); }
         HistoryPageResult LoadHistoryPage(const ClipboardPageRequest& r) const override {
             if (r.limit) return SyntheticLoader::LoadHistoryPage(r);
-            if (!gate.hit.empty() && r.primeHandoff) r.primeHandoff->NoteHit(gate.hit);
+            if (!gate.hit.empty() && r.primeHandoff) {
+                r.primeHandoff->CountReady();
+                r.primeHandoff->NoteHit(gate.hit);
+            }
             gate.entered.set_value();
             if (gate.release.get_future().wait_for(std::chrono::seconds(3)) == std::future_status::ready)
                 gate.cancelled.set_value(cancelled());
@@ -885,7 +888,12 @@ TEST_CASE("prefix count priming can finish only a matching first hit for the nex
     bool keep = false;
     SUBCASE("matching extension") { keep = true; }
     SUBCASE("unchanged word") { next = L"conn"; keep = true; }
-    SUBCASE("still counting") { gate.hit.clear(); }
+    SUBCASE("still counting a shorter prefix") { gate.hit.clear(); }
+    SUBCASE("still counting the identical word") { gate.hit.clear(); next = L"conn"; keep = true; }
+    SUBCASE("still counting an unrelated word of the same length") { gate.hit.clear(); next = L"test"; }
+    SUBCASE("identical count then another dispatch") { gate.hit.clear(); next = L"conn"; followUp = FollowUp::Replace; }
+    SUBCASE("identical count then refresh") { gate.hit.clear(); next = L"conn"; followUp = FollowUp::Refresh; }
+    SUBCASE("identical count then hide") { gate.hit.clear(); next = L"conn"; followUp = FollowUp::Hide; }
     SUBCASE("shorter prefix") { next = L"con"; }
     SUBCASE("different word") { next = L"test"; }
     SUBCASE("same prefix but a later hit") { next = L"connector"; }

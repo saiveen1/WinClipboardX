@@ -1,7 +1,7 @@
 #requires -Version 7.0
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory, Position=0, ParameterSetName='Run')][ValidateSet('Test','ReleaseTest','Regression','Performance','PageDiagnostic','ReportProtocol','LauncherProtocol','QueuedSearch','FreshPage','FreshPrefix','SelectionPreview','SupersededPreview','PrefixFirst','PrefixIds','SpaceTrial','SpaceRead','ReferenceCreate','ReferenceVerify','ReferenceMeasure','PortableRelease')][string]$Check,
+    [Parameter(Mandatory, Position=0, ParameterSetName='Run')][ValidateSet('Test','ReleaseTest','Regression','Performance','PageDiagnostic','ReportProtocol','LauncherProtocol','QueuedSearch','TypedPrefix','FreshPage','FreshPrefix','SelectionPreview','SupersededPreview','PrefixFirst','PrefixIds','SpaceTrial','SpaceRead','ReferenceCreate','ReferenceVerify','ReferenceMeasure','PortableRelease')][string]$Check,
     [Parameter(ParameterSetName='Run')][switch]$SkipBuild,
     [Parameter(ParameterSetName='Run')][switch]$EnforceBudgets,
     [Parameter(ParameterSetName='Run')][ValidateSet('0','128','256','512')][string]$MappingMiB,
@@ -14,7 +14,7 @@ $ErrorActionPreference = 'Stop'
 if (-not $IsWindows) { throw 'This check launcher requires Windows and PowerShell 7.' }
 function Assert-CheckOptions {
     if ($EnforceBudgets -and $Check -ne 'Performance') { throw '-EnforceBudgets requires Performance.' }
-    if ($SkipBuild -and $Check -notin 'Performance','QueuedSearch','FreshPage','FreshPrefix','SelectionPreview','SupersededPreview','PrefixFirst','PrefixIds') { throw '-SkipBuild requires a performance check that supports it.' }
+    if ($SkipBuild -and $Check -notin 'Performance','QueuedSearch','TypedPrefix','FreshPage','FreshPrefix','SelectionPreview','SupersededPreview','PrefixFirst','PrefixIds') { throw '-SkipBuild requires a performance check that supports it.' }
     if ($mappingSpecified -and $Check -ne 'FreshPage') { throw '-MappingMiB requires FreshPage.' }
     if ($PreviewMiss -and $Check -ne 'FreshPage') { throw '-PreviewMiss requires FreshPage.' }
     if ($PreviewMiss -and $mappingSpecified) { throw '-PreviewMiss cannot be combined with -MappingMiB.' }
@@ -39,7 +39,7 @@ if ($worker) {
     try {
         $writer.WriteLine("[worker] started pid=$PID")
         $request = Get-Content -LiteralPath $requestFile -Raw | ConvertFrom-Json
-        if ($request.check -notin 'Test','ReleaseTest','Regression','Performance','PageDiagnostic','ReportProtocol','LauncherProtocol','QueuedSearch','FreshPage','FreshPrefix','SelectionPreview','SupersededPreview','PrefixFirst','PrefixIds','SpaceTrial','SpaceRead','ReferenceCreate','ReferenceVerify','ReferenceMeasure','PortableRelease' -or
+        if ($request.check -notin 'Test','ReleaseTest','Regression','Performance','PageDiagnostic','ReportProtocol','LauncherProtocol','QueuedSearch','TypedPrefix','FreshPage','FreshPrefix','SelectionPreview','SupersededPreview','PrefixFirst','PrefixIds','SpaceTrial','SpaceRead','ReferenceCreate','ReferenceVerify','ReferenceMeasure','PortableRelease' -or
             $request.skipBuild -isnot [bool] -or $request.enforceBudgets -isnot [bool] -or
             $request.filter -isnot [string] -or $request.sourceFile -isnot [string]) {
             throw 'Invalid check request.'
@@ -68,7 +68,7 @@ if ($worker) {
         $referencePassed = $false
         $portablePassed = $false
         $report = $null
-        $requiresReport = $Check -in 'Performance','QueuedSearch','FreshPage','FreshPrefix','SelectionPreview','SupersededPreview','PrefixFirst','PrefixIds'
+        $requiresReport = $Check -in 'Performance','QueuedSearch','TypedPrefix','FreshPage','FreshPrefix','SelectionPreview','SupersededPreview','PrefixFirst','PrefixIds'
         $reportName = switch ($Check) {
             'QueuedSearch' { 'queued-suffix.json' }
             'FreshPage' { 'fresh-page.json' }
@@ -107,6 +107,7 @@ if ($worker) {
             elseif ($Check -eq 'LauncherProtocol') { & (Join-Path $PSScriptRoot 'tests/test-run-check.ps1') }
             elseif ($Check -eq 'PageDiagnostic') { & (Join-Path $PSScriptRoot 'measure-performance.ps1') -PageDiagnostic }
             elseif ($Check -eq 'QueuedSearch') { & (Join-Path $PSScriptRoot 'measure-performance.ps1') -QueuedSuffixDiagnostic -PassThru -SkipBuild:$SkipBuild }
+            elseif ($Check -eq 'TypedPrefix') { & (Join-Path $PSScriptRoot 'measure-performance.ps1') -Term 'conn' -PassThru -SkipBuild:$SkipBuild }
             elseif ($Check -eq 'FreshPrefix') { & (Join-Path $PSScriptRoot 'measure-performance.ps1') -FreshPage -Term 'con' -PassThru -SkipBuild:$SkipBuild }
             elseif ($Check -eq 'FreshPage') {
                 $options = @{FreshPage=$true; PassThru=$true; SkipBuild=$SkipBuild}

@@ -9,10 +9,16 @@ namespace winclipboardx {
 // provisional hit. This is a scheduling hint, never a substitute for validation.
 class HistoryPrimeHandoff {
 public:
+    explicit HistoryPrimeHandoff(std::wstring_view pendingCount = {}) : pendingCount_(pendingCount) {}
+
     // UI thread, once, before publishing the next generation.
     void SetSuccessor(std::wstring_view query) {
         if (query.size() >= 4 && query.size() <= 64) successor_ = query;
     }
+
+    // Worker thread. Once the complete count is cached, an identical dispatch
+    // should fetch its page, not start new speculative work ahead of it.
+    void CountReady() noexcept { pendingCount_.clear(); }
 
     // Worker thread, only after finding a complete first-hit window in block one.
     void NoteHit(std::wstring_view hit) {
@@ -22,7 +28,9 @@ public:
 
     // Worker thread, only after acquiring the next generation.
     bool CanFinish() const noexcept {
-        if (successor_.empty() || successor_.size() > hitWord_.size()) return false;
+        if (successor_.empty()) return false;
+        if (successor_ == pendingCount_) return true;
+        if (successor_.size() > hitWord_.size()) return false;
         const auto fold = [](wchar_t c) { return c >= L'A' && c <= L'Z' ? c + (L'a' - L'A') : c; };
         for (size_t i = 0; i < successor_.size(); ++i) {
             if (fold(successor_[i]) != fold(hitWord_[i])) return false;
@@ -31,7 +39,7 @@ public:
     }
 
 private:
-    std::wstring successor_, hitWord_;
+    std::wstring pendingCount_, successor_, hitWord_;
 };
 
 } // namespace winclipboardx

@@ -80,6 +80,8 @@ If CI failed before publishing, fix the workflow on `main` and run it from `main
 
 The first two checks fail if the real store cannot be opened safely; the isolated check does not substitute for either. Do not share clipboard contents, databases, or local test reports in issues or commits.
 
+Run `pwsh -NoProfile -File ./scripts/run-check.ps1 TypedPrefix` to stop typing at `conn` and check whether the page reuses the worker's count. An identical search can finish the count already in progress. Changing the query or refreshing still cancels an unfinished count. This read-only diagnostic reports latency but does not enforce the standard search budgets.
+
 For long-text previews, run `pwsh -NoProfile -File ./scripts/run-check.ps1 SelectionPreview` to compare first reads, reuse and rereads, or use `SupersededPreview` to switch selections during a read. Both diagnostics check the entire displayed body against SQL on the read-only store. They require at least two eligible raw or separately compressed long texts and a short preview in the first results page. The switch test also requires an observed read in progress. Neither replaces the standard checks.
 
 ## Contribute
