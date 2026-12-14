@@ -421,13 +421,22 @@ void PreviewWindow::ShowText(std::wstring title, std::shared_ptr<const std::wstr
             const int width = kDefaultPreviewWidth - 2 * kPreviewPadding;
             const int height = kDefaultPreviewHeight - (kPreviewPadding + 36) - kPreviewPadding - (paged ? 32 : 0);
             RECT bounds{};
-            if (!::GetWindowRect(textControl_, &bounds) || bounds.right - bounds.left != width || bounds.bottom - bounds.top != height) {
+            const bool resize = !::GetWindowRect(textControl_, &bounds) || bounds.right - bounds.left != width ||
+                bounds.bottom - bounds.top != height;
+            // Resizing a multiline EDIT rewraps its current text. When leaving a long
+            // page, install the shorter replacement first, even allowing for CRLF expansion.
+            const bool resizeAfter = resize && !paged &&
+                ::GetWindowTextLengthW(textControl_) > static_cast<int>(2 * request->Body().size());
+            const auto resizeEdit = [&] {
                 ::SetWindowPos(textControl_, nullptr, 0, 0, width, height, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
-            }
+            };
+            if (resize && !resizeAfter) resizeEdit();
             if (previousPageControl_) ::ShowWindow(previousPageControl_, paged ? SW_SHOWNA : SW_HIDE);
             if (nextPageControl_) ::ShowWindow(nextPageControl_, paged ? SW_SHOWNA : SW_HIDE);
             pageStarts_.assign(1, 0);
             ShowTextPage(mayKeepFirstPage);
+            if (content_ != request) return;
+            if (resizeAfter) resizeEdit();
             ::ShowWindow(textControl_, SW_SHOWNA);
         }
     }

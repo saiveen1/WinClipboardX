@@ -174,6 +174,65 @@ TEST_CASE("p10 text preview reuses only a pristine first page of the same body")
     CHECK(::RemoveWindowSubclass(edit, SetTextObserver::Count, 0xA10) != FALSE);
 }
 
+TEST_CASE("text preview resizes around the shorter page when switching between paged and short text") {
+    struct Messages {
+        int replacements = 0, sizes = 0, lengthAtSize = -1;
+        static LRESULT CALLBACK Observe(HWND edit, UINT message, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR context) {
+            auto& seen = *reinterpret_cast<Messages*>(context);
+            if (message == WM_SETTEXT) ++seen.replacements;
+            if (message == WM_SIZE) {
+                ++seen.sizes;
+                seen.lengthAtSize = ::GetWindowTextLengthW(edit);
+            }
+            return ::DefSubclassProc(edit, message, w, l);
+        }
+    } seen;
+    winclipboardx::PreviewWindowPlatformHooks hooks;
+    hooks.applyVisibilityRequest = [](const auto&) { return true; }; // Keep the real controls off screen.
+    winclipboardx::PreviewWindow window({}, hooks);
+    REQUIRE(window.Create(::GetModuleHandleW(nullptr)));
+    const auto body = std::make_shared<const std::wstring>(std::wstring(4096, L'x') + L"tail");
+    window.ShowText(L"Long", body, std::nullopt);
+    const auto edit = ::FindWindowExW(window.Handle(), nullptr, L"Edit", nullptr);
+    const auto next = ::FindWindowExW(window.Handle(), nullptr, L"Button", winclipboardx::UiText(L"Next", L"下一页"));
+    REQUIRE(edit != nullptr);
+    REQUIRE(next != nullptr);
+    REQUIRE(::SetWindowSubclass(edit, Messages::Observe, 56, reinterpret_cast<DWORD_PTR>(&seen)));
+    const auto height = [edit] {
+        RECT rect{};
+        ::GetWindowRect(edit, &rect);
+        return rect.bottom - rect.top;
+    };
+    const auto pagedHeight = height();
+    ::SendMessageW(edit, EM_SETSEL, 4, 10);
+    ::SendMessageW(edit, WM_VSCROLL, SB_BOTTOM, 0);
+    window.Hide();
+    window.ShowText(L"Short", L"a\nb");
+    CHECK(seen.replacements == 1);
+    CHECK(seen.sizes == 1);
+    CHECK(seen.lengthAtSize == 4); // Already formatted as CRLF, not the outgoing 4096-unit page.
+    CHECK(height() > pagedHeight);
+    CHECK((::GetWindowLongPtrW(next, GWL_STYLE) & WS_VISIBLE) == 0);
+    CHECK(::SendMessageW(edit, EM_GETSEL, 0, 0) == 0);
+    CHECK(::SendMessageW(edit, EM_GETFIRSTVISIBLELINE, 0, 0) == 0);
+    wchar_t value[8]{};
+    CHECK(::GetWindowTextW(edit, value, 8) == 4);
+    CHECK(std::wstring(value) == L"a\r\nb");
+    seen = {};
+    window.ShowText(L"Long", body, std::nullopt);
+    CHECK(seen.replacements == 1);
+    CHECK(seen.sizes == 1);
+    CHECK(seen.lengthAtSize == 4); // Resize before replacing the short text in the reverse direction.
+    CHECK(::GetWindowTextLengthW(edit) == 4096);
+    CHECK(height() == pagedHeight);
+    CHECK((::GetWindowLongPtrW(next, GWL_STYLE) & WS_VISIBLE) != 0);
+    CHECK(window.Content().textBody == body);
+    ::SendMessageW(next, BM_CLICK, 0, 0);
+    CHECK(::GetWindowTextW(edit, value, 8) == 4);
+    CHECK(std::wstring(value) == L"tail");
+    CHECK(::RemoveWindowSubclass(edit, Messages::Observe, 56));
+}
+
 TEST_CASE("main window exposes Win32-flavored create, child-control, and visibility requests through headless hooks") {
     const auto instance = reinterpret_cast<HINSTANCE>(0x1801);
     const auto hwnd = reinterpret_cast<HWND>(0x2801);
