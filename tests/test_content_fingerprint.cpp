@@ -17,6 +17,16 @@ TEST_CASE("content SHA256 matches standard byte test vectors and padding boundar
         "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
 }
 
+TEST_CASE("fingerprint formatting matches independent byte and embedded NUL digests") {
+    std::string bytes;
+    for (unsigned int b = 0; b < 256; ++b) bytes.push_back(static_cast<char>(b));
+    CHECK(ContentFingerprint::Sha256(bytes) ==
+          "40aff2e9d2d8922e47afd4648e6967497158785fbd1da870e7110266bf944880");
+    constexpr wchar_t text[] = L"WinClipboardX\0C++";
+    CHECK(ContentFingerprint::ForText({text, sizeof(text) / sizeof(*text) - 1}) ==
+          L"text:sha256:1edad610e9e6585eef867ebdbc216395a82b859e530e38f70054dc734341cca2");
+}
+
 TEST_CASE("text fingerprints use exact UTF8 for CJK and supplementary Unicode") {
     const auto expected = [](const std::string& utf8) {
         const auto hash = ContentFingerprint::Sha256(utf8);

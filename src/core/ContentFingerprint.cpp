@@ -46,16 +46,17 @@ public:
             size -= chunk;
         }
     }
-    std::string Finish() {
+    template<typename Char>
+    std::basic_string<Char> Finish(std::basic_string_view<Char> prefix = {}) {
         std::array<BYTE, 32> digest;
         if (!BCRYPT_SUCCESS(::BCryptFinishHash(hash_, digest.data(), digest.size(), 0)))
             throw std::runtime_error("Cannot finish SHA-256 hash");
         constexpr char digits[] = "0123456789abcdef";
-        std::string result;
-        result.reserve(digest.size() * 2);
+        std::basic_string<Char> result(prefix.size() + 2 * digest.size(), Char{});
+        auto* out = std::copy(prefix.begin(), prefix.end(), result.data());
         for (const auto b : digest) {
-            result.push_back(digits[b >> 4]);
-            result.push_back(digits[b & 15]);
+            *out++ = digits[b >> 4];
+            *out++ = digits[b & 15];
         }
         return result;
     }
@@ -131,14 +132,13 @@ std::wstring ContentFingerprint::ForText(const std::wstring_view text) {
         }
         state.Add(buffer.data(), out - buffer.data());
     }
-    const auto hash = state.Finish();
-    return L"text:sha256:" + std::wstring(hash.begin(), hash.end());
+    return state.Finish<wchar_t>(L"text:sha256:");
 }
 
 std::string ContentFingerprint::Sha256(const std::string_view bytes) {
     Sha256State state;
     state.Add(reinterpret_cast<const BYTE*>(bytes.data()), bytes.size());
-    return state.Finish();
+    return state.Finish<char>();
 }
 
 }  // namespace winclipboardx
