@@ -135,6 +135,9 @@ private:
         ExcerptHit first;
         std::wstring extendedPreview;
         ExcerptHit extended;
+        bool multiRead = false;
+        unsigned char remainingTurns = 0;
+        void RefreshProtection() { remainingTurns = multiRead ? 2 : 0; }
         void RememberExtension(std::wstring_view word, const std::wstring& preview);
     };
     Database& db_;

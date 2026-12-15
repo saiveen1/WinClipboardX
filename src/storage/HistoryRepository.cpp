@@ -513,24 +513,34 @@ HistoryQueryPage HistoryRepository::ListPage(
     const bool sparsePage = !matchedIds.empty() && matchedIds.size() <= kSparsePageIdLimit;
     const bool plainWord = UsePackedLiteral(queryPlan, packed);
     const auto protect = [&](std::list<CachedProjection>::iterator row) {
+        row->RefreshProtection();
         largeProjections_.splice(largeProjections_.end(), projections_, row);
-        if (largeProjections_.size() > kProtectedLargeRows)
+        if (largeProjections_.size() > kProtectedLargeRows) {
+            // Allow one outward and one return pass for a proven excerpt
+            // spanning several BLOB reads. Each skip spends a turn.
+            while (largeProjections_.front().remainingTurns) {
+                --largeProjections_.front().remainingTurns;
+                largeProjections_.splice(largeProjections_.end(), largeProjections_, largeProjections_.begin());
+            }
             projections_.splice(projections_.end(), largeProjections_, largeProjections_.begin());
+        }
     };
     const auto cachedRow = [&](long long id, bool largeBody) -> CachedProjection* {
         const auto matches = [id](const CachedProjection& row) { return row.item.id == id; };
         const auto large = std::find_if(largeProjections_.begin(), largeProjections_.end(), matches);
         if (large != largeProjections_.end()) {
+            large->RefreshProtection();
             largeProjections_.splice(largeProjections_.end(), largeProjections_, large);
             return &*large;
         }
         const auto row = std::find_if(projections_.begin(), projections_.end(), matches);
         if (row == projections_.end()) return nullptr;
-        if (largeBody) protect(row);
+        if (largeBody || row->multiRead) protect(row);
         return &*row; // Splicing preserves the row, without copying its fields.
     };
     // Ordinary prefetch must not evict every expensive projection. Both lists share the original cap.
-    const auto remember = [&](const HistoryItem& item, bool largeBody = false, const BodyProjection* side = nullptr) {
+    const auto remember = [&](const HistoryItem& item, bool largeBody = false, const BodyProjection* side = nullptr,
+                              bool multiRead = false) {
         if (!canCache || textPreviewLength <= 0 || item.textContent.size() < static_cast<size_t>(textPreviewLength) ||
             ProjectionUnits(item) > kMaxProjectionUnits || cachedRow(item.id, largeBody)) return false;
         if (projections_.size() + largeProjections_.size() == kProjectionRows) projections_.pop_front();
@@ -547,6 +557,7 @@ HistoryQueryPage HistoryRepository::ListPage(
             }
         }
         if (!entry.first.units) entry.item.searchPreview.clear();
+        entry.multiRead = entry.first.units && multiRead;
         if (largeBody || entry.first.units) protect(std::prev(projections_.end()));
         return entry.first.units != 0;
     };
@@ -582,7 +593,9 @@ HistoryQueryPage HistoryRepository::ListPage(
         if (cachedRow(id, false) || db_.IsCancellationRequested()) return page;
         auto frame = db_.OpenHistoryFrame(id);
         if (!frame || frame->Size() > kMaxPrimeFrameBytes || db_.IsCancellationRequested()) return page;
-        const auto projection = TryPrimeBodyFrame(frame->Next(), textPreviewLength, needle,
+        const auto first = frame->Next();
+        const bool multiRead = first.size() < static_cast<size_t>(frame->Size());
+        const auto projection = TryPrimeBodyFrame(first, textPreviewLength, needle,
             [&] { return db_.IsCancellationRequested(); }, handoff, [&] { return frame->Next(); });
         if (!projection) return page;
         auto row = PrepareProjectedRow(db_, needle);
@@ -591,7 +604,7 @@ HistoryQueryPage HistoryRepository::ListPage(
         row.Bind(3, id);
         row.Bind(4, projection->window);
         if (row.Step() && !db_.IsCancellationRequested()) {
-            const bool savedFrame = remember(ReadHistoryItem(row), false, &*projection);
+            const bool savedFrame = remember(ReadHistoryItem(row), false, &*projection, multiRead);
             if (timings_) timings_->primedFrame = savedFrame;
         }
         return page;
@@ -774,6 +787,7 @@ HistoryQueryPage HistoryRepository::ListPage(
                     indexedFull.emplace(db_.Prepare(HistorySelectSql(packed, textPreviewLength, queryPlan.normalizedQuery, body, true) + L"WHERE id=?3"));
             }
             std::optional<BodyProjection> shared;
+            bool multiRead = false;
             if (sideFrame && !fromCache && !largeBody) {
                 const auto readStart = timings_ ? Clock::now() : Clock::time_point{};
                 sideFrame->Bind(1, id);
@@ -782,7 +796,8 @@ HistoryQueryPage HistoryRepository::ListPage(
                     const auto first = frame->Next();
                     auto reads = timings_ ? Clock::now() - readStart : Clock::duration{};
                     BodyFrameRefill refill;
-                    if (first.size() < static_cast<size_t>(frame->Size())) {
+                    multiRead = first.size() < static_cast<size_t>(frame->Size());
+                    if (multiRead) {
                         refill = [&] {
                             const auto begin = timings_ ? Clock::now() : Clock::time_point{};
                             const auto next = frame->Next();
@@ -837,7 +852,7 @@ HistoryQueryPage HistoryRepository::ListPage(
                 rowTiming->materialize += now - segment;
                 segment = now;
             }
-            if (!cached) remember(page.items.back(), largeBody, shared ? &*shared : nullptr);
+            if (!cached) remember(page.items.back(), largeBody, shared ? &*shared : nullptr, multiRead);
             row.Reset();
             if (timings_) {
                 const auto now = Clock::now();

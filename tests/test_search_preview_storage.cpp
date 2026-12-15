@@ -689,6 +689,82 @@ TEST_CASE("large projected rows survive ordinary prefetch within a bounded prote
     CHECK(timing.sparse.fullLarge.rows == 1);
 }
 
+TEST_CASE("packed excerpt reuse bounds multi-read protection across forward and return pages") {
+    auto db = Database::OpenInMemory();
+    std::wstring body(220000, L'x');
+    unsigned state = 123;
+    for (auto& c : body) {
+        state = state * 1664525u + 1013904223u;
+        c = static_cast<wchar_t>(0x400 + (state >> 20));
+    }
+    body.insert(0, L"seedling ");
+    auto insert = db->Prepare(L"INSERT INTO history_items(id,item_kind,text_content,dedup_key,search_terms,"
+        L"order_rank,created_at,updated_at) VALUES(1,'text',?,'key','seedling',1,1,1)");
+    insert.Bind(1, body);
+    insert.Execute();
+    {
+        auto frame = db->OpenHistoryFrame(1);
+        REQUIRE(frame);
+        REQUIRE_FALSE(frame->Next().empty());
+        REQUIRE_FALSE(frame->Next().empty());
+    }
+    // Populate three sets of 16 single-read frames and enough ordinary rows to
+    // evict any demoted projection from the unprotected part of the cache.
+    db->Execute("WITH RECURSIVE n(x) AS (VALUES(2) UNION ALL SELECT x+1 FROM n WHERE x<49) "
+        "INSERT INTO history_items(id,item_kind,text_content,dedup_key,search_terms,order_rank,created_at,updated_at) "
+        "SELECT x,'text','small '||printf('%0132000d',x),'key','small',x,x,x FROM n");
+    db->Execute("WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<70) "
+        "INSERT INTO history_items(item_kind,text_content,dedup_key,search_terms,order_rank,created_at,updated_at) "
+        "SELECT 'text','filler '||printf('%0600d',x),'key','filler',x,x,x FROM n");
+    HistoryPageTimings timing;
+    HistoryRepository history(*db, &timing);
+    const auto pressure = [&](int offset) {
+        REQUIRE(history.ListPage(offset, 16, L"small", {}, 512).size() == 16);
+        REQUIRE(timing.sparse.sharedFrameRows == 16);
+        REQUIRE(history.ListPage(0, 70, L"filler", {}, 512).size() == 70);
+    };
+    const auto seed = [&](bool reused) {
+        const auto page = history.ListPage(0, 1, L"seed", {}, 512);
+        REQUIRE(page.size() == 1);
+        CHECK(page.front().textContent == body.substr(0, 512));
+        CHECK(page.front().searchPreview.find(L"seedling ") == 0);
+        CHECK(timing.sparse.reusedFrameExcerpts == static_cast<size_t>(reused));
+        CHECK(timing.sparse.sharedFrameRows == static_cast<size_t>(!reused));
+    };
+    SUBCASE("a hit renews the allowance") {
+        seed(false);
+        pressure(0);
+        pressure(16);
+        seed(true);
+        pressure(32);
+        seed(true);
+    }
+    SUBCASE("an untouched primed frame still ages out") {
+        REQUIRE(history.ListPage(0, 0, L"seed", {}, 512, HistorySortMode::ListOrder, 1).empty());
+        REQUIRE(timing.primedFrame);
+        pressure(0);
+        pressure(16);
+        pressure(32);
+        seed(false);
+    }
+    SUBCASE("a full set of multi-read frames still evicts the oldest") {
+        auto enlarge = db->Prepare(L"UPDATE history_items SET text_content=?, search_terms='seedling' WHERE id BETWEEN 2 AND 17");
+        enlarge.Bind(1, body);
+        enlarge.Execute();
+        REQUIRE(history.ListPage(0, 17, L"seed", {}, 512).size() == 17);
+        REQUIRE(timing.sparse.sharedFrameRows == 17);
+        REQUIRE(history.ListPage(0, 70, L"filler", {}, 512).size() == 70);
+        const auto last = history.ListPage(16, 1, L"seed", {}, 512);
+        REQUIRE(last.size() == 1);
+        CHECK(last.front().id == 1);
+        CHECK(timing.sparse.reusedFrameExcerpts == 1);
+        const auto first = history.ListPage(0, 1, L"seed", {}, 512);
+        REQUIRE(first.size() == 1);
+        CHECK(first.front().id == 17);
+        CHECK(timing.sparse.sharedFrameRows == 1);
+    }
+}
+
 TEST_CASE("cold sparse history projections verify created values without changing ordered metadata") {
     auto db = Database::OpenInMemory({DatabaseOpenMode::ReadWriteCreate, false});
     db->Execute("PRAGMA encoding='UTF-8'");
