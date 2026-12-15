@@ -270,7 +270,7 @@ TEST_CASE("body format: obsolete SQL match windows stop on early hits, late hits
 TEST_CASE("body format: large projections preserve deep hits and validate beyond early ones") {
     constexpr size_t boundary = 65536, threshold = 1024 * 1024;
     auto db = Database::OpenInMemory();
-    auto reference = db->Prepare(L"SELECT substr(?1,1,512), wc_match_window(wc_pack(?1), ?2)");
+    auto reference = db->Prepare(L"SELECT substr(?1,1,512), wcx_folded_match_window(?1, ?2)");
     const auto check = [&](const std::wstring& body, const std::wstring& query, bool bounded) {
         const auto result = ProjectBodyFrame(checkedFrame(body), 512, query);
         reference.Bind(1, body);
@@ -288,7 +288,7 @@ TEST_CASE("body format: large projections preserve deep hits and validate beyond
     check(body, L"needle", false);
     body += L'z';
     check(body, L"needle", true);
-    check(body, L"absent", false);
+    check(body, L"absent", true);
     check(body, L"🍬a", true);
     const auto frame = checkedFrame(body);
     const auto active = [] { return false; };
@@ -327,11 +327,57 @@ TEST_CASE("body format: large projections preserve deep hits and validate beyond
     for (auto offset : {boundary - 100, boundary - 2, boundary + 1, threshold - 5}) {
         std::wstring deep(threshold + 1, L'x');
         deep.replace(offset, 6, L"NeEdLe");
-        check(deep, L"needle", false);
+        check(deep, L"needle", true);
         CHECK_FALSE(TryPrimeBodyFrame(checkedFrame(deep), 512, L"needle", active));
     }
     body[0] = L'\0';
     check(body, L"needle", true);
+}
+
+TEST_CASE("body format: rewindable chunks bound deep windows and replay NUL-sensitive hits") {
+    auto db = Database::OpenInMemory();
+    auto reference = db->Prepare(L"SELECT substr(?1,1,512), wcx_folded_match_window(?1,'needle')");
+    std::wstring text(17 * 65536, L'x');
+    text.replace(511, 2, L"\U0001f642");
+    text.replace(65535, 2, L"\U0001f600");
+    text.replace(12 * 65536 - 2, 6, L"NeEdLe");
+    int rewinds = 0;
+    const auto run = [&](bool allowReplay, bool corrupt, bool cancel) {
+        auto frame = checkedFrame(text);
+        std::string slice(37, '\0');
+        size_t offset = 0;
+        rewinds = 0;
+        const auto read = [&] {
+            const auto size = frame.copy(slice.data(), slice.size(), offset);
+            offset += size;
+            return std::string_view(slice.data(), size);
+        };
+        std::function<void()> rewind;
+        if (allowReplay) rewind = [&] {
+            ++rewinds;
+            offset = 0;
+            if (corrupt) frame.back() ^= 1;
+        };
+        const auto first = read();
+        const auto result = ProjectBodyFrame(first, 512, L"needle", [&] { return cancel && rewinds; }, read, false, rewind);
+        CHECK(offset == frame.size());
+        reference.Bind(1, text);
+        REQUIRE(reference.Step());
+        CHECK(bool(result.prefix == reference.ColumnText(0)));
+        CHECK(bool(result.window == reference.ColumnText(1)));
+        reference.Reset();
+        return result.boundedScratch;
+    };
+    CHECK(run(true, false, false));
+    CHECK(rewinds == 0);
+    CHECK_FALSE(run(false, false, false));
+    CHECK(rewinds == 0);
+    text[2 * 65536] = L'\0';
+    CHECK_FALSE(run(true, false, false));
+    CHECK(rewinds == 1);
+    CHECK_THROWS_AS(run(true, true, false), std::runtime_error);
+    CHECK_THROWS_WITH(run(true, false, true), "History page read cancelled");
+    CHECK(rewinds == 1);
 }
 
 TEST_CASE("body format: an alternate continuation requires a complete checked first block window") {

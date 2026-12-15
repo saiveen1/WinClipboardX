@@ -279,6 +279,11 @@ TEST_CASE("uncached side frame preview cancels, retries and stays on one WAL sna
         auto frame = reader->OpenHistoryFrame(1);
         REQUIRE(frame);
         REQUIRE(frame->Size() > 2 * 256 * 1024);
+        const std::string first(frame->Next());
+        REQUIRE(!frame->Next().empty());
+        frame->Rewind();
+        CHECK(bool(frame->Next() == first));
+        frame->Rewind();
         size_t received = 0;
         while (const auto length = frame->Next().size()) {
             REQUIRE(length <= 256 * 1024);

@@ -49,10 +49,11 @@ struct BodyProjection {
     wchar_t continuation = 0;
     std::wstring continuationWindow;
 };
-// A cancelled visible projection throws; deep hits still use the same complete stream.
+// A cancelled visible projection throws. If supplied, rewind makes the next
+// refill return the first slice of the same frame for NUL-sensitive windows.
 BodyProjection ProjectBodyFrame(std::string_view frame, int chars, std::wstring_view literal,
                                 const std::function<bool()>& cancelled = {}, const BodyFrameRefill& refill = {},
-                                bool includeContinuation = false);
+                                bool includeContinuation = false, const std::function<void()>& rewind = {});
 inline constexpr int kMaxPrimeFrameBytes = 12 * 1024 * 1024;
 // Optional work only: abandon deep hits or obsolete requests without returning partial data.
 std::optional<BodyProjection> TryPrimeBodyFrame(std::string_view frame, int chars, std::wstring_view literal,

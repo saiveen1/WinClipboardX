@@ -764,7 +764,7 @@ HistoryQueryPage HistoryRepository::ListPage(
                     }
                     shared = ProjectBodyFrame(first, textPreviewLength, needle,
                                               [&] { return db_.IsCancellationRequested(); }, refill,
-                                              filteredPage && !cached && plainWord);
+                                              filteredPage && !cached && plainWord, [&] { frame->Rewind(); });
                     if (timings_) {
                         timings_->sparse.sideFrameRead += reads;
                         timings_->sparse.sideFrameProjection += Clock::now() - readStart - reads;

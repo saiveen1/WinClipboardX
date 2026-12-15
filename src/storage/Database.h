@@ -52,6 +52,7 @@ public:
         HistoryFrame& operator=(HistoryFrame&&) = delete;
         int Size() const noexcept { return bytes_; }
         std::string_view Next(); // Borrowed until the next read or destruction, empty at EOF.
+        void Rewind() noexcept { offset_ = 0; } // Restart the same pinned BLOB, not a new lookup.
 
     private:
         friend class Database;
