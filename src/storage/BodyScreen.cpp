@@ -1,14 +1,20 @@
 #include "BodyScreen.h"
 #include "Database.h"
+#include "core/OffsetSet.h"
 
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <memory>
-#include <set>
 #include <stdexcept>
 #include <string_view>
 #include <vector>
+
+#if (defined(__SSE2__) || defined(_M_X64)) && WCHAR_MAX == 0xffff
+#include <cstring>
+#include <emmintrin.h>
+#endif
 
 struct sqlite3_context;
 struct sqlite3_value;
@@ -64,20 +70,26 @@ const Api& Exports(HMODULE module = nullptr) {
     return a;
 }
 int Digit(wchar_t c) noexcept {
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'A' && c <= 'Z') return c - 'A' + 10;
-    if (c >= 'a' && c <= 'z') return c - 'a' + 10;
-    return -1;
+    static constexpr auto map = [] {
+        std::array<signed char, 128> values{};
+        for (auto& v : values) v = -1;
+        for (int i = 0; i < 10; ++i) values['0' + i] = static_cast<signed char>(i);
+        for (int i = 0; i < 26; ++i) values['A' + i] = values['a' + i] = static_cast<signed char>(i + 10);
+        return values;
+    }();
+    return c < map.size() ? map[c] : -1;
 }
 template<class F> void VisitGrams(std::wstring_view s, F visit) {
-    int tail = 0, count = 0;
+    // Keep the last digit to slide one position without dividing by 36 squared.
+    int tail = 0, previous = 0, count = 0;
     for (wchar_t c : s) {
         if (!c) break; // SQLite's default LIKE sees only the prefix before NUL.
         const int d = Digit(c);
-        if (d < 0) { tail = count = 0; continue; }
+        if (d < 0) { tail = previous = count = 0; continue; }
         const int key = tail * kRadix + d;
         if (count == 2) visit(key); else ++count;
-        tail = key % (kRadix * kRadix);
+        tail = previous * kRadix + d;
+        previous = d;
     }
 }
 std::wstring Train(Database& db) {
@@ -127,12 +139,15 @@ struct Dictionary {
         }
         return true;
     }
-    Mask Bits(std::wstring_view text) const {
-        Mask bits{};
+    void Include(Mask& bits, std::wstring_view text) const {
         VisitGrams(text, [&](int g) {
             const int slot = hashed ? static_cast<int>((static_cast<uint32_t>(g) * 2654435761u) >> 23) : slots[g];
             if (slot >= 0) bits[slot >> 3] |= static_cast<unsigned char>(1u << (slot & 7));
         });
+    }
+    Mask Bits(std::wstring_view text) const {
+        Mask bits{};
+        Include(bits, text);
         return bits;
     }
 };
@@ -166,7 +181,20 @@ void ReturnBlob(sqlite3_context* ctx, const unsigned char* p, size_t n) {
 // Advance by Unicode scalar positions, as in the reference implementation. An
 // unpaired surrogate is a single non-ASCII separator, never part of a gram.
 size_t Advance(std::wstring_view text, size_t pos, size_t count) {
-    while (pos < text.size() && count--) {
+    while (pos < text.size() && count) {
+#if (defined(__SSE2__) || defined(_M_X64)) && WCHAR_MAX == 0xffff
+        if (count >= 8 && text.size() - pos >= 8) {
+            __m128i units;
+            std::memcpy(&units, text.data() + pos, sizeof(units));
+            const auto high = _mm_cmpeq_epi16(_mm_srli_epi16(units, 10), _mm_set1_epi16(0xd800 >> 10));
+            if (!_mm_movemask_epi8(high)) {
+                pos += 8;
+                count -= 8;
+                continue;
+            }
+        }
+#endif
+        --count;
         const auto c = text[pos++];
         if (c >= 0xd800 && c <= 0xdbff && pos < text.size() && text[pos] >= 0xdc00 && text[pos] <= 0xdfff) ++pos;
     }
@@ -184,12 +212,29 @@ void Summary(sqlite3_context* ctx, int, sqlite3_value** v) noexcept {
         // An extra marker byte distinguishes a qualifying but NUL-leading body
         // (zero windows, empty BLOB) from a short body (no block summary, NULL).
         std::vector<unsigned char> result(doc.size() + 1);
-        std::set<Mask> seen;
+        static_assert(kOverlap >= 2 && kOverlap < kBlock);
+        // Input length is bounded by SQLite's signed 32-bit byte count.
+        // Each 256 scalars adds at most 64 bytes after the 65-byte header.
+        OffsetSet<std::uint32_t> seen;
+        Mask overlap{};
+        size_t shared = 0; // End of the prefix already represented by overlap.
         for (size_t start = 0, next; start < text.size(); start = next) {
-            next = Advance(text, start, kBlock);
-            const size_t end = Advance(text, next, kOverlap);
-            auto mask = dict.Bits(text.substr(start, end - start));
-            if (!seen.insert(mask).second) continue;
+            next = Advance(text, shared, start ? kBlock - kOverlap : kBlock);
+            const auto end = Advance(text, next, kOverlap);
+            auto mask = overlap;
+            // Trigrams are ASCII only. Two UTF-16 units on each side cover
+            // every crossing gram, even when a boundary is near a surrogate pair.
+            const auto from = shared - start >= 2 ? shared - 2 : start;
+            const auto to = std::min(end, next + 2);
+            dict.Include(mask, text.substr(from, to - from));
+            overlap = dict.Bits(text.substr(next, end - next));
+            shared = end;
+            for (size_t i = 0; i < mask.size(); ++i) mask[i] |= overlap[i];
+            const std::string_view bytes(reinterpret_cast<const char*>(mask.data()), mask.size());
+            const auto hash = static_cast<std::uint32_t>(std::hash<std::string_view>{}(bytes));
+            if (!seen.Insert(hash, static_cast<std::uint32_t>(result.size()), [&](std::uint32_t offset) {
+                return std::equal(mask.begin(), mask.end(), result.data() + offset);
+            })) continue;
             for (size_t i = 0; i < doc.size(); ++i) doc[i] |= mask[i];
             result.insert(result.end(), mask.begin(), mask.end());
         }

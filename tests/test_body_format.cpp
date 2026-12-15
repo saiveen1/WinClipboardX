@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <chrono>
 #include <memory>
+#include <set>
 #include <stdexcept>
 #include <vector>
 #include <zstd.h>
@@ -53,6 +54,60 @@ std::string checkedFrame(std::wstring_view body) {
     frame.resize(used);
     return frame;
 }
+}
+
+TEST_CASE("body format: overlapping scalar windows match independently summarized ranges") {
+    auto db = Database::OpenInMemory();
+    std::wstring body;
+    for (size_t block = 0; block < 540; ++block) {
+        // Split letters at 256 and 256+63, with surrogate pairs at different SIMD lanes.
+        auto part = std::wstring(256, L' ');
+        part.replace(0, 2, L"bc");
+        part.replace(61 + block % 2, 3, L"XyZ");
+        part.replace(120, 4, std::to_wstring(1000 + block));
+        part[255] = L'A';
+        part.replace(8 + block % 16, 1, L"\U0001f642");
+        body += part;
+    }
+    for (const std::wstring dictionary : {L"H1:", L"D1:abcxyz100101102"}) {
+        const auto summary = [&](const std::wstring& value) {
+            auto q = db->Prepare(L"SELECT wc_p32_summary(?1, ?2)");
+            q.Bind(1, value);
+            q.Bind(2, dictionary);
+            REQUIRE(q.Step());
+            return std::string(q.ColumnBlob(0));
+        };
+        std::vector<size_t> positions;
+        for (size_t i = 0; i < body.size(); ++i) {
+            positions.push_back(i);
+            if (body[i] >= 0xd800 && body[i] <= 0xdbff) ++i;
+        }
+        std::string expected(65, 0);
+        std::set<std::string> seen;
+        for (size_t start = 0; start < positions.size(); start += 256) {
+            const auto end = start + 319 < positions.size() ? positions[start + 319] : body.size();
+            const auto mask = summary(body.substr(positions[start], end - positions[start]));
+            REQUIRE(mask.size() == 64);
+            if (!seen.insert(mask).second) continue;
+            for (size_t i = 0; i < mask.size(); ++i) expected[i] |= mask[i];
+            expected += mask;
+        }
+        CHECK(bool(summary(body) == expected));
+        CHECK(summary(std::wstring(131072, L'a')).size() == 64);
+        CHECK(bool(summary(wchar_t{} + body) == std::string(65, 0)));
+        for (size_t tail : {1u, 2u, 62u, 63u, 64u}) {
+            auto cut = body;
+            cut[positions[256 + tail]] = 0;
+            const auto first = summary(cut.substr(0, positions[256 + std::min<size_t>(tail, 63)]));
+            const auto last = summary(cut.substr(positions[256], positions[256 + tail] - positions[256]));
+            auto oracle = first;
+            for (size_t i = 0; i < last.size(); ++i) oracle[i] |= last[i];
+            oracle += char{};
+            oracle += first;
+            if (first != last) oracle += last;
+            CHECK(bool(summary(cut) == oracle));
+        }
+    }
 }
 
 TEST_CASE("body format: bound masks keep exact matches and distinguish document and block evidence") {

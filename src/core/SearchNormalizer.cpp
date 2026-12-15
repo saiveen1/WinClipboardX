@@ -1,4 +1,5 @@
 #include "core/SearchNormalizer.h"
+#include "core/OffsetSet.h"
 
 #include <algorithm>
 #include <array>
@@ -69,20 +70,9 @@ struct QueryTerms {
 // string so reallocating it cannot invalidate a token or a temporary alias.
 template<class Size>
 struct IndexTerms {
-    struct Entry {
-        Size start = 0;
-        Size hash = 0;
-    };
+    explicit IndexTerms(size_t slots) : seen(slots) {}
     std::wstring joined;
-    std::vector<Entry> slots;
-    size_t count = 0;
-
-    static size_t FreeSlot(const std::vector<Entry>& table, Size hash) {
-        const auto mask = table.size() - 1;
-        auto pos = hash & mask;
-        while (table[pos].start) pos = (pos + 1) & mask;
-        return pos;
-    }
+    OffsetSet<Size> seen;
 
     // Single characters and CJK pairs fit in a register. Full equality below
     // is required even when a longer word happens to share the hash.
@@ -96,36 +86,17 @@ struct IndexTerms {
         return static_cast<Size>(std::hash<std::wstring_view>{}(token));
     }
 
-    void Grow() {
-        std::vector<Entry> next(slots.empty() ? 16 : slots.size() * 2);
-        for (const auto& entry : slots) {
-            if (entry.start) next[FreeSlot(next, entry.hash)] = entry;
-        }
-        slots.swap(next);
-    }
-
     void Add(std::wstring_view token) {
         if (token.empty()) return;
-        if (slots.empty()) Grow();
-        const auto hash = TokenHash(token);
-        const auto mask = slots.size() - 1;
-        auto pos = hash & mask;
-        while (slots[pos].start) {
-            if (slots[pos].hash == hash) {
-                const auto rest = std::wstring_view(joined).substr(slots[pos].start - 1);
-                // Check the complete word and its boundary, even on a hash match.
-                if (rest.size() >= token.size() && (rest.size() == token.size() || rest[token.size()] == L' ') &&
-                    rest.substr(0, token.size()) == token) return;
-            }
-            pos = (pos + 1) & mask;
-        }
-        if ((count + 1) * 3 > slots.size() * 2) {
-            Grow();
-            pos = FreeSlot(slots, hash);
-        }
+        const auto start = joined.size() + (joined.empty() ? 1 : 2);
+        const bool inserted = seen.Insert(TokenHash(token), static_cast<Size>(start), [&](Size stored) {
+            const auto rest = std::wstring_view(joined).substr(stored - 1);
+            // Check the entire word and its boundary, even on a hash match.
+            return rest.size() >= token.size() && (rest.size() == token.size() || rest[token.size()] == L' ') &&
+                   rest.substr(0, token.size()) == token;
+        });
+        if (!inserted) return;
         if (!joined.empty()) joined.push_back(L' ');
-        slots[pos] = {static_cast<Size>(joined.size() + 1), hash};
-        ++count;
         joined.append(token);
     }
 };
@@ -318,12 +289,10 @@ void AddIndexField(std::wstring_view input, IndexTerms<Size>& terms) {
 
 template<class Size>
 std::wstring IndexFields(std::wstring_view first, std::wstring_view second, std::wstring_view third) {
-    IndexTerms<Size> terms;
     // Avoid several tiny reallocations without pre-sizing for very long fields.
-    if (first.size() >= 64 && first.size() <= 8192) {
-        terms.joined.reserve(std::min<size_t>(first.size(), 256));
-        terms.slots.resize(first.size() >= 1024 ? 128 : 32);
-    }
+    const bool reserve = first.size() >= 64 && first.size() <= 8192;
+    IndexTerms<Size> terms(reserve ? (first.size() >= 1024 ? 128 : 32) : 0);
+    if (reserve) terms.joined.reserve(std::min<size_t>(first.size(), 256));
     AddIndexField(first, terms);
     if (second != first) AddIndexField(second, terms);
     if (third != first && third != second) AddIndexField(third, terms);

@@ -2,6 +2,7 @@
 
 #include "LegacySchemaFixture.h"
 #include "core/HistoryPrimeHandoff.h"
+#include "core/OffsetSet.h"
 #include "storage/Database.h"
 #include "storage/Schema.h"
 #include "storage/HistoryRepository.h"
@@ -506,6 +507,21 @@ TEST_CASE("index terms keep CJK and punctuation aliases intact across normalizat
                L"b " + longWord + L" " + joined + L" " + joined + L"sharp"));
     const auto mixed = longWord + wchar_t{} + L"A\r\nB\t" + longWord;
     CHECK(bool(SearchNormalizer::BuildIndexTerms(mixed) == longWord + L" a b"));
+}
+
+TEST_CASE("offset membership survives collisions, table growth and relocated storage") {
+    winclipboardx::OffsetSet<std::uint32_t> seen;
+    std::vector<unsigned> values;
+    const auto add = [&](unsigned value) {
+        const auto start = static_cast<std::uint32_t>(values.size() + 1);
+        if (!seen.Insert(1u, start, [&](std::uint32_t offset) { return values.at(offset - 1) == value; }))
+            return false;
+        values.push_back(value);
+        return true;
+    };
+    for (unsigned i = 0; i < 300; ++i) REQUIRE(add(i));
+    for (unsigned i = 300; i > 0; --i) CHECK_FALSE(add(i - 1));
+    CHECK(values.size() == 300);
 }
 
 TEST_CASE("index segments preserve aliases across intervening punctuation and repeated words") {
