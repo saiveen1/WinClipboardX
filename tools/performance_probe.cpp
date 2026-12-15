@@ -398,6 +398,7 @@ Json RepositoryPhases(const HistoryPageTimings& t, Clock::time_point returned) {
         }
         Require(totals.rows == s.pageRows && s.verifiedCreatedRows <= s.fullLarge.rows &&
                 s.sharedFrameRows + s.sharedInlineRows <= s.fullOther.rows &&
+                s.reusedFrameExcerpts + s.reusedInlineExcerpts <= s.cachedOther.rows &&
                 s.fullOther.acceptedPrefixes == 0 && s.cachedOther.acceptedPrefixes == 0,
                 "Sparse-page row counts do not reconcile");
         Require(s.setup + s.orderedIds + totals.prefix + totals.boundStep + totals.materialize + totals.cacheReset <=
@@ -424,6 +425,7 @@ Json RepositoryPhases(const HistoryPageTimings& t, Clock::time_point returned) {
             {"side_frame_read_ms", ms(s.sideFrameRead)},
             {"side_frame_projection_ms", ms(s.sideFrameProjection)},
             {"reused_frame_excerpts", s.reusedFrameExcerpts},
+            {"reused_inline_excerpts", s.reusedInlineExcerpts},
             {"totals", rowJson(totals)},
             {"full_row", {{"large", rowJson(s.fullLarge)}, {"other_or_unchecked", rowJson(s.fullOther)}}},
             {"cached_excerpt", {{"large", rowJson(s.cachedLarge)}, {"other_or_unchecked", rowJson(s.cachedOther)}}}};

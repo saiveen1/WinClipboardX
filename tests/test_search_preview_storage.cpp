@@ -295,6 +295,77 @@ TEST_CASE("packed inline list projections share one checked frame and preserve S
     check(L"needle", 512, 1);
 }
 
+TEST_CASE("packed inline excerpts require a matching first hit and an unchanged snapshot") {
+    auto db = Database::OpenInMemory();
+    HistoryPageTimings timing;
+    HistoryRepository history(*db, &timing);
+    const std::wstring gap(4000, L'界');
+    std::wstring body = L"ca catwalk " + gap + L"🍬 CatcHER " + gap;
+    const auto id = history.InsertText(body, L"k", false, 10);
+    auto expected = db->Prepare(L"SELECT " + test::ReferenceSearchPreviewSql({L"?2"}));
+    const auto check = [&](const std::wstring& word, size_t reused, int length = 512) {
+        const auto page = history.ListPage(0, 1, word, {}, length);
+        REQUIRE(page.size() == 1);
+        CHECK(page.front().id == id);
+        CHECK(timing.sparse.reusedInlineExcerpts == reused);
+        CHECK(timing.sparse.reusedFrameExcerpts == 0);
+        expected.Bind(1, word);
+        expected.Bind(2, body);
+        REQUIRE(expected.Step());
+        CHECK(bool(page.front().searchPreview == expected.ColumnText(0)));
+        expected.Reset();
+    };
+    check(L"cat", 0);
+    REQUIRE(timing.sparse.sharedInlineRows == 1);
+    check(L"cat", 1);
+    check(L"catwalk", 1);
+    check(L"catch", 0); // Different first occurrence.
+    check(L"ca", 0); // The shorter word occurs earlier.
+    check(L"cat", 1);
+    check(L"cat", 0, 511);
+    db->Execute("UPDATE history_items SET image_rel_path='legacy/cat.png'");
+    check(L"cat", 0);
+    check(L"cat", 0);
+    auto writer = db->Clone();
+    auto update = writer->Prepare(L"UPDATE history_items SET image_rel_path=NULL, text_content=?");
+    body = L"updated Cat " + gap;
+    update.Bind(1, body);
+    update.Execute();
+    check(L"cat", 0);
+    check(L"cat", 1);
+    db->Execute("BEGIN");
+    check(L"cat", 0);
+    db->Execute("ROLLBACK");
+    check(L"cat", 0);
+}
+
+TEST_CASE("packed inline excerpts survive adjacent prefetch within the ordinary cache limit") {
+    auto db = Database::OpenInMemory();
+    db->Execute("WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<100) "
+        "INSERT INTO history_items(id,item_kind,text_content,dedup_key,search_terms,order_rank,created_at,updated_at) "
+        "SELECT x,'text','amber '||x||printf('%01200d',x),'k','amber',x,x,x FROM n");
+    HistoryPageTimings timing;
+    HistoryRepository history(*db, &timing);
+    const auto first = history.ListPage(0, 50, L"amber", {}, 512);
+    REQUIRE(first.size() == 50);
+    REQUIRE(timing.sparse.sharedInlineRows == 50);
+    REQUIRE(history.ListPage(50, 50, L"amber", {}, 512).size() == 50);
+    REQUIRE(timing.sparse.sharedInlineRows == 50);
+    const auto again = history.ListPage(0, 50, L"amber", {}, 512);
+    REQUIRE(again.size() == first.size());
+    CHECK(timing.sparse.reusedInlineExcerpts == 50);
+    CHECK(timing.sparse.sharedInlineRows == 0);
+    for (size_t i = 0; i < again.size(); ++i) {
+        CHECK(again[i].id == first[i].id);
+        CHECK(again[i].searchPreview == first[i].searchPreview);
+    }
+    // Of the 50 ordinary rows on the neighboring page, only 14 still fit.
+    REQUIRE(history.ListPage(86, 14, L"amber", {}, 512).size() == 14);
+    CHECK(timing.sparse.reusedInlineExcerpts == 14);
+    REQUIRE(history.ListPage(85, 1, L"amber", {}, 512).size() == 1);
+    CHECK(timing.sparse.sharedInlineRows == 1);
+}
+
 TEST_CASE("history priming inspects only the requested first page and publishes no rows") {
     auto db = Database::OpenInMemory();
     HistoryPageTimings timing;

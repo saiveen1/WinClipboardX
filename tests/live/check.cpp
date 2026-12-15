@@ -378,6 +378,9 @@ void CheckDatabase(const std::filesystem::path& path) {
                     firstSuffix[i].searchPreview == repeated.searchPreview);
         }
         std::cerr << "[real/read-only] repeated_suffix_reused_excerpts=" << mediumTimings.sparse.reusedFrameExcerpts << '\n';
+        Require(mediumTimings.sparse.reusedInlineExcerpts + mediumTimings.sparse.reusedFrameExcerpts <=
+                mediumTimings.sparse.cachedOther.rows);
+        std::cerr << "[real/read-only] repeated_suffix_reused_inline=" << mediumTimings.sparse.reusedInlineExcerpts << '\n';
         if (paired) {
             Require(checkHistorySearch(medium, L"con", limit) == settledPrefixCount);
             Require(mediumTimings.countPath == HistoryPageTimings::CountPath::ExactCache);

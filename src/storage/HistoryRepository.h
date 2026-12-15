@@ -43,7 +43,7 @@ struct HistoryPageTimings {
         // Nested inside full-row bind/step. No body sizes, IDs or match positions.
         Clock::duration sideFrameRead{}, sideFrameProjection{};
         size_t pageRows = 0, verifiedCreatedRows = 0, sharedFrameRows = 0, reusedFrameExcerpts = 0;
-        size_t sharedInlineRows = 0; // Inline BLOBs, separate from the side-frame counters above.
+        size_t sharedInlineRows = 0, reusedInlineExcerpts = 0; // Separate from the side-frame counters.
         size_t boundedFrameRows = 0;
         // Other includes rows whose prefix check did not reach blob_bytes.
         SparseRowTimings fullLarge{}, fullOther{}, cachedLarge{}, cachedOther{};
@@ -136,6 +136,7 @@ private:
         ExcerptHit first;
         std::wstring extendedPreview;
         ExcerptHit extended;
+        bool inlineHit = false;
         bool multiRead = false;
         unsigned char remainingTurns = 0;
         void RefreshProtection() { remainingTurns = multiRead ? 2 : 0; }

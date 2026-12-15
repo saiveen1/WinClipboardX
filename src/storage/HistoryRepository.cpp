@@ -512,6 +512,20 @@ HistoryQueryPage HistoryRepository::ListPage(
     const auto& matchedIds = result ? result->matchedIds : collectedIds;
     const bool sparsePage = !matchedIds.empty() && matchedIds.size() <= kSparsePageIdLimit;
     const bool plainWord = UsePackedLiteral(queryPlan, packed);
+    // An adjacent prefetch, a clear, or a shorter prefix can precede a return
+    // to the same page. Prefer its ordinary rows while that exact order exists.
+    const CountCache* preferred = nullptr;
+    if (packed && !kindFilter && textPreviewLength == 512 && sortMode == HistorySortMode::ListOrder &&
+        limit > 0 && limit <= 50 && (offset == 0 || offset == limit) && (plainWord || keepSearch)) {
+        for (const auto* slot : {&countCache_, &sparseCount_}) {
+            if (!*slot) continue;
+            const auto& count = **slot;
+            if (!count.kindFilter && count.token == token && count.orderedRows &&
+                count.matchedIds.size() <= kSparsePageIdLimit &&
+                (keepSearch || count.query == needle || IsAsciiWordExtension(needle, count.query)) &&
+                (!preferred || count.query.size() > preferred->query.size())) preferred = &count;
+        }
+    }
     const auto protect = [&](std::list<CachedProjection>::iterator row) {
         row->RefreshProtection();
         largeProjections_.splice(largeProjections_.end(), projections_, row);
@@ -539,26 +553,39 @@ HistoryQueryPage HistoryRepository::ListPage(
         return &*row; // Splicing preserves the row, without copying its fields.
     };
     // Ordinary prefetch must not evict every expensive projection. Both lists share the original cap.
-    const auto remember = [&](const HistoryItem& item, bool largeBody = false, const BodyProjection* side = nullptr,
-                              bool multiRead = false) {
+    const auto remember = [&](const HistoryItem& item, bool largeBody = false, const BodyProjection* frame = nullptr,
+                              bool multiRead = false, bool inlineFrame = false) {
         if (!canCache || textPreviewLength <= 0 || item.textContent.size() < static_cast<size_t>(textPreviewLength) ||
             ProjectionUnits(item) > kMaxProjectionUnits || cachedRow(item.id, largeBody)) return false;
-        if (projections_.size() + largeProjections_.size() == kProjectionRows) projections_.pop_front();
+        if (projections_.size() + largeProjections_.size() == kProjectionRows) {
+            if (preferred) {
+                const auto first = preferred->matchedIds.begin();
+                const auto last = first + std::min(50, preferred->orderedRows);
+                // If the entire ordinary list qualifies, fall back to FIFO.
+                for (size_t n = projections_.size(); n; --n) {
+                    if (std::find(first, last, projections_.front().item.id) == last) break;
+                    projections_.splice(projections_.end(), projections_, projections_.begin());
+                }
+            }
+            projections_.pop_front();
+        }
         projections_.push_back({item});
         auto& entry = projections_.back();
-        if (side && !side->window.empty() && plainWord) {
+        const bool bodyOnly = item.imageRelPath.empty() && item.thumbRelPath.empty();
+        if (frame && !frame->window.empty() && plainWord && (!inlineFrame || bodyOnly)) {
             entry.first = ExcerptHit::Locate(item.searchPreview, needle);
-            if (entry.first.units && side->continuation && item.imageRelPath.empty() && item.thumbRelPath.empty()) {
-                const auto longer = needle + side->continuation;
+            entry.inlineHit = inlineFrame && entry.first.units;
+            if (entry.first.units && frame->continuation && bodyOnly) {
+                const auto longer = needle + frame->continuation;
                 auto preview = db_.Prepare(L"SELECT " + SearchPreviewSql({L"?2"}, longer));
                 preview.Bind(1, longer);
-                preview.Bind(2, side->continuationWindow);
+                preview.Bind(2, frame->continuationWindow);
                 if (preview.Step()) entry.RememberExtension(longer, preview.ColumnText(0));
             }
         }
         if (!entry.first.units) entry.item.searchPreview.clear();
         entry.multiRead = entry.first.units && multiRead;
-        if (largeBody || entry.first.units) protect(std::prev(projections_.end()));
+        if (largeBody || (entry.first.units && !inlineFrame)) protect(std::prev(projections_.end()));
         return entry.first.units != 0;
     };
     const bool includeSearchPreview = !queryPlan.normalizedQuery.empty();
@@ -753,8 +780,9 @@ HistoryQueryPage HistoryRepository::ListPage(
             if (largeBody) orderCache = nullptr; // Keep the ordered cursor's metadata proof for large raw rows.
             const auto prefixEnd = timings_ ? Clock::now() : Clock::time_point{};
             auto* cached = cachedRow(id, largeBody);
-            const bool knownSide = cached && plainWord && cached->first.units;
-            const bool primary = knownSide && cached->first.Matches(cached->item.searchPreview, needle);
+            const bool knownFrame = cached && plainWord && cached->first.units;
+            const bool knownSide = knownFrame && !cached->inlineHit;
+            const bool primary = knownFrame && cached->first.Matches(cached->item.searchPreview, needle);
             const bool reuse = primary || (knownSide && cached->extended.Matches(cached->extendedPreview, needle));
             // When the first hit moves, read the known side frame through the cancellable
             // full-row projection rather than materializing its BLOB in the excerpt SQL.
@@ -775,7 +803,8 @@ HistoryQueryPage HistoryRepository::ListPage(
                 page.items.push_back(cached->item);
                 if (!primary) page.items.back().searchPreview = cached->extendedPreview;
                 if (timings_) {
-                    ++timings_->sparse.reusedFrameExcerpts;
+                    if (cached->inlineHit) ++timings_->sparse.reusedInlineExcerpts;
+                    else ++timings_->sparse.reusedFrameExcerpts;
                     const auto now = Clock::now();
                     rowTiming->materialize += now - segment;
                     segment = now;
@@ -868,7 +897,7 @@ HistoryQueryPage HistoryRepository::ListPage(
                 segment = now;
             }
             // Keep the protected slots for large raw rows and side-frame excerpts.
-            if (!cached) remember(page.items.back(), largeBody, shared && !inlineFrame ? &*shared : nullptr, multiRead);
+            if (!cached) remember(page.items.back(), largeBody, shared ? &*shared : nullptr, multiRead, inlineFrame);
             row.Reset();
             if (timings_) {
                 const auto now = Clock::now();
