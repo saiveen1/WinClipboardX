@@ -60,6 +60,8 @@ WinClipboardX 是一款 Windows x64 原生剪贴板历史工具。复制过的�
 
 ## 从源码构建
 
+[Windows CPU 优化方案](design/cpu-optimization.zh-CN.md)要求 Intel 和 AMD 的 x64 机器共用一个便携版 EXE，包括不支持 AVX2 的机器。方案说明了将来引入 SIMD 和汇编优化时，程序如何在运行时选择兼容的实现。
+
 需要 Windows x64、PowerShell 7、CMake 3.28 或更高版本、Ninja，以及支持 C++17 的 MinGW-w64 工具链。把工具链的 `bin` 目录加入 `PATH`，确认 `g++.exe` 指向 x64 编译器。构建脚本会把仓库临时映射到 `W:`，请保持该盘符空闲。首次配置时，若依赖未缓存，构建工具会下载依赖。
 
 在仓库根目录构建并运行：
@@ -89,10 +91,11 @@ git push origin refs/tags/v0.4.2
 | 目的 | 命令（在仓库根目录运行） |
 | --- | --- |
 | 以只读方式在当前使用的数据库上做默认功能检查 | `pwsh -NoProfile -File ./scripts/run-check.ps1 Test` |
+| 使用与应用相同的 Release 核心目标文件做只读功能检查 | `pwsh -NoProfile -File ./scripts/run-check.ps1 ReleaseTest` |
 | 在该数据库上测量搜索延迟，超出预算即报错 | `pwsh -NoProfile -File ./scripts/run-check.ps1 Performance -EnforceBudgets` |
 | 无需数据库，单独检查窗口和托盘图标 | `pwsh -NoProfile -File ./scripts/run-check.ps1 Regression -SourceFile test_app_icon.cpp` |
 
-前两项在无法安全打开真实库时会失败，不会改用模拟数据。第三项是隔离测试，不能替代前两项。请勿在议题或提交中附上剪贴板内容、数据库或本地测试报告。
+前三项在无法安全打开真实库时会失败，不会改用模拟数据。隔离测试的结果单独报告，不能替代真实库检查。请勿在议题或提交中附上剪贴板内容、数据库或本地测试报告。
 
 运行 `pwsh -NoProfile -File ./scripts/run-check.ps1 TypedPrefix`，模拟输入到 `conn` 时停下，检查首页是否复用后台计数。搜索词完全相同时，后台可以完成正在进行的计数；换词或刷新仍会取消未完成的计数。这项只读诊断会报告延迟，但不强制执行标准搜索预算。
 

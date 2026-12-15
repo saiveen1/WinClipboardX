@@ -58,6 +58,8 @@ When **generating search terms**, History and Favorites keep the same terms in f
 
 ## Build from source
 
+The [Windows CPU optimization plan](design/cpu-optimization.md) calls for one portable x64 EXE for Intel and AMD processors, including machines without AVX2. It describes how the app would select future SIMD and assembly optimizations at run time.
+
 Use Windows x64, PowerShell 7, CMake 3.28 or later, Ninja, and a MinGW-w64 C++17 toolchain. Put the toolchain's `bin` directory on `PATH` so `g++.exe` resolves to your x64 compiler. Leave `W:` free: the build scripts map the checkout there temporarily. The first configure fetches dependencies unless already available.
 
 From the repository root:
@@ -87,10 +89,11 @@ If CI failed before publishing, fix the workflow on `main` and run it from `main
 | Purpose | Command (from the repository root) |
 | --- | --- |
 | Default functional check on an existing active store, read-only | `pwsh -NoProfile -File ./scripts/run-check.ps1 Test` |
+| Run the read-only check with the same Release core objects as the app | `pwsh -NoProfile -File ./scripts/run-check.ps1 ReleaseTest` |
 | Measure search latency on that store and enforce the budgets | `pwsh -NoProfile -File ./scripts/run-check.ps1 Performance -EnforceBudgets` |
 | Small, isolated smoke check without a store (window and tray icons) | `pwsh -NoProfile -File ./scripts/run-check.ps1 Regression -SourceFile test_app_icon.cpp` |
 
-The first two checks fail if the real store cannot be opened safely; the isolated check does not substitute for either. Do not share clipboard contents, databases, or local test reports in issues or commits.
+The first three checks fail if the real store cannot be opened safely. Report the isolated check separately. It cannot replace any of the real-store checks. Do not share clipboard contents, databases, or local test reports in issues or commits.
 
 Run `pwsh -NoProfile -File ./scripts/run-check.ps1 TypedPrefix` to stop typing at `conn` and check whether the page reuses the worker's count. An identical search can finish the count already in progress. Changing the query or refreshing still cancels an unfinished count. This read-only diagnostic reports latency but does not enforce the standard search budgets.
 
