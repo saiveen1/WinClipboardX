@@ -562,6 +562,18 @@ TEST_CASE("history projections preserve every field and stable order across sear
     checkPage(L"broadtoken", 0, 5, 512, 513, {105, 103, 102, 104, 101});
     checkPage(L"broadtoken", 2, 3, 512, 513, {102, 104, 101});
     CHECK_FALSE(timing.sparse.reusedOrder);
+    CHECK(timing.sparse.matchedIdScan);
+    checkPage(L"broadtoken", 510, 50, 512, 513, {1506, 1507, 1508});
+    CHECK(timing.sparse.matchedIdScan);
+    db.SetCancellationCheck([&] { return timing.sparse.matchedIdScan; });
+    CHECK_THROWS_WITH(history.ListPage(255, 3, L"broadtoken", {}, 512), "History page read cancelled");
+    db.SetCancellationCheck({});
+    checkPage(L"broadtoken", 255, 3, 512, 513, {1251, 1252, 1253});
+    CHECK(timing.sparse.matchedIdScan);
+    db.Execute("BEGIN");
+    checkPage(L"broadtoken", 510, 50, 512, 513, {1506, 1507, 1508});
+    CHECK_FALSE(timing.sparse.matchedIdScan);
+    db.Execute("ROLLBACK");
     checkPage(L"", 0, 5, 512, 513, {105, 103, 102, 104, 101});
     checkPage(L"", 1, 2, 512, 513, {103, 102});
     checkPage(L"", 3, 3, 512, 513, {104, 101, 1001});
@@ -612,9 +624,11 @@ TEST_CASE("history projections preserve every field and stable order across sear
     checkPage(L"broadtoken", 1, 3, 512, 2049, {102, 104, 103});
     checkPage(L"broadtoken", 512, 4, 512, 2049, {1508, 6536, 6535, 6534});
     checkPage(L"broadtoken", 2046, 50, 512, 2049, {5003, 5002, 5001});
+    CHECK_FALSE(timing.sparse.matchedIdScan);
     checkPage(L"broadtoken", 2048, 1, 512, 2049, {5001});
     writer->Execute("DELETE FROM history_items WHERE id=5003");
     checkPage(L"broadtoken", 2046, 50, 512, 2048, {5002, 5001});
+    CHECK(timing.sparse.matchedIdScan);
 }
 
 TEST_CASE("large projected rows survive ordinary prefetch within a bounded protected share") {
@@ -863,6 +877,7 @@ TEST_CASE("medium filtered history pages verify large created values without cha
     REQUIRE(page.size() == 3);
     CHECK(timing.sparse.measured);
     CHECK(timing.sparse.filteredOrder);
+    CHECK_FALSE(timing.sparse.matchedIdScan); // Legacy raw stores still use the predicate cursor.
     CHECK(timing.sparse.fullLarge.rows == 2);
     CHECK(timing.sparse.verifiedCreatedRows == 1); // Rank proves ID 1; ID 2's seconds key is ambiguous.
     CHECK(page[0].id == 1);

@@ -662,9 +662,12 @@ TEST_CASE("medium history and its narrowed word share only the existing sparse s
     };
     SUBCASE("complete sets survive alternating pages and prefer the narrower input") {
         check(L"arc", 2048, Path::Full);
+        CHECK(t.sparse.matchedIdScan);
         check(L"arcade", 512, Path::Narrow);
+        CHECK_FALSE(t.sparse.matchedIdScan);
         CHECK(t.candidateCount == 2048);
         check(L"arc", 2048, Path::ExactCache, 2039);
+        CHECK(t.sparse.matchedIdScan);
         check(L"Arcade", 512, Path::ExactCache, 500);
         CHECK_FALSE(t.sparse.reusedOrder);
         check(L"arcade", 512, Path::ExactCache, 25);
@@ -683,6 +686,7 @@ TEST_CASE("medium history and its narrowed word share only the existing sparse s
         db->Execute("UPDATE history_items SET search_terms='arcade' WHERE id=513");
         check(L"arc", 2048, Path::Full);
         check(L"arcade", 513, Path::Narrow);
+        CHECK(t.sparse.matchedIdScan);
         check(L"arc", 2048, Path::Full);
     }
     SUBCASE("a typing hint has priority") {

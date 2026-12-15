@@ -300,6 +300,20 @@ void CheckDatabase(const std::filesystem::path& path) {
     HistoryRepository medium(*db, &mediumTimings);
     Require(checkHistorySearch(medium, L"con", freshLimit) == settledPrefixCount);
     const auto mediumVerifiedCreated = mediumTimings.sparse.verifiedCreatedRows;
+    if (version >= 6 && mediumTimings.sparse.filteredOrder) {
+        Require(mediumTimings.sparse.matchedIdScan && settledPrefixCount <= 2048);
+        const int offset = settledPrefixCount - 9;
+        const auto tail = medium.ListPage(offset, freshLimit, L"con", {}, 512);
+        Require(mediumTimings.sparse.matchedIdScan && tail.size() == 9 &&
+                expected[2].firstIds.size() == static_cast<size_t>(settledPrefixCount));
+        for (size_t i = 0; i < tail.size(); ++i) {
+            historyProjection.Bind(1, std::wstring(L"con"));
+            historyProjection.Bind(2, expected[2].firstIds[offset + i]);
+            Require(historyProjection.Step() && HistoryProjectionMatches(historyProjection, tail[i]));
+            historyProjection.Reset();
+        }
+        std::cerr << "[real/read-only] medium_membership_tail=" << tail.size() << '\n';
+    }
     HistoryPageTimings narrowTimings;
     HistoryRepository narrowed(*db, &narrowTimings);
     Require(narrowed.ListPage(0, 0, L"con", {}, 512).totalCount == settledPrefixCount);
