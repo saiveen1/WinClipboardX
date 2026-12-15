@@ -136,6 +136,7 @@ struct Api {
     int (*get_autocommit)(sqlite3*){nullptr};
     void (*progress_handler)(sqlite3*, int, int (*)(void*), void*){nullptr};
     int (*bind_text16)(sqlite3_stmt*, int, const void*, int, SqliteDestructor){nullptr};
+    int (*bind_blob)(sqlite3_stmt*, int, const void*, int, SqliteDestructor){nullptr};
     int (*bind_int64)(sqlite3_stmt*, int, long long){nullptr};
     int (*bind_int)(sqlite3_stmt*, int, int){nullptr};
     int (*bind_null)(sqlite3_stmt*, int){nullptr};
@@ -294,6 +295,7 @@ const Api& LoadApi() {
         loaded.get_autocommit = LoadProc<decltype(loaded.get_autocommit)>(module, "sqlite3_get_autocommit");
         loaded.progress_handler = LoadProc<decltype(loaded.progress_handler)>(module, "sqlite3_progress_handler");
         loaded.bind_text16 = LoadProc<decltype(loaded.bind_text16)>(module, "sqlite3_bind_text16");
+        loaded.bind_blob = LoadProc<decltype(loaded.bind_blob)>(module, "sqlite3_bind_blob");
         loaded.bind_int64 = LoadProc<decltype(loaded.bind_int64)>(module, "sqlite3_bind_int64");
         loaded.bind_int = LoadProc<decltype(loaded.bind_int)>(module, "sqlite3_bind_int");
         loaded.bind_null = LoadProc<decltype(loaded.bind_null)>(module, "sqlite3_bind_null");
@@ -798,6 +800,14 @@ void Database::Statement::Bind(const int index, const std::wstring& value) {
     if (rc != kSqliteOk) {
         throw MakeError(databaseHandle_, "Failed to bind SQLite text value");
     }
+}
+
+void Database::Statement::BindBlob(const int index, std::string_view value) {
+    if (value.size() > static_cast<size_t>(std::numeric_limits<int>::max()))
+        throw std::length_error("SQLite BLOB parameter is too large");
+    const auto rc = GetApi().bind_blob(handle_, index, value.empty() ? "" : value.data(),
+                                       static_cast<int>(value.size()), SqliteTransient());
+    if (rc != kSqliteOk) throw MakeError(databaseHandle_, "Failed to bind SQLite BLOB value");
 }
 
 void Database::Statement::Bind(const int index, std::nullptr_t) {

@@ -2,6 +2,7 @@
 #include "LegacySchemaFixture.h"
 #include "core/HistoryPrimeHandoff.h"
 #include "storage/BodyCodec.h"
+#include "storage/BodyScreen.h"
 #include "storage/Database.h"
 #include "storage/DataMaintenance.h"
 #include "storage/Schema.h"
@@ -52,6 +53,75 @@ std::string checkedFrame(std::wstring_view body) {
     frame.resize(used);
     return frame;
 }
+}
+
+TEST_CASE("body format: bound masks keep exact matches and distinguish document and block evidence") {
+    auto db = Database::OpenInMemory({DatabaseOpenMode::ReadWriteCreate, false});
+    db->Execute("PRAGMA encoding='UTF-16le'");
+    EnsureSchema(*db);
+    HistoryPageTimings timings;
+    HistoryRepository history(*db, &timings);
+    const auto count = [&](const std::wstring& word, int expected) {
+        const auto page = history.ListPage(0, 10, word, {}, 512);
+        REQUIRE(page.totalCount == expected);
+        CHECK(page.size() == static_cast<size_t>(expected));
+        CHECK(timings.asciiBodyPrefilter);
+    };
+    const auto gate = [&](const std::wstring& word) {
+        const auto mask = ReadBodyScreenMask(*db, word);
+        auto q = db->Prepare(L"SELECT " + BodyScreenMayContainSql(L"1", L"?1", &mask));
+        if (!mask.bytes.empty()) q.BindBlob(1, mask.bytes);
+        REQUIRE(q.Step());
+        return q.ColumnInt(0);
+    };
+    // H1 hashes these two distinct trigrams to the same bit. A hit must
+    // still run the literal test, including SQLite's NUL boundary.
+    const auto hashed = ReadBodyScreenMask(*db, L"000");
+    REQUIRE(hashed.bytes.size() == 64);
+    CHECK_FALSE(hashed.checkBlocks);
+    CHECK(hashed.bytes == ReadBodyScreenMask(*db, L"06h").bytes);
+    auto insert = db->Prepare(L"INSERT INTO history_items(id,item_kind,text_content,dedup_key,search_terms,"
+        L"order_rank,created_at,updated_at) VALUES(1,'text',?,'key','alias',1,1,1)");
+    const auto body = L"000 aaa " + std::wstring(132000, L' ') + L" aab unlisted" + std::wstring(L"\0" L"06h", 4);
+    insert.Bind(1, body);
+    insert.Execute();
+    REQUIRE(scalar(*db, L"SELECT count(*) FROM history_bodies") == 1);
+    CHECK(gate(L"06h") == 1);
+    count(L"06h", 0);
+    count(L"000", 1);
+
+    // Train a deterministic two-bit fixture. Both bits are in the same
+    // byte, but the two trigrams never occur in one overlapping block.
+    db->Execute("DELETE FROM history_body_dictionary; INSERT INTO history_body_dictionary VALUES(1,'D1:aaaaab')");
+    CHECK(gate(L"aaa") == 1); // Absent evidence must defer to the body.
+    count(L"aaa", 1);
+    auto replace = db->Prepare(L"UPDATE history_items SET text_content=? WHERE id=1");
+    replace.Bind(1, body);
+    replace.Execute();
+    const auto both = ReadBodyScreenMask(*db, L"aaab");
+    REQUIRE(both.bytes.size() == 64);
+    CHECK(both.bytes.front() == 3);
+    CHECK(both.checkBlocks);
+    CHECK(gate(L"aaab") == 0);
+    count(L"aaab", 0);
+    CHECK_FALSE(ReadBodyScreenMask(*db, L"aaaa").checkBlocks);
+    CHECK(gate(L"aaaa") == 1);
+    count(L"aaaa", 0);
+    CHECK(ReadBodyScreenMask(*db, L"unlisted").bytes.empty());
+    count(L"unlisted", 1);
+    count(L"alias", 1); // FTS only.
+    db->Execute("UPDATE history_body_screen SET blocks=NULL");
+    CHECK(gate(L"aaab") == 1);
+    count(L"aaab", 0);
+    db->Execute("UPDATE history_body_screen SET blocks=zeroblob(64)");
+    CHECK(gate(L"aaa") == 1);
+    count(L"aaa", 1);
+    db->Execute("DELETE FROM history_body_dictionary");
+    CHECK(ReadBodyScreenMask(*db, L"aaa").bytes.empty());
+    count(L"aaa", 1);
+    db->Execute("INSERT INTO history_body_dictionary VALUES(1,'invalid')");
+    CHECK(ReadBodyScreenMask(*db, L"aaa").bytes.empty());
+    count(L"aaa", 1);
 }
 
 TEST_CASE("body format: validate UTF-16 across packed blocks, tails and early hits") {

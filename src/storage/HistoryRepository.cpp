@@ -59,11 +59,12 @@ bool UnambiguousCaptureKey(long long key) {
     return key < 1000000000000LL || key > 9999999999000LL || key % 1000 != 0;
 }
 
-std::wstring HistoryTextMatchSql(const SearchQueryPlan& plan, bool packed, bool asciiBodyPrefilter) {
+std::wstring HistoryTextMatchSql(const SearchQueryPlan& plan, bool packed, bool asciiBodyPrefilter,
+                                 const BodyScreenMask* mask = nullptr) {
     std::wstring sql = L"item_kind = 'text' AND (";
     if (!plan.ftsQuery.empty())
         sql += L"id IN (SELECT rowid FROM history_fts WHERE history_fts MATCH ?) OR ";
-    return sql + BodyMatchSql(plan, packed, BodyStore::History, asciiBodyPrefilter) + L")";
+    return sql + BodyMatchSql(plan, packed, BodyStore::History, asciiBodyPrefilter, mask) + L")";
 }
 
 std::wstring AppendHistoryFilters(
@@ -72,7 +73,7 @@ std::wstring AppendHistoryFilters(
     const SearchQueryPlan& queryPlan,
     const std::optional<ItemKind>& kindFilter,
     const bool useCjkCandidates,
-    bool hasWhereClause = false, bool asciiBodyPrefilter = false) {
+    bool hasWhereClause = false, bool asciiBodyPrefilter = false, const BodyScreenMask* mask = nullptr) {
     if (kindFilter.has_value()) {
         sql += hasWhereClause ? L"AND item_kind = ? " : L"WHERE item_kind = ? ";
         hasWhereClause = true;
@@ -91,7 +92,7 @@ std::wstring AppendHistoryFilters(
     } else if (!queryPlan.normalizedQuery.empty()) {
         sql += hasWhereClause ? L"AND (" : L"WHERE (";
         if (kindFilter != ItemKind::Image) {
-            sql += L"(" + HistoryTextMatchSql(queryPlan, packed, asciiBodyPrefilter) + L") OR ";
+            sql += L"(" + HistoryTextMatchSql(queryPlan, packed, asciiBodyPrefilter, mask) + L") OR ";
         }
         sql += SearchPathPredicate(queryPlan);
         sql += L") ";
@@ -106,7 +107,7 @@ void BindHistoryFilters(
     int& bindIndex,
     const SearchQueryPlan& queryPlan,
     const std::optional<ItemKind>& kindFilter,
-    const bool useCjkCandidates, bool asciiBodyPrefilter = false) {
+    const bool useCjkCandidates, bool asciiBodyPrefilter = false, const BodyScreenMask* mask = nullptr) {
     if (kindFilter.has_value()) {
         statement.Bind(bindIndex++, std::wstring(ToStorageValue(*kindFilter)));
     }
@@ -126,7 +127,7 @@ void BindHistoryFilters(
 
     if (kindFilter != ItemKind::Image) {
         if (!queryPlan.ftsQuery.empty()) statement.Bind(bindIndex++, queryPlan.ftsQuery);
-        BindBodyMatch(statement, bindIndex, queryPlan, packed, asciiBodyPrefilter);
+        BindBodyMatch(statement, bindIndex, queryPlan, packed, asciiBodyPrefilter, mask);
     }
     statement.Bind(bindIndex++, queryPlan.likePattern);
     statement.Bind(bindIndex++, queryPlan.likePattern);
@@ -464,22 +465,27 @@ HistoryQueryPage HistoryRepository::ListPage(
             const bool collectIds = searching && (!broadFts || kindFilter.has_value() ||
                 (retainPrefix && !HasBroadFtsMatches(db_, queryPlan, L"history_fts", retainLimit)));
             asciiBodyPrefilter = collectIds && canScreenBody();
+            std::optional<BodyScreenMask> required;
+            // Compute the mask once for a full scan. Keep it local to this
+            // pinned snapshot and use the same shape for SQL and binding.
+            if (packed && asciiBodyPrefilter) required = ReadBodyScreenMask(db_, needle);
+            const auto* mask = required ? &*required : nullptr;
             std::wstring countSql;
             if (packed && asciiBodyPrefilter && !broadFts && !queryPlan.ftsQuery.empty()) {
                 // Defer table reads until the body screen passes. UNION counts overlapping
                 // path hits once. Keep the sequential scan for larger FTS sets.
                 countSql = L"SELECT id FROM history_items INDEXED BY idx_history_items_kind_order WHERE " +
-                    HistoryTextMatchSql(queryPlan, packed, asciiBodyPrefilter) + L" UNION " + kPathMatchesSql;
+                    HistoryTextMatchSql(queryPlan, packed, asciiBodyPrefilter, mask) + L" UNION " + kPathMatchesSql;
             } else {
                 countSql = collectIds ? L"SELECT id FROM history_items " : BaseHistoryCountSql();
                 if (searching && !useCjkCandidates)
                     countSql += (broadFts && !asciiBodyPrefilter) || kindFilter ? L"INDEXED BY idx_history_items_kind_order " : L"NOT INDEXED ";
                 countSql = AppendHistoryFilters(packed, std::move(countSql), queryPlan, kindFilter,
-                                                useCjkCandidates, false, asciiBodyPrefilter);
+                                                useCjkCandidates, false, asciiBodyPrefilter, mask);
             }
             auto countStatement = db_.Prepare(countSql);
             int countBindIndex = 1;
-            BindHistoryFilters(packed, countStatement, countBindIndex, queryPlan, kindFilter, useCjkCandidates, asciiBodyPrefilter);
+            BindHistoryFilters(packed, countStatement, countBindIndex, queryPlan, kindFilter, useCjkCandidates, asciiBodyPrefilter, mask);
             if (collectIds) {
                 ReadSearchMatches(countStatement, page.totalCount, collectedIds, retainLimit);
             } else if (countStatement.Step()) {

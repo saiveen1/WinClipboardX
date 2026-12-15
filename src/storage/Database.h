@@ -73,6 +73,7 @@ public:
         Statement& operator=(const Statement&) = delete;
 
         void Bind(int index, const std::wstring& value);
+        void BindBlob(int index, std::string_view value); // Copies the bytes, including embedded NULs.
         void Bind(int index, std::nullptr_t);
         void Bind(int index, long long value);
         void Bind(int index, int value);

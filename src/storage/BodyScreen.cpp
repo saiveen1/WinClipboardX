@@ -265,7 +265,38 @@ void CreateBodyScreen(Database& db) {
 std::string BodyScreenRefreshSql() {
     return "DELETE FROM history_body_screen WHERE doc=NEW.id;" + InsertEvidence(true);
 }
-std::wstring BodyScreenMayContainSql(const std::wstring& idExpr, const std::wstring& literalExpr) {
+
+BodyScreenMask ReadBodyScreenMask(Database& db, const std::wstring& word) {
+    auto query = db.Prepare(L"SELECT COALESCE(wc_p32_need(?1,"
+                            L"(SELECT spec FROM history_body_dictionary WHERE singleton=1)),X'')");
+    query.Bind(1, word);
+    if (!query.Step()) return {};
+    const auto bytes = query.ColumnBlob(0);
+    if (bytes.size() != sizeof(Mask)) return {};
+    BodyScreenMask mask{std::string(bytes)};
+    // Summary ORs the block masks into the document mask. A single
+    // required bit present in the document is present in some block.
+    bool found = false;
+    for (unsigned char byte : mask.bytes) {
+        if (!byte) continue;
+        if (found || (byte & (byte - 1))) {
+            mask.checkBlocks = true;
+            break;
+        }
+        found = true;
+    }
+    return mask;
+}
+
+std::wstring BodyScreenMayContainSql(const std::wstring& idExpr, const std::wstring& literalExpr,
+                                    const BodyScreenMask* mask) {
+    if (mask) {
+        if (mask->bytes.empty()) return L"1";
+        const auto check = mask->checkBlocks
+            ? L"CASE WHEN NOT wc_p32_possible(bits,:body_mask) THEN 0 ELSE wc_p32_possible(blocks,:body_mask) END"
+            : L"wc_p32_possible(bits,:body_mask)";
+        return std::wstring(L"COALESCE((SELECT ") + check + L" FROM history_body_screen WHERE doc=(" + idExpr + L")),1)";
+    }
     // CASE avoids loading a long block BLOB if the independent document mask excludes the literal.
     return L"COALESCE((SELECT CASE WHEN required IS NULL THEN 1 WHEN NOT wc_p32_possible(wc_p32_row.bits,required) THEN 0 "
            L"ELSE wc_p32_possible(wc_p32_row.blocks,required) END FROM history_body_screen AS wc_p32_row CROSS JOIN "

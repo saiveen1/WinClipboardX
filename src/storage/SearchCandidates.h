@@ -48,11 +48,12 @@ inline bool UsePackedLiteral(const SearchQueryPlan& plan, bool packed) {
 
 // Only the body branch can be ruled out by a screen. FTS (including normalized
 // aliases), title/note and path branches retain their original union semantics.
-inline std::wstring BodyMatchSql(const SearchQueryPlan& plan, bool packed, BodyStore store, bool rawPrefilter = false) {
+inline std::wstring BodyMatchSql(const SearchQueryPlan& plan, bool packed, BodyStore store, bool rawPrefilter = false,
+                                 const BodyScreenMask* mask = nullptr) {
     if (UsePackedLiteral(plan, packed)) {
         std::wstring sql = L"CASE WHEN :body_literal IS NOT NULL ";
         if (store == BodyStore::History && plan.normalizedQuery.size() >= 3)
-            sql += L"AND (" + BodyScreenMayContainSql(L"history_items.id", L":body_literal") + L") ";
+            sql += L"AND (" + BodyScreenMayContainSql(L"history_items.id", L":body_literal", mask) + L") ";
         sql += L"THEN CASE WHEN text_z IS NULL THEN ";
         if (rawPrefilter) sql += L"wcx_may_contain_ascii_word(text_content, :body_literal) AND ";
         return sql + L"COALESCE(text_content, '') LIKE ? ELSE wc_contains(" + BodyFrameSql(store) +
@@ -63,8 +64,9 @@ inline std::wstring BodyMatchSql(const SearchQueryPlan& plan, bool packed, BodyS
 }
 
 inline void BindBodyMatch(Database::Statement& row, int& bind, const SearchQueryPlan& plan, bool packed,
-                          bool rawPrefilter = false) {
+                          bool rawPrefilter = false, const BodyScreenMask* mask = nullptr) {
     if (UsePackedLiteral(plan, packed) || rawPrefilter) row.Bind(bind++, plan.normalizedQuery);
+    if (mask && !mask->bytes.empty()) row.BindBlob(bind++, mask->bytes);
     row.Bind(bind++, plan.likePattern);
 }
 

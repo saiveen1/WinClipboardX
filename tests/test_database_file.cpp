@@ -96,6 +96,30 @@ std::wstring ReadPragmaText(const winclipboardx::Database& db, const wchar_t* pr
 
 }  // namespace
 
+TEST_CASE("BLOB binding copies binary parameters and preserves empty values") {
+    auto db = winclipboardx::Database::OpenInMemory();
+    auto statement = db->Prepare(L"SELECT typeof(?1), ?1, length(?1)");
+    const std::string bytes("\0\xff\x80\0Z", 5);
+    auto source = bytes;
+    statement.BindBlob(1, source);
+    source.assign(bytes.size(), 'x');
+    REQUIRE(statement.Step());
+    CHECK(statement.ColumnText(0) == L"blob");
+    CHECK(bool(statement.ColumnBlob(1) == bytes));
+    CHECK(statement.ColumnInt(2) == 5);
+    statement.Reset();
+    statement.BindBlob(1, {});
+    REQUIRE(statement.Step());
+    CHECK(statement.ColumnText(0) == L"blob");
+    CHECK(statement.ColumnBlob(1).empty());
+    CHECK(statement.ColumnInt(2) == 0);
+    statement.Reset();
+    REQUIRE(statement.Step());
+    CHECK(statement.ColumnText(0) == L"null");
+    statement.Reset();
+    CHECK_THROWS_AS(statement.BindBlob(2, bytes), std::runtime_error);
+}
+
 TEST_CASE("uncached history full previews match native SQLite columns") {
     using namespace winclipboardx;
     static_assert(sizeof(wchar_t) == 2, "preview fixtures use UTF-16 code units");
