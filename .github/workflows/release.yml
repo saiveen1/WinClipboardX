@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Existing stable tag to publish (e.g. v0.4.1)
+        description: Existing stable tag to publish (vX.Y.Z)
         required: true
         type: string
 

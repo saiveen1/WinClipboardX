@@ -9,8 +9,8 @@ WINCLIPBOARDX_ICON_ID ICON "app.ico"
 404 RCDATA "licenses/nlohmann-json-LICENSE.txt"
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 0,4,1,0
- PRODUCTVERSION 0,4,1,0
+ FILEVERSION 0,5,0,0
+ PRODUCTVERSION 0,5,0,0
  FILEFLAGSMASK 0x3fL
 #ifdef _DEBUG
  FILEFLAGS VS_FF_DEBUG
@@ -27,11 +27,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "WinClipboardX\0"
             VALUE "FileDescription", "WinClipboardX Native Clipboard Manager\0"
-            VALUE "FileVersion", "0.4.1.0\0"
+            VALUE "FileVersion", "0.5.0.0\0"
             VALUE "InternalName", "WinClipboardX\0"
             VALUE "OriginalFilename", "WinClipboardX.exe\0"
             VALUE "ProductName", "WinClipboardX\0"
-            VALUE "ProductVersion", "0.4.1.0\0"
+            VALUE "ProductVersion", "0.5.0.0\0"
         END
     END
     BLOCK "VarFileInfo"

@@ -16,9 +16,9 @@ WinClipboardX 是一款 Windows x64 原生剪贴板历史工具。复制过的�
 
 ## 开始使用
 
-便携版只有一个 `WinClipboardX.exe`，不需要安装程序或额外的 DLL。
+**WinClipboardX 0.5.0** 改进了搜索、历史翻页、长文本预览和索引生成。便携版只有一个 `WinClipboardX.exe`，不需要安装程序或额外的 DLL。
 
-**从旧版升级？** 请先在旧版中导出备份，保存到私有位置，并退出所有实例。0.4.1 首次以可写方式打开旧数据库时会将其升级到格式 7；仅换回旧版 EXE 不会还原数据。详见[升级与回退说明](resources/UPGRADE.txt)。
+**从 0.4.1 升级？** 已使用格式 7 的数据库无需迁移或重建索引。运行 0.5.0 前，请在旧版中导出备份，保存到私有位置，并退出所有实例。首次以可写方式打开早于格式 7 的数据库时，程序会将其升级到格式 7。仅换回旧版 EXE 无法撤销迁移。详见[升级与回退说明](resources/UPGRADE.txt)。
 
 1. 运行 `WinClipboardX.exe`。默认快捷键是 **Win+V**。如果 Windows 仍占用该快捷键，程序会先询问是否停用系统剪贴板历史快捷键并重启资源管理器；拒绝后，本次不会启动。
 2. 复制一段文字或一张图片，用快捷键或托盘图标打开历史面板。在搜索框输入关键词即可筛选条目。
@@ -75,16 +75,16 @@ pwsh -NoProfile -File ./scripts/build-release.ps1
 
 ### 发布新版本
 
-在 [app.rc](resources/app.rc) 中更新文件版本和产品版本的数值、字符串，并更新[升级说明](resources/UPGRADE.txt)。先把版本提交推到 `main`。准备正式发布时，才创建并推送**这一个版本标签**。以 `0.4.2.0` 为例：
+保持 [app.rc](resources/app.rc) 中文件版本和产品版本的数值与字符串、[应用清单](resources/app.manifest)、[升级包版本检查](scripts/upgrade-current-store.ps1)和[升级说明](resources/UPGRADE.txt)中的版本一致。先把版本提交推到 `main`。准备正式发布 `0.5.0.0` 时，才创建并推送**这一个版本标签**。
 
 ```sh
-git tag v0.4.2 main
-git push origin refs/tags/v0.4.2
+git tag v0.5.0 main
+git push origin refs/tags/v0.5.0
 ```
 
 执行示例前，确认本地 `main` 正指向要发布的提交。普通 `main` 推送不会发布。新建的正式标签 `vX.Y.Z` 会触发[发布工作流](.github/workflows/release.yml)：先确认标签提交属于 `main`，再构建 Windows x64 EXE，核对其版本（`X.Y.Z.0`）、依赖和内嵌资源。全部通过后，GitHub Release 才会公开 `WinClipboardX.exe` 和 `SHA256SUMS.txt`，全程不需要剪贴板数据库。下载后可用 `(Get-FileHash .\WinClipboardX.exe -Algorithm SHA256).Hash` 对照校验文件。
 
-如果 CI 在发布前失败，在 `main` 修复工作流后可用原标签补发：`gh workflow run release.yml --ref main -f tag=v0.4.2`。它构建的是原标签的源码，不要移动标签。
+如果 CI 在发布前失败，在 `main` 修复工作流后可用原标签运行 `gh workflow run release.yml --ref main -f tag=v0.5.0` 补发。它构建的是原标签的源码，不要移动标签。
 
 ## 验证改动
 

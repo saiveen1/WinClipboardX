@@ -1,7 +1,10 @@
-WinClipboardX 0.4.1 / Windows x64
+WinClipboardX 0.5.0 / Windows x64
+
+从 0.4.1 升级
+0.5.0 改进了搜索、历史翻页、长文本预览和索引生成。现在可以置顶收藏，也可以在编辑收藏时选择已有分组。已使用格式 7 的数据库无需迁移或重建索引。
 
 首次运行前
-本版直接交付 WinClipboardX.exe，无需解压或旁置 DLL。启动后仍使用已配置的数据目录；首次可写打开旧库时会升级至格式 7。
+直接运行 WinClipboardX.exe，无需解压或另装 DLL。程序沿用已配置的数据目录。首次以可写方式打开早于格式 7 的数据库时，程序会将其升级至格式 7。
 
 升级与回退
 1. 在旧版中使用数据库导出功能，把升级前的数据库保存到私有位置；确认导出成功。若需回退整个数据目录，也请保留匹配的设置、图片和缩略图。不要在程序运行期间用资源管理器单独复制数据库或 WAL。
@@ -10,4 +13,7 @@ WinClipboardX 0.4.1 / Windows x64
 
 格式 7 将原有收藏行号固定为整数主键，保留历史、收藏和关联的全文索引。即使旧行号有间断，也可以安全整理压缩后空闲的数据库页。空间回收以关闭数据库后的主文件及边车文件总大小为准，不包括单独保留的回退备份。
 
-Run WinClipboardX.exe directly; zstd is built in. Before opening an existing store, export a private backup, keep matching settings and media, close all instances and leave room for compaction. Format 7 preserves sparse favorite row IDs when reclaiming space. To roll back, close the app and restore the matching old program and its backup; don't edit user_version or delete SQLite sidecars.
+Upgrading from 0.4.1
+Version 0.5.0 improves search, history paging, long-text previews and index generation. You can select an existing group and pin favorites. Stores already on format 7 need no migration or index rebuild.
+
+Run WinClipboardX.exe directly. It includes zstd and uses the configured data directory. Before opening an existing store, export a private backup, keep matching settings and media, close all instances and leave room for compaction. The first writable open upgrades earlier formats to format 7, which preserves sparse favorite row IDs when reclaiming space. To roll back, close the app and restore the matching old program and its backup. Do not edit user_version or delete SQLite sidecars.
