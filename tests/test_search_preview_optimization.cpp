@@ -149,6 +149,13 @@ TEST_CASE("packed preview rolling windows preserve first hits and exact scalar c
     check(tail + L"late", L"late");
     check(tail, L"absent");
     check(std::wstring(L"a\0", 2) + tail + L"late", L"late");
+    for (size_t lane = 0; lane < 8; ++lane) {
+        CAPTURE(lane);
+        auto before = std::wstring(2 * block, L'x');
+        before[block + lane] = L'\0';
+        before.replace(block + (lane < 4 ? 5 : 0), 2, L"\U0001f600");
+        check(before + L"late" + tail, L"late");
+    }
     check(split + L'\0' + tail + L"late", L"late");
     check(split + std::wstring(L"a\0B", 3) + tail, std::wstring(L"a\0b", 3));
 }

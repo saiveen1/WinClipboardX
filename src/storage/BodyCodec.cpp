@@ -82,21 +82,26 @@ template<class Visit> void Scalars(std::wstring_view text, wchar_t& high, Visit 
         }
     }
 }
-void ValidateChunk(std::wstring_view text, wchar_t& high) {
+template<bool DetectNul = false> bool ValidateChunk(std::wstring_view text, wchar_t& high) {
+    bool hasNul = false;
     const auto ignore = [](wchar_t, wchar_t) {};
 #if defined(__SSE2__) || defined(_M_X64)
     // Only D800-DFFF need pairing. A high surrogate from the previous block
     // must be consumed even when the next block contains no surrogates.
     constexpr size_t units = sizeof(__m128i) / sizeof(wchar_t);
+    auto zeroLanes = _mm_setzero_si128();
     while (text.size() >= units) {
         __m128i block;
         std::memcpy(&block, text.data(), sizeof(block));
+        if constexpr (DetectNul) zeroLanes = _mm_or_si128(zeroLanes, _mm_cmpeq_epi16(block, _mm_setzero_si128()));
         const auto pairs = _mm_cmpeq_epi16(_mm_srli_epi16(block, 11), _mm_set1_epi16(0xd800 >> 11));
         if (high || _mm_movemask_epi8(pairs)) Scalars(text.substr(0, units), high, ignore);
         text.remove_prefix(units);
     }
+    if constexpr (DetectNul) hasNul = _mm_movemask_epi8(zeroLanes) != 0;
 #endif
     Scalars(text, high, ignore);
+    return DetectNul && (hasNul || text.find(L'\0') != text.npos);
 }
 void Validate(std::wstring_view text) {
     wchar_t high = 0;
@@ -488,8 +493,13 @@ BodyProjection RollingProjection(Frame frame, size_t bytes, int chars, std::wstr
     bool sawNul = false;
     const bool complete = DecodeChunks(frame, bytes, scratch, chunkBytes, [&](std::wstring_view part) {
         if (cancelled && cancelled()) throw std::runtime_error("History page read cancelled");
-        ValidateChunk(part, high);
-        if (!result.window.empty() || part.empty()) return true;
+        if (!result.window.empty() || part.empty()) {
+            ValidateChunk(part, high);
+            return true;
+        }
+        // Unlike LIKE, a window can match past NUL. Validate even if a prior
+        // chunk already requires the original prefix on a hit.
+        sawNul = ValidateChunk<true>(part, high) || sawNul;
         const std::wstring_view block(scratch - carry, carry + part.size());
         const auto valid = block.substr(0, block.size() - (high != 0));
         if (!decoded && chars) {
@@ -498,7 +508,6 @@ BodyProjection RollingProjection(Frame frame, size_t bytes, int chars, std::wstr
         }
         decoded += part.size();
         const auto window = BodyMatchWindow(valid, literal);
-        sawNul = sawNul || part.find(L'\0') != part.npos;
         if (!window.empty() && (decoded == bytes / sizeof(wchar_t) ||
             window.data() + window.size() < valid.data() + valid.size())) {
             // instr sees past NUL but substr may require the discarded prefix.
