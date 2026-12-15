@@ -36,7 +36,7 @@ struct HistoryPageTimings {
     };
     struct SparsePageTimings {
         bool measured = false;
-        bool filteredOrder = false; // Medium list pages, distinct from sparse ID pages.
+        bool filteredOrder = false; // Medium and broad ordered cursors, distinct from sparse ID pages.
         bool matchedIdScan = false; // Checked membership in the complete count instead of re-running predicates.
         bool reusedOrder = false;
         Clock::duration setup{}, orderedIds{};

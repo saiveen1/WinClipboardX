@@ -625,7 +625,12 @@ TEST_CASE("history projections preserve every field and stable order across sear
     checkPage(L"broadtoken", 512, 4, 512, 2049, {1508, 6536, 6535, 6534});
     checkPage(L"broadtoken", 2046, 50, 512, 2049, {5003, 5002, 5001});
     CHECK_FALSE(timing.sparse.matchedIdScan);
+    CHECK(timing.sparse.filteredOrder);
+    CHECK(timing.sparse.sharedFrameRows == 1);
     checkPage(L"broadtoken", 2048, 1, 512, 2049, {5001});
+    CHECK(timing.sparse.reusedFrameExcerpts == 1);
+    checkPage(L"broadtoken", 2047, 50, 4097, 2049, {5002, 5001});
+    CHECK_FALSE(timing.sparse.measured); // The shared projection is limited to 4096 characters.
     writer->Execute("DELETE FROM history_items WHERE id=5003");
     checkPage(L"broadtoken", 2046, 50, 512, 2048, {5002, 5001});
     CHECK(timing.sparse.matchedIdScan);

@@ -603,6 +603,9 @@ HistoryQueryPage HistoryRepository::ListPage(
         matchedIds.size() == static_cast<size_t>(page.totalCount);
     const bool pageIds = windowed && offset > 0 &&
         (!includeSearchPreview || (plainWord && page.totalCount > kPrefixCandidateLimit));
+    // Broad result pages can also share the checked side-frame decode between
+    // their list prefix and match window, without retaining a broad ID set.
+    const bool broadProjection = pageIds && plainWord && textPreviewLength <= 4096;
     // Use the pinned count to walk from the nearer end, including short tails.
     int pageLimit = limit, pageOffset = offset;
     bool reverse = false;
@@ -613,13 +616,13 @@ HistoryQueryPage HistoryRepository::ListPage(
         if (reverse) pageOffset = fromEnd;
     }
     const auto* idOrder = reverse ? L"is_pinned ASC, order_rank ASC, updated_at ASC, id ASC" : order.c_str();
-    if ((sparsePage || filteredPage) && textPreviewLength > 0 && limit > 0) {
+    if ((sparsePage || filteredPage || broadProjection) && textPreviewLength > 0 && limit > 0) {
         auto* orderCache = sparsePage && plainWord && textPreviewLength == 512 && sortMode == HistorySortMode::ListOrder &&
             result && offset >= 0 && offset <= result->orderedRows ? result : nullptr;
         const int end = orderCache ? offset + std::min(limit, page.totalCount - offset) : 0;
         const bool reuseOrder = orderCache && end <= orderCache->orderedRows;
         const bool orderKeysAvailable = !reuseOrder && sortMode == HistorySortMode::ListOrder &&
-                                        matchedIds.size() > static_cast<size_t>(limit);
+                                        (broadProjection || matchedIds.size() > static_cast<size_t>(limit));
         std::optional<Database::Statement> ordered;
         if (scanMatches) {
             // Walk only the order keys; the complete count already proved membership.
@@ -629,13 +632,14 @@ HistoryQueryPage HistoryRepository::ListPage(
         } else if (!reuseOrder) {
             const std::wstring selectIds = orderKeysAvailable ? L"SELECT id,is_pinned,order_rank,updated_at FROM history_items "
                                                               : L"SELECT id FROM history_items ";
-            const auto idSql = filteredPage ? AppendHistoryFilters(packed, selectIds, queryPlan, kindFilter, useCjkCandidates)
-                                            : AppendMatchedRowIds(selectIds, orderKeysAvailable ? L"+id" : L"id", matchedIds);
-            ordered.emplace(db_.Prepare(idSql + L"ORDER BY " + order + L" LIMIT ? OFFSET ?"));
+            const bool filter = filteredPage || broadProjection;
+            const auto idSql = filter ? AppendHistoryFilters(packed, selectIds, queryPlan, kindFilter, useCjkCandidates)
+                                      : AppendMatchedRowIds(selectIds, orderKeysAvailable ? L"+id" : L"id", matchedIds);
+            ordered.emplace(db_.Prepare(idSql + L"ORDER BY " + idOrder + L" LIMIT ? OFFSET ?"));
             int bind = 1;
-            if (filteredPage) BindHistoryFilters(packed, *ordered, bind, queryPlan, kindFilter, useCjkCandidates);
-            ordered->Bind(bind++, limit);
-            ordered->Bind(bind, offset);
+            if (filter) BindHistoryFilters(packed, *ordered, bind, queryPlan, kindFilter, useCjkCandidates);
+            ordered->Bind(bind++, pageLimit);
+            ordered->Bind(bind, pageOffset);
         }
         auto encoding = db_.Prepare(L"PRAGMA main.encoding");
         const auto storeEncoding = encoding.Step() ? encoding.ColumnText(0) : std::wstring{};
@@ -678,7 +682,7 @@ HistoryQueryPage HistoryRepository::ListPage(
         if (timings_) {
             segment = Clock::now();
             timings_->sparse.measured = true;
-            timings_->sparse.filteredOrder = filteredPage;
+            timings_->sparse.filteredOrder = filteredPage || broadProjection;
             timings_->sparse.matchedIdScan = scanMatches;
             timings_->sparse.reusedOrder = reuseOrder;
             timings_->sparse.setup = segment - timings_->countReady;
@@ -813,7 +817,7 @@ HistoryQueryPage HistoryRepository::ListPage(
                 segment = now;
             }
         }
-        if (scanMatches && reverse) std::reverse(page.items.begin(), page.items.end());
+        if (reverse) std::reverse(page.items.begin(), page.items.end());
         if (orderCache && !reuseOrder) orderCache->RememberListOrder(offset, page.items);
         if (orderCache && !offset && !kindFilter && orderCache->orderedRows >= static_cast<int>(page.size())) {
             if (!orderCache->listIdentity) orderCache->listIdentity = std::make_shared<const HistoryListIdentity>();
