@@ -199,19 +199,15 @@ std::wstring Prefix(Frame frame, size_t bytes, int chars, const DatabaseCancella
 #undef Z
 
 wchar_t Fold(wchar_t c) { return c >= L'A' && c <= L'Z' ? static_cast<wchar_t>(c + 32) : c; }
-bool Contains(std::wstring_view body, std::wstring_view literal, bool* stopped = nullptr) {
-    Require(!literal.empty() && literal.size() <= 64, "Invalid body search literal length");
-    std::array<wchar_t, 64> word{};
-    const auto n = literal.size();
-    for (size_t i = 0; i < n; ++i) {
-        const wchar_t c = word[i] = Fold(literal[i]);
-        Require((c >= L'a' && c <= L'z') || (c >= L'0' && c <= L'9'), "Body search requires an ASCII alphanumeric literal");
-    }
 #if defined(__SSE2__) || defined(_M_X64)
+template<bool StopAtNul>
+const wchar_t* FindPackedHit(std::wstring_view body, std::wstring_view word, bool* stopped = nullptr) {
+    const auto n = word.size();
+    const auto* end = body.data() + body.size();
     // Check eight starts at once. ORing 0x20 is a filter only: it can turn a
     // control character into a digit, so verify all units of each candidate.
-    const auto first = _mm_set1_epi16(word[0]);
-    const auto last = _mm_set1_epi16(word[n - 1]);
+    const auto first = _mm_set1_epi16(word[0] | 0x20);
+    const auto last = _mm_set1_epi16(word[n - 1] | 0x20);
     const auto bit = _mm_set1_epi16(0x20);
     const auto matches = [&](const wchar_t* p) {
         for (size_t i = 0; i < n; ++i) if (Fold(p[i]) != word[i]) return false;
@@ -222,22 +218,36 @@ bool Contains(std::wstring_view body, std::wstring_view literal, bool* stopped =
         std::memcpy(&starts, body.data(), sizeof(starts));
         // LIKE stops at NUL. Leave this group for the scalar tail. A match
         // starting in an earlier group cannot straddle NUL in an ASCII word.
-        if (_mm_movemask_epi8(_mm_cmpeq_epi16(starts, _mm_setzero_si128()))) break;
+        if (StopAtNul && _mm_movemask_epi8(_mm_cmpeq_epi16(starts, _mm_setzero_si128()))) break;
         std::memcpy(&ends, body.data() + n - 1, sizeof(ends));
         const auto candidates = _mm_and_si128(_mm_cmpeq_epi16(_mm_or_si128(starts, bit), first),
                                               _mm_cmpeq_epi16(_mm_or_si128(ends, bit), last));
         auto p = body.data();
         for (int mask = _mm_movemask_epi8(candidates); mask; mask >>= 2, ++p)
-            if ((mask & 1) && matches(p)) return true;
+            if ((mask & 1) && matches(p)) return p;
         body.remove_prefix(8);
     }
-    while (body.size() >= n && body.front()) {
-        if (matches(body.data())) return true;
+    while (body.size() >= n && (!StopAtNul || body.front())) {
+        if (matches(body.data())) return body.data();
         body.remove_prefix(1);
     }
     // On a miss the remaining starts either begin at NUL or are too short.
     // Inspect just this suffix so the next chunk cannot match past a NUL.
     if (stopped) *stopped = body.find(L'\0') != body.npos;
+    return end;
+}
+#endif
+
+bool Contains(std::wstring_view body, std::wstring_view literal, bool* stopped = nullptr) {
+    Require(!literal.empty() && literal.size() <= 64, "Invalid body search literal length");
+    std::array<wchar_t, 64> word{};
+    const auto n = literal.size();
+    for (size_t i = 0; i < n; ++i) {
+        const wchar_t c = word[i] = Fold(literal[i]);
+        Require((c >= L'a' && c <= L'z') || (c >= L'0' && c <= L'9'), "Body search requires an ASCII alphanumeric literal");
+    }
+#if defined(__SSE2__) || defined(_M_X64)
+    return FindPackedHit<true>(body, {word.data(), n}, stopped) != body.data() + body.size();
 #else
     std::array<size_t, 128> shift;
     shift.fill(n);
@@ -251,8 +261,8 @@ bool Contains(std::wstring_view body, std::wstring_view literal, bool* stopped =
         const auto last = Fold(body[end - 1]);
         end += last < 128 ? shift[last] : n;
     }
-#endif
     return false;
+#endif
 }
 
 bool ContainsLargeFrame(Frame frame, size_t bytes, std::wstring_view word, const DatabaseCancellation* cancellation) {
@@ -400,7 +410,13 @@ std::wstring_view BodyMatchWindow(std::wstring_view body, std::wstring_view lite
     const auto* first = body.data();
     const auto* end = first + body.size();
     const int n = static_cast<int>(literal.size());
-    const auto* hit = FindFoldedHit(first, end, literal.data(), n);
+    // SQLite instr, unlike LIKE, can match across an embedded NUL.
+    const wchar_t* hit;
+#if defined(__SSE2__) || defined(_M_X64)
+    if (n > 0 && n <= 64 && body.size() >= 4096) hit = FindPackedHit<false>(body, literal);
+    else
+#endif
+        hit = FindFoldedHit(first, end, literal.data(), n);
     if (firstHit) *firstHit = {hit, static_cast<size_t>(end - hit)};
     return hit == end ? std::wstring_view{} : MatchWindow(first, end, hit, n);
 }

@@ -122,6 +122,35 @@ TEST_CASE("packed preview windows agree with full-field SQLite across encodings 
     }
 }
 
+TEST_CASE("packed preview matching preserves the first exact hit in each SIMD lane") {
+    auto db = Database::OpenInMemory();
+    auto compare = db->Prepare(L"SELECT wc_match_window(wc_pack(?1),?2) IS wcx_folded_match_window(?1,?2)");
+    const auto check = [&](const std::wstring& body, const std::wstring& literal) {
+        compare.Bind(1, body);
+        compare.Bind(2, literal);
+        REQUIRE(compare.Step());
+        CHECK(compare.ColumnInt(0) == 1);
+        compare.Reset();
+    };
+    for (size_t lane = 0; lane < 8; ++lane) {
+        CAPTURE(lane);
+        const auto pad = std::wstring(4096 + lane, L'.');
+        check(pad + L"\x11" L"AbC9____1aBc9___1abc9", L"1abc9");
+        check(pad + L"1abc\x19___1abc9", L"1abc9");
+        check(pad + L"mIxed___mixed", L"mixed");
+        check(pad + L"Mixed", L"Mixed"); // Only the field is folded for instr.
+        check(pad + L"\u0161bc___ABC", L"abc");
+        check(pad + L"\u4e00___\u4e20", L"\u4e20"); // Same OR-0x20 tag, distinct code units.
+        check(pad + std::wstring(L"a\0B", 3) + L"later", std::wstring(L"a\0b", 3));
+        check(pad + L'\0' + L"hidden", L"hidden");
+        for (size_t n : {1, 2, 63, 64, 65}) {
+            check(pad + std::wstring(n, L'Q') + std::wstring(9, L'.'), std::wstring(n, L'q'));
+            check(pad + std::wstring(n, L'Q'), std::wstring(n, L'q'));
+        }
+    }
+    for (size_t n : {4095, 4096, 4097}) check(std::wstring(n - 3, L'.') + L"END", L"end");
+}
+
 TEST_CASE("packed preview rolling windows preserve first hits and exact scalar context across chunks") {
     auto db = Database::OpenInMemory();
     auto query = db->Prepare(L"SELECT wc_match_window(wc_pack(?1),?2) IS wcx_folded_match_window(?1,?2)");
