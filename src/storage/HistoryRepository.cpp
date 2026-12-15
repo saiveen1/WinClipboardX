@@ -868,6 +868,31 @@ std::optional<int> HistoryRepository::FindIndex(
     const auto plan = SearchNormalizer::BuildQueryPlan(query);
     const auto snapshot = PinPageSnapshot(db_);
     const bool packed = HasPackedBodies(db_);
+    if (sortMode == HistorySortMode::ListOrder && !kindFilter && UsePackedLiteral(plan, packed) && db_.IsAutocommit()) {
+        // A context round trip can leave the exact search set intact. Never
+        // infer an index from the unordered portion, or across a data change.
+        const auto token = db_.ChangeToken();
+        for (const auto* slot : {&countCache_, &sparseCount_}) {
+            if (!*slot) continue;
+            const auto& count = **slot;
+            const auto& ids = count.matchedIds;
+            if (count.kindFilter || count.query != plan.normalizedQuery || !(count.token == token) ||
+                ids.size() != static_cast<size_t>(count.totalCount)) continue;
+            const auto found = std::find(ids.begin(), ids.end(), id);
+            if (found == ids.end()) return std::nullopt;
+            const auto index = static_cast<int>(found - ids.begin());
+            if (index < count.orderedRows) return index;
+            if (ids.size() > kSparsePageIdLimit) break;
+            auto ordered = db_.Prepare(AppendMatchedRowIds(L"SELECT id FROM history_items ", L"id", ids) +
+                L"ORDER BY is_pinned DESC, order_rank DESC, updated_at DESC, id DESC");
+            int position = 0;
+            while (ordered.Step()) {
+                if (ordered.ColumnInt64(0) == id) return position;
+                ++position;
+            }
+            return std::nullopt;
+        }
+    }
     const bool candidates = CanUseCjkFtsCandidates(plan) &&
         (kindFilter == ItemKind::Image || !HasBroadFtsMatches(db_, plan, L"history_fts"));
     const auto conjunction = kindFilter || !plan.normalizedQuery.empty() ? L"AND " : L"WHERE ";

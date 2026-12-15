@@ -284,6 +284,13 @@ void CheckDatabase(const std::filesystem::path& path) {
         Require(checkHistorySearch(primed, L"connect", freshLimit) == matchCount);
         Require(primeTimings.countPath == HistoryPageTimings::CountPath::ExactCache);
         Require(primeTimings.sparse.reusedOrder == reusableOrder);
+        if (matchCount > 0 && matchCount <= kLastPageCheckLimit) {
+            const auto& ordered = expected.back().firstIds;
+            Require(ordered.size() == static_cast<size_t>(matchCount));
+            for (int index : {0, matchCount / 2, matchCount - 1})
+                Require(primed.FindIndex(ordered[index], L"connect") == index);
+            std::cerr << "[real/read-only] retained_index_checks=3\n";
+        }
         std::cerr << "[real/read-only] retyped_list_order_hit=" << primeTimings.sparse.reusedOrder << '\n';
         std::cerr << "[real/read-only] retyped_suffix_count_hit=1\n";
         // A backspace does not trigger a new hint. Check both a shorter extension

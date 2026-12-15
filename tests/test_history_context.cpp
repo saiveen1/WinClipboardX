@@ -92,6 +92,41 @@ TEST_CASE("history context timeline normalizes legacy seconds with stable ties a
     }
 }
 
+TEST_CASE("history context return uses only the exact list, order and snapshot") {
+    auto db = Database::OpenInMemory();
+    db->Execute("INSERT INTO history_items(id,item_kind,text_content,search_terms,image_rel_path,dedup_key,is_pinned,order_rank,created_at,updated_at) VALUES"
+        "(1,'text','outside','',NULL,'a',0,200,1,1),"
+        "(2,'text','xxNested','',NULL,'b',0,7,2,7),"
+        "(3,'image',NULL,'','nested.png','c',0,7,3,7),"
+        "(4,'text','alias','nested',NULL,'d',1,1,4,1),"
+        "(5,'text','nest','',NULL,'e',0,10,5,10)");
+    HistoryRepository history(*db);
+    REQUIRE(history.ListPage(0, 0, L"nest", {}, 512, HistorySortMode::ListOrder, 50).totalCount == 4);
+    const auto first = history.ListPage(0, 1, L"nested", {}, 512);
+    REQUIRE(first.size() == 1);
+    CHECK(first.front().id == 4);
+    REQUIRE(history.ListPage(0, 5, L"", {}, 512, HistorySortMode::FirstCaptured).size() == 5);
+    CHECK(history.FindIndex(4, L"NESTED") == 0);
+    CHECK(history.FindIndex(3, L"nested") == 1);
+    CHECK(history.FindIndex(2, L"nested") == 2);
+    CHECK_FALSE(history.FindIndex(1, L"nested"));
+    CHECK_FALSE(history.FindIndex(5, L"nested"));
+    CHECK(history.FindIndex(5, L"nest") == 1);
+    CHECK(history.FindIndex(3, L"nested", ItemKind::Image) == 0);
+    CHECK_FALSE(history.FindIndex(3, L"nested", ItemKind::Text));
+    CHECK(history.FindIndex(4, L"nested", {}, HistorySortMode::LastActivity) == 2);
+    db->Execute("BEGIN; DELETE FROM history_items WHERE id=4");
+    CHECK_FALSE(history.FindIndex(4, L"nested"));
+    CHECK(history.FindIndex(3, L"nested") == 0);
+    db->Execute("ROLLBACK");
+    CHECK(history.FindIndex(4, L"nested") == 0);
+    REQUIRE(history.ListPage(0, 3, L"nested", {}, 512).size() == 3);
+    auto writer = db->Clone();
+    writer->Execute("UPDATE history_items SET is_pinned=1,order_rank=99 WHERE id=2; DELETE FROM history_items WHERE id=4");
+    CHECK(history.FindIndex(2, L"nested") == 0);
+    CHECK_FALSE(history.FindIndex(4, L"nested"));
+}
+
 TEST_CASE("history context upgrade creates time indices without changing clipboard records") {
     auto db = Database::OpenInMemory({DatabaseOpenMode::ReadWriteCreate, false});
     winclipboardx::test::CreateLegacyV5Fixture(*db);
