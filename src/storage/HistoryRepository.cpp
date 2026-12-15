@@ -794,14 +794,13 @@ HistoryQueryPage HistoryRepository::ListPage(
         }
         return page;
     }
-    auto select = HistorySelectSql(packed, textPreviewLength, queryPlan.normalizedQuery);
-    auto dataSql = sparsePage ? AppendMatchedRowIds(std::move(select), L"id", matchedIds)
-                              : AppendHistoryFilters(packed, std::move(select), queryPlan, kindFilter, useCjkCandidates);
+    auto dataSql = HistorySelectSql(packed, textPreviewLength, queryPlan.normalizedQuery);
     int pageLimit = limit, pageOffset = offset;
-    if (packed && !includeSearchPreview && !kindFilter && sortMode == HistorySortMode::ListOrder &&
+    const bool broadWord = plainWord && page.totalCount > kPrefixCandidateLimit;
+    if (packed && (!includeSearchPreview || broadWord) && !kindFilter && sortMode == HistorySortMode::ListOrder &&
         textPreviewLength > 0 && offset > 0 && limit > 0 && limit <= kSparsePageIdLimit) {
         // The order index leaves ID ties to SQLite's sorter. Page the IDs first
-        // so it never evaluates wc_prefix for the rows discarded by OFFSET.
+        // so OFFSET discards neither computed prefixes nor match windows.
         // Both scans share the pinned count. Walk from the nearer end and
         // keep the outer order unchanged, even on a short final page.
         pageLimit = std::min(limit, page.totalCount - offset);
@@ -809,9 +808,11 @@ HistoryQueryPage HistoryRepository::ListPage(
         const bool reverse = fromEnd < offset;
         if (reverse) pageOffset = fromEnd;
         const auto* idOrder = reverse ? L"is_pinned ASC, order_rank ASC, updated_at ASC, id ASC" : order.c_str();
-        dataSql += std::wstring(L"WHERE id IN (SELECT id FROM history_items ORDER BY ") + idOrder +
-                   L" LIMIT ? OFFSET ?) ORDER BY " + order;
+        const auto ids = AppendHistoryFilters(packed, L"SELECT id FROM history_items ", queryPlan, kindFilter, useCjkCandidates);
+        dataSql += L"WHERE id IN (" + ids + L"ORDER BY " + idOrder + L" LIMIT ? OFFSET ?) ORDER BY " + order;
     } else {
+        dataSql = sparsePage ? AppendMatchedRowIds(std::move(dataSql), L"id", matchedIds)
+                             : AppendHistoryFilters(packed, std::move(dataSql), queryPlan, kindFilter, useCjkCandidates);
         dataSql += L"ORDER BY " + order + L" LIMIT ? OFFSET ?";
     }
     auto dataStatement = db_.Prepare(dataSql);

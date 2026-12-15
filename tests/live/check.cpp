@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <deque>
 #include <filesystem>
 #include <iostream>
 #include <optional>
@@ -37,6 +38,7 @@ constexpr int kLastPageCheckLimit = 512;
 struct ReferenceMatches {
     int count = 0;
     std::vector<long long> firstIds;
+    std::deque<long long> lastIds;
 };
 
 // For these literal ASCII prefixes only, a longer native LIKE hit implies all
@@ -77,6 +79,10 @@ auto ReadReferenceMatches(Database& db, const std::wstring& body) {
             ++matches.count;
             const size_t capacity = i == 2 ? 2049 : i + 1 == result.size() ? kLastPageCheckLimit : kPageLimit;
             if (matches.firstIds.size() < capacity) matches.firstIds.push_back(id);
+            if (i < 2) {
+                matches.lastIds.push_back(id);
+                if (matches.lastIds.size() > 9) matches.lastIds.pop_front();
+            }
         }
     }
     Require(!db.IsCancellationRequested());
@@ -223,6 +229,18 @@ void CheckDatabase(const std::filesystem::path& path) {
     for (const auto ch : kSearchWord) {
         prefix += ch;
         const int verified = checkHistorySearch(history, prefix, limit);
+        if (version >= 6 && prefix.size() <= 2 && verified > 2048) {
+            const auto& last = expected[prefix.size() - 1].lastIds;
+            const auto tail = history.ListPage(verified - static_cast<int>(last.size()), limit, prefix, {}, 512);
+            Require(tail.totalCount == verified && tail.size() == last.size() && last.size() == 9);
+            for (size_t i = 0; i < last.size(); ++i) {
+                historyProjection.Bind(1, prefix);
+                historyProjection.Bind(2, last[i]);
+                Require(historyProjection.Step() && HistoryProjectionMatches(historyProjection, tail[i]));
+                historyProjection.Reset();
+            }
+            std::cerr << "[real/read-only] broad_tail_rows=" << tail.size() << '\n';
+        }
         if (prefix == L"con") settledPrefixCount = verified;
     }
     HistoryPageTimings freshTimings;

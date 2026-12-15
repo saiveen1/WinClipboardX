@@ -601,6 +601,20 @@ TEST_CASE("history projections preserve every field and stable order across sear
     CHECK(full[4].dedupKey == bodies[0]);
     CHECK(full[3].dedupKey == L"writer-key");
     checkPage(L"needle", 0, 5, -1, 5, {105, 102, 104, 103, 101});
+
+    // Cross the complete candidate limit. All added rows tie on the three
+    // leading keys, including an FTS-only alias, a path and a packed body hit.
+    db.Execute("WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<1536) "
+        "INSERT INTO history_items(id,item_kind,text_content,dedup_key,search_terms,image_rel_path,order_rank,created_at,updated_at) "
+        "SELECT 5000+x,CASE WHEN x=2 THEN 'image' ELSE 'text' END,"
+        "CASE WHEN x=1 THEN hex(zeroblob(70000))||'BroadToken' WHEN x>2 THEN 'alias' END,'added',"
+        "CASE WHEN x>2 THEN 'broadtoken' ELSE '' END,CASE WHEN x=2 THEN 'images/broadtoken.png' END,-2000,1,1 FROM n");
+    checkPage(L"broadtoken", 1, 3, 512, 2049, {102, 104, 103});
+    checkPage(L"broadtoken", 512, 4, 512, 2049, {1508, 6536, 6535, 6534});
+    checkPage(L"broadtoken", 2046, 50, 512, 2049, {5003, 5002, 5001});
+    checkPage(L"broadtoken", 2048, 1, 512, 2049, {5001});
+    writer->Execute("DELETE FROM history_items WHERE id=5003");
+    checkPage(L"broadtoken", 2046, 50, 512, 2048, {5002, 5001});
 }
 
 TEST_CASE("large projected rows survive ordinary prefetch within a bounded protected share") {

@@ -50,6 +50,8 @@ Clearing the search shows all rows without discarding the matching IDs for the l
 
 History now also reads the IDs from whichever end is closer. In a separate four-pair comparison against `b39815c`, the last complete page went from **7.72 to 0.44 ms** at the median. At the midpoint there was no gain (4.56 to 4.58 ms). The display order is the same in both directions.
 
+**Paging through broad searches:** When an ASCII word matches more than 2,048 rows, later pages can skip building excerpts for discarded rows. With counts already available, median time to read the last complete 50-row page fell from **446.45 to 18.16 ms** for `c` and **372.26 to 7.01 ms** for `co` in four alternating pairs against `66bdf68`. The second page for `c` was slightly slower (19.26 to 19.83 ms). These measurements exclude the initial search.
+
 ## Build from source
 
 Use Windows x64, PowerShell 7, CMake 3.28 or later, Ninja, and a MinGW-w64 C++17 toolchain. Put the toolchain's `bin` directory on `PATH` so `g++.exe` resolves to your x64 compiler. Leave `W:` free: the build scripts map the checkout there temporarily. The first configure fetches dependencies unless already available.
