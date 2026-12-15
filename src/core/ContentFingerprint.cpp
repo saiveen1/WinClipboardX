@@ -7,7 +7,12 @@
 #include <array>
 #include <limits>
 #include <cstdint>
+#include <cstring>
 #include <stdexcept>
+
+#if defined(__SSE2__) || defined(_M_X64)
+#include <emmintrin.h>
+#endif
 
 namespace winclipboardx {
 namespace {
@@ -78,30 +83,54 @@ void AppendUtf8(BYTE*& out, const std::uint32_t codepoint) {
     }
 }
 
+#if defined(__SSE2__) || defined(_M_X64)
+// Only fully ASCII lanes have identical UTF-8 bytes. Leave the entire
+// first mixed group for the scalar encoder, including any surrogate pair.
+size_t PackAsciiPrefix(const wchar_t* input, std::array<BYTE, 4096>& buffer) {
+    for (size_t i = 0; i < buffer.size(); i += 16) {
+        __m128i lo, hi;
+        std::memcpy(&lo, input + i, sizeof(lo));
+        std::memcpy(&hi, input + i + 8, sizeof(hi));
+        const auto highBits = _mm_srli_epi16(_mm_or_si128(lo, hi), 7);
+        if (_mm_movemask_epi8(_mm_cmpeq_epi16(highBits, _mm_setzero_si128())) != 0xffff) return i;
+        const auto ascii = _mm_packus_epi16(lo, hi);
+        std::memcpy(buffer.data() + i, &ascii, sizeof(ascii));
+    }
+    return buffer.size();
+}
+#endif
+
 }  // namespace
 
 std::wstring ContentFingerprint::ForText(const std::wstring_view text) {
     Sha256State state;
     std::array<BYTE, 4096> buffer;
-    auto* out = buffer.data();
-    for (size_t i = 0; i < text.size(); ++i) {
-        auto codepoint = static_cast<std::uint32_t>(text[i]);
-        if constexpr (sizeof(wchar_t) == 2) {
-            if (codepoint >= 0xd800 && codepoint <= 0xdbff && i + 1 < text.size()) {
-                const auto low = static_cast<std::uint32_t>(text[i + 1]);
-                if (low >= 0xdc00 && low <= 0xdfff) {
-                    codepoint = 0x10000 + ((codepoint - 0xd800) << 10) + low - 0xdc00;
-                    ++i;
+    size_t i = 0;
+    while (i < text.size()) {
+        auto* out = buffer.data();
+#if defined(__SSE2__) || defined(_M_X64)
+        if (sizeof(wchar_t) == 2 && text.size() - i >= buffer.size()) {
+            const auto used = PackAsciiPrefix(text.data() + i, buffer);
+            out += used;
+            i += used;
+        }
+#endif
+        // Keep four bytes available for the next complete code point.
+        while (i < text.size() && out <= buffer.data() + buffer.size() - 4) {
+            auto codepoint = static_cast<std::uint32_t>(text[i++]);
+            if constexpr (sizeof(wchar_t) == 2) {
+                if (codepoint >= 0xd800 && codepoint <= 0xdbff && i < text.size()) {
+                    const auto low = static_cast<std::uint32_t>(text[i]);
+                    if (low >= 0xdc00 && low <= 0xdfff) {
+                        codepoint = 0x10000 + ((codepoint - 0xd800) << 10) + low - 0xdc00;
+                        ++i;
+                    }
                 }
             }
+            AppendUtf8(out, codepoint);
         }
-        if (out > buffer.data() + buffer.size() - 4) {
-            state.Add(buffer.data(), out - buffer.data());
-            out = buffer.data();
-        }
-        AppendUtf8(out, codepoint);
+        state.Add(buffer.data(), out - buffer.data());
     }
-    state.Add(buffer.data(), out - buffer.data());
     const auto hash = state.Finish();
     return L"text:sha256:" + std::wstring(hash.begin(), hash.end());
 }

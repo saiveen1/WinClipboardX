@@ -68,3 +68,36 @@ TEST_CASE("streamed fingerprints match across UTF8 chunk and surrogate boundarie
         CHECK(ContentFingerprint::ForText(text) == L"text:sha256:" + std::wstring(digest.begin(), digest.end()));
     }
 }
+
+TEST_CASE("streamed fingerprints keep every ASCII lane and mixed block boundary exact") {
+    const auto verify = [](const std::wstring& text, const std::string& bytes) {
+        const auto digest = ContentFingerprint::Sha256(bytes);
+        CHECK(ContentFingerprint::ForText(text) == L"text:sha256:" + std::wstring(digest.begin(), digest.end()));
+    };
+    std::wstring ascii;
+    std::string bytes;
+    for (size_t i = 0; i < 3 * 4096 + 7; ++i) {
+        ascii.push_back(static_cast<wchar_t>(i % 128));
+        bytes.push_back(static_cast<char>(i % 128));
+    }
+    for (size_t n : {4095u, 4096u, 4097u, 8192u, 8193u, 12295u}) {
+        CAPTURE(n);
+        verify(ascii.substr(0, n), bytes.substr(0, n));
+    }
+    // Include both valid and unpaired surrogates. The latter keep their WTF-8 encoding.
+    std::wstring mixed = L"\U0001f600\u0080\u07ff\u0800\uffff";
+    mixed.push_back(0xd800);
+    mixed.push_back(0);
+    mixed.push_back(0xdc00);
+    const auto encoded = std::string("\xf0\x9f\x98\x80\xc2\x80\xdf\xbf\xe0\xa0\x80\xef\xbf\xbf\xed\xa0\x80") +
+        char{} + "\xed\xb0\x80";
+    for (size_t block : {0u, 4080u, 4096u, 8176u}) {
+        for (size_t lane = 0; lane < 16; ++lane) {
+            CAPTURE(block);
+            CAPTURE(lane);
+            const auto at = block + lane;
+            verify(ascii.substr(0, at) + mixed + ascii.substr(at),
+                   bytes.substr(0, at) + encoded + bytes.substr(at));
+        }
+    }
+}
