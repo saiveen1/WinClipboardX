@@ -249,6 +249,9 @@ void CheckDatabase(const std::filesystem::path& path) {
     const auto matchCount = checkHistorySearch(fresh, L"connect", freshLimit);
     Require(freshTimings.countPath == HistoryPageTimings::CountPath::Full &&
             freshTimings.sparse.cachedLarge.rows == 0 && freshTimings.sparse.cachedOther.rows == 0);
+    Require(freshTimings.sparse.sharedFrameRows + freshTimings.sparse.sharedInlineRows <=
+            freshTimings.sparse.fullOther.rows);
+    std::cerr << "[real/read-only] shared_inline_rows=" << freshTimings.sparse.sharedInlineRows << '\n';
     const auto verifiedCreated = freshTimings.sparse.verifiedCreatedRows;
     const auto prefiltered = freshTimings.asciiBodyPrefilter;
     // Exercise the same zero-row hint as the typing worker. A store need not have

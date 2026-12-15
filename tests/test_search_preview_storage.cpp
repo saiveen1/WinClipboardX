@@ -249,6 +249,52 @@ TEST_CASE("packed side frames share one checked decode for list text and deep se
     check(L"needle", 512, 1);
 }
 
+TEST_CASE("packed inline list projections share one checked frame and preserve SQLite fallbacks") {
+    auto db = Database::OpenInMemory();
+    const std::wstring padding(6000, L'界');
+    std::wstring body = L"\ufeff" + std::wstring(510, L'x') + L"🍬" + padding + L" NeEdLe 中文" + padding;
+    SUBCASE("leading BOM and supplementary character at the prefix boundary") {}
+    SUBCASE("embedded NUL before the hit") { body.insert(18, 1, L'\0'); }
+    SUBCASE("a path wins when the body has no literal") { body = L"unrelated " + padding; }
+    auto insert = db->Prepare(L"INSERT INTO history_items(item_kind,text_content,image_rel_path,thumb_rel_path,"
+        L"dedup_key,search_terms,order_rank,created_at,updated_at) "
+        L"VALUES('text',?,'legacy/Needle.png','thumb.png','key','needle alias thumb 中 文 中文',1,1,1)");
+    insert.Bind(1, body);
+    insert.Execute();
+    REQUIRE(db->Prepare(L"SELECT 1 FROM history_items WHERE typeof(text_z)='blob' AND length(text_z)>0").Step());
+    HistoryPageTimings timing;
+    HistoryRepository history(*db, &timing);
+    auto reference = db->Prepare(L"SELECT substr(?2,1,?3), " +
+        test::ReferenceSearchPreviewSql({L"?2", L"image_rel_path", L"thumb_rel_path"}) + L" FROM history_items");
+    const auto check = [&](const std::wstring& query, int length, size_t shared) {
+        const auto rows = history.ListPage(0, 1, query, {}, length);
+        REQUIRE(rows.size() == 1);
+        CHECK(timing.sparse.sharedInlineRows == shared);
+        CHECK(timing.sparse.sharedFrameRows == 0);
+        reference.Bind(1, query);
+        reference.Bind(2, body);
+        reference.Bind(3, length);
+        REQUIRE(reference.Step());
+        CHECK(bool(rows.front().textContent == reference.ColumnText(0)));
+        CHECK(bool(rows.front().searchPreview == reference.ColumnText(1)));
+        reference.Reset();
+    };
+    check(L"needle", 512, 1);
+    check(L"needle", 512, body.find(L'\0') < 512 ? 1 : 0);
+    check(L"中文", 1, 1);
+    check(L"thumb", 511, 1);
+    check(L"alias", 4096, 1);
+    check(L"needle", 4097, 0);
+    for (const auto sql : {"UPDATE history_items SET text_z=substr(text_z,1,length(text_z)-1)",
+                           "UPDATE history_items SET text_z='invalid'", "UPDATE history_items SET text_z=X''"}) {
+        db->Execute("SAVEPOINT broken");
+        db->Execute(sql);
+        CHECK_THROWS_AS(history.ListPage(0, 1, L"needle", {}, 512), std::runtime_error);
+        db->Execute("ROLLBACK TO broken; RELEASE broken");
+    }
+    check(L"needle", 512, 1);
+}
+
 TEST_CASE("history priming inspects only the requested first page and publishes no rows") {
     auto db = Database::OpenInMemory();
     HistoryPageTimings timing;

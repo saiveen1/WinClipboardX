@@ -688,11 +688,13 @@ HistoryQueryPage HistoryRepository::ListPage(
         auto full = db_.Prepare(HistorySelectSql(packed, textPreviewLength, queryPlan.normalizedQuery, body) + L"WHERE id=?3");
         auto excerpt = db_.Prepare(L"SELECT " + HistorySearchPreviewSql(packed, queryPlan.normalizedQuery, body) +
                                    L" FROM history_items WHERE id=?3");
-        // Probe the small side table first. OpenHistoryFrame checks the marker in this
-        // pinned snapshot; a missing frame still fails through the ordinary projection.
-        std::optional<Database::Statement> sideFrame, projected;
+        // Inline and side frames can both supply the prefix and match window.
+        // The packer moves text above 256 KiB to the side table. Keep unusual
+        // storage classes and oversized inline BLOBs on the ordinary SQL path.
+        std::optional<Database::Statement> packedFrame, projected;
         if (packed && includeSearchPreview && textPreviewLength <= 4096) {
-            sideFrame.emplace(db_.Prepare(L"SELECT 1 FROM history_bodies WHERE doc=?1"));
+            packedFrame.emplace(db_.Prepare(L"SELECT text_z FROM history_items WHERE id=?1 "
+                L"AND typeof(text_z)='blob' AND length(text_z)<=262144"));
         }
         bool checkedTimeIndex = false;
         std::optional<Database::Statement> timeProof, indexedFull;
@@ -788,10 +790,23 @@ HistoryQueryPage HistoryRepository::ListPage(
             }
             std::optional<BodyProjection> shared;
             bool multiRead = false;
-            if (sideFrame && !fromCache && !largeBody) {
+            bool inlineFrame = false;
+            if (packedFrame && !fromCache && !largeBody) {
                 const auto readStart = timings_ ? Clock::now() : Clock::time_point{};
-                sideFrame->Bind(1, id);
-                auto frame = sideFrame->Step() ? db_.OpenHistoryFrame(id) : std::nullopt;
+                packedFrame->Bind(1, id);
+                bool sideMarker = false;
+                if (packedFrame->Step()) {
+                    const auto data = packedFrame->ColumnBlob(0);
+                    sideMarker = data.empty();
+                    if (!sideMarker) {
+                        inlineFrame = true;
+                        shared = ProjectBodyFrame(data, textPreviewLength, needle,
+                                                  [&] { return db_.IsCancellationRequested(); });
+                        if (timings_) ++timings_->sparse.sharedInlineRows;
+                    }
+                }
+                // A marker with no frame must still fail in the SQL projection.
+                auto frame = sideMarker ? db_.OpenHistoryFrame(id) : std::nullopt;
                 if (frame) {
                     const auto first = frame->Next();
                     auto reads = timings_ ? Clock::now() - readStart : Clock::duration{};
@@ -814,9 +829,9 @@ HistoryQueryPage HistoryRepository::ListPage(
                         ++timings_->sparse.sharedFrameRows;
                         if (shared->boundedScratch) ++timings_->sparse.boundedFrameRows;
                     }
-                    if (!projected) projected.emplace(PrepareProjectedRow(db_, needle));
                 }
-                sideFrame->Reset();
+                packedFrame->Reset();
+                if (shared && !projected) projected.emplace(PrepareProjectedRow(db_, needle));
             }
             auto& row = fromCache ? excerpt : capture ? *indexedFull : shared ? *projected : full;
             if (capture) {
@@ -852,7 +867,8 @@ HistoryQueryPage HistoryRepository::ListPage(
                 rowTiming->materialize += now - segment;
                 segment = now;
             }
-            if (!cached) remember(page.items.back(), largeBody, shared ? &*shared : nullptr, multiRead);
+            // Keep the protected slots for large raw rows and side-frame excerpts.
+            if (!cached) remember(page.items.back(), largeBody, shared && !inlineFrame ? &*shared : nullptr, multiRead);
             row.Reset();
             if (timings_) {
                 const auto now = Clock::now();
