@@ -122,6 +122,37 @@ TEST_CASE("packed preview windows agree with full-field SQLite across encodings 
     }
 }
 
+TEST_CASE("packed preview rolling windows preserve first hits and exact scalar context across chunks") {
+    auto db = Database::OpenInMemory();
+    auto query = db->Prepare(L"SELECT wc_match_window(wc_pack(?1),?2) IS wcx_folded_match_window(?1,?2)");
+    const auto check = [&](const std::wstring& text, const std::wstring& word) {
+        query.Bind(1, text);
+        query.Bind(2, word);
+        REQUIRE(query.Step());
+        CHECK(query.ColumnInt(0) == 1);
+        query.Reset();
+    };
+    constexpr size_t block = 65536;
+    const std::wstring tail(17 * block, L'.');
+    std::wstring pairs;
+    for (int i = 0; i < 240; ++i) pairs += L"\U0001f600";
+    for (size_t back : {0, 1, 5, 6, 7, 220, 221, 222, 435, 440, 441, 442, 443}) {
+        CAPTURE(back);
+        const auto before = std::wstring(3 * block - back - pairs.size(), L'.') + pairs;
+        check(before + L"NeEdLe" + pairs + L"later needle" + tail, L"needle");
+        check(before + L"\U0001f642中文" + pairs + tail, L"\U0001f642中文");
+    }
+    const std::wstring split(2 * block - 120, L'x');
+    for (int length : {220, 221, 222, 500}) {
+        check(split + std::wstring(length, L'Q') + tail, std::wstring(length, L'q'));
+    }
+    check(tail + L"late", L"late");
+    check(tail, L"absent");
+    check(std::wstring(L"a\0", 2) + tail + L"late", L"late");
+    check(split + L'\0' + tail + L"late", L"late");
+    check(split + std::wstring(L"a\0B", 3) + tail, std::wstring(L"a\0b", 3));
+}
+
 TEST_CASE("packed preview returns only the hit window and evaluates the frame once per excerpt") {
     auto db = Database::OpenInMemory();
     db->Execute("CREATE TABLE cases(text_z BLOB NOT NULL)");

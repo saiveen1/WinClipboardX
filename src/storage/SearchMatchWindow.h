@@ -32,16 +32,19 @@ inline bool IsContinuation(char c) noexcept { return (static_cast<unsigned char>
 inline bool IsContinuation(wchar_t c) noexcept { return c >= 0xdc00 && c <= 0xdfff; }
 
 // Keep one extra scalar on either side so SQLite can decide both ellipses.
+inline constexpr int kWindowBeforeHit = 13;
+inline constexpr int kWindowFromHit = 221;
+
 template<class Unit>
 std::basic_string_view<Unit> MatchWindow(const Unit* field, const Unit* end, const Unit* hit, int n) noexcept {
     auto start = hit;
-    for (int i = 0; i < 13 && start != field; ++i) {
+    for (int i = 0; i < kWindowBeforeHit && start != field; ++i) {
         do { --start; } while (start != field && IsContinuation(*start));
     }
     // instr sees through embedded NULs, but substr and length stop there. Preserve that prefix.
     if (std::char_traits<Unit>::find(field, start - field, Unit{})) start = field;
     auto stop = hit;
-    for (int i = 0; i < 221 && stop != end; ++i) {
+    for (int i = 0; i < kWindowFromHit && stop != end; ++i) {
         do { ++stop; } while (stop != end && IsContinuation(*stop));
     }
     if (stop < hit + n) stop = hit + n; // A long literal must still match in the window.

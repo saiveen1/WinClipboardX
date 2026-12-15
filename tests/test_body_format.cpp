@@ -159,6 +159,10 @@ TEST_CASE("body format: large packed predicates span output chunks and still val
         CHECK_THROWS_AS(broken.Step(), std::runtime_error);
         auto prefix = db->Prepare(L"SELECT wc_prefix(" + blob + L",512)");
         CHECK_THROWS_AS(prefix.Step(), std::runtime_error);
+        auto window = db->Prepare(L"SELECT wc_match_window(" + blob + L",'needle')");
+        CHECK_THROWS_AS(window.Step(), std::runtime_error);
+        auto miss = db->Prepare(L"SELECT wc_match_window(" + blob + L",'absent')");
+        CHECK_THROWS_AS(miss.Step(), std::runtime_error);
     };
     auto frame = checkedFrame(body);
     rejects(frame + frame);

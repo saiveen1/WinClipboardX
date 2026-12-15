@@ -469,6 +469,47 @@ BodyProjection StreamProjection(Frame frame, size_t bytes, int chars, std::wstri
     const std::wstring_view body(full.get(), copied);
     return {ListPrefix(body, chars), std::wstring(BodyMatchWindow(body, literal))};
 }
+// A SQL BLOB is replayable. Keep enough of each validated chunk to finish
+// any pending window (13 preceding and 221 following scalars, plus a split pair).
+std::wstring StreamSqlWindow(Frame frame, size_t bytes, std::wstring_view literal,
+                             const DatabaseCancellation* cancellation) {
+    const auto cancelled = [&] { return cancellation && cancellation->Requested(); };
+    const auto fullWindow = [&] { return StreamProjection(frame, bytes, 0, literal, cancelled).window; };
+    if (literal.empty() || literal.size() > kWindowFromHit) return fullWindow();
+    constexpr size_t overlap = 2 * (kWindowBeforeHit + kWindowFromHit + 1);
+    constexpr size_t chunkBytes = 128 * 1024;
+    std::unique_ptr<wchar_t[]> buffer(new wchar_t[overlap + chunkBytes / sizeof(wchar_t)]);
+    auto* const scratch = buffer.get() + overlap;
+    std::wstring result;
+    size_t carry = 0, decoded = 0;
+    wchar_t high = 0;
+    bool sawNul = false;
+    const bool complete = DecodeChunks(frame, bytes, scratch, chunkBytes, [&](std::wstring_view part) {
+        if (cancelled()) throw std::runtime_error("History page read cancelled");
+        ValidateChunk(part, high);
+        if (!result.empty() || part.empty()) return true;
+        decoded += part.size();
+        const std::wstring_view block(scratch - carry, carry + part.size());
+        const auto valid = block.substr(0, block.size() - (high != 0));
+        const auto window = BodyMatchWindow(valid, literal);
+        sawNul = sawNul || part.find(L'\0') != part.npos;
+        if (!window.empty() && (decoded == bytes / sizeof(wchar_t) ||
+            window.data() + window.size() < valid.data() + valid.size())) {
+            // instr sees past NUL but substr may require the discarded prefix.
+            if (sawNul && decoded > block.size()) return false;
+            result = window;
+        } else {
+            carry = std::min(overlap, block.size());
+            if (IsContinuation(block[block.size() - carry])) --carry;
+            std::memmove(scratch - carry, block.data() + block.size() - carry, carry * sizeof(wchar_t));
+        }
+        return true;
+    });
+    if (!complete) return fullWindow();
+    RequireText(!high, "Invalid trailing UTF-16 surrogate");
+    return result;
+}
+
 enum class Op { Pack, PackLegacy, Utf16Bytes, Unpack, MatchWindow, Contains, Prefix };
 template<Op op> void Evaluate(sqlite3_context* ctx, int, sqlite3_value** argv) noexcept {
     const auto& api = Sql();
@@ -490,8 +531,8 @@ template<Op op> void Evaluate(sqlite3_context* ctx, int, sqlite3_value** argv) n
             // when the first chunk already holds the complete window. Misses stay NULL.
             if (bytes > kDirectProjectionBytes) {
                 const auto check = static_cast<const CancellationSlot*>(api.user_data(ctx))->lock();
-                const auto result = StreamProjection(frame, bytes, 0, literal, [&] { return check && check->Requested(); });
-                if (!result.window.empty()) ReturnText(ctx, result.window);
+                const auto window = StreamSqlWindow(frame, bytes, literal, check.get());
+                if (!window.empty()) ReturnText(ctx, window);
             } else {
                 const auto body = Unpack(frame, bytes);
                 const auto window = BodyMatchWindow(body, literal);
