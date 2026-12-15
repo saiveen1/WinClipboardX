@@ -54,6 +54,7 @@ TEST_CASE("inspection statements cannot retain a finished job through a deferred
     auto db = Database::OpenForInspection(path);
     auto statement = db->Prepare(L"SELECT wc_contains(wc_pack('needle'||hex(zeroblob(600000))),'needle')");
     auto prefix = db->Prepare(L"SELECT wc_prefix(wc_pack('needle'||hex(zeroblob(600000))),6)");
+    auto window = db->Prepare(L"SELECT wc_match_window(wc_pack('needle'||hex(zeroblob(600000))),'needle')");
     const std::weak_ptr<int> job = [&] {
         auto token = std::make_shared<int>(0);
         db->SetCancellationCheck([token] { return true; });
@@ -66,6 +67,8 @@ TEST_CASE("inspection statements cannot retain a finished job through a deferred
     CHECK(statement.ColumnInt(0) == 1);
     REQUIRE(prefix.Step());
     CHECK(prefix.ColumnText(0) == L"needle");
+    REQUIRE(window.Step());
+    CHECK(window.ColumnText(0).size() == 221);
     CHECK_FALSE(HasSidecar(path));
 }
 

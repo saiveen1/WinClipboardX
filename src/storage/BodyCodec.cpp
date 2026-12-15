@@ -489,7 +489,8 @@ template<Op op> void Evaluate(sqlite3_context* ctx, int, sqlite3_value** argv) n
             // Excerpt-only queries need no list prefix. Validate the entire stream even
             // when the first chunk already holds the complete window. Misses stay NULL.
             if (bytes > kDirectProjectionBytes) {
-                const auto result = StreamProjection(frame, bytes, 0, literal);
+                const auto check = static_cast<const CancellationSlot*>(api.user_data(ctx))->lock();
+                const auto result = StreamProjection(frame, bytes, 0, literal, [&] { return check && check->Requested(); });
                 if (!result.window.empty()) ReturnText(ctx, result.window);
             } else {
                 const auto body = Unpack(frame, bytes);
@@ -586,8 +587,7 @@ void RegisterBodyFunctions(sqlite3* db, HMODULE sqliteModule, CancellationSlot c
         {"wc_pack", 1, directOnly, Evaluate<Op::Pack>},
         {"wc_pack_legacy", 1, innocuous, Evaluate<Op::PackLegacy>}, // retains anomalous TEXT verbatim in packing triggers
         {"wc_utf16_bytes", 1, innocuous, Evaluate<Op::Utf16Bytes>},
-        {"wc_unpack", 1, directOnly, Evaluate<Op::Unpack>},
-        {"wc_match_window", 2, directOnly, Evaluate<Op::MatchWindow>}
+        {"wc_unpack", 1, directOnly, Evaluate<Op::Unpack>}
     };
     for (const auto& fn : functions) {
         Require(api.create_function_v2(db, fn.name, fn.argc, deterministic | fn.access, nullptr, fn.callback,
@@ -602,5 +602,6 @@ void RegisterBodyFunctions(sqlite3* db, HMODULE sqliteModule, CancellationSlot c
     };
     cancellable("wc_contains", Evaluate<Op::Contains>);
     cancellable("wc_prefix", Evaluate<Op::Prefix>);
+    cancellable("wc_match_window", Evaluate<Op::MatchWindow>);
 }
 } // namespace winclipboardx

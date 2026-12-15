@@ -242,6 +242,27 @@ TEST_CASE("body format: an obsolete large prefix stops during tail validation an
     }
 }
 
+TEST_CASE("body format: obsolete SQL match windows stop on early hits, late hits and misses") {
+    auto db = Database::OpenInMemory();
+    db->Execute("CREATE TABLE packed AS SELECT wc_pack('Early'||hex(zeroblob(600000))||'Late') AS frame");
+    const auto read = [&](const std::wstring& word) {
+        auto sql = db->Prepare(L"SELECT wc_match_window(frame,?1) FROM packed");
+        sql.Bind(1, word);
+        if (!sql.Step()) throw std::runtime_error("Missing match window");
+        return sql.ColumnText(0);
+    };
+    for (const auto* word : {L"early", L"late", L"absent"}) {
+        int checks = 0;
+        db->SetCancellationCheck([&] { return ++checks == 4; });
+        CHECK_THROWS_WITH(read(word), "Failed to step SQLite statement: History page read cancelled");
+        db->SetCancellationCheck({});
+        CHECK(checks == 4);
+    }
+    CHECK(bool(read(L"early") == L"Early" + std::wstring(216, L'0')));
+    CHECK(bool(read(L"late") == std::wstring(13, L'0') + L"Late"));
+    CHECK(read(L"absent").empty());
+}
+
 TEST_CASE("body format: large projections preserve deep hits and validate beyond early ones") {
     constexpr size_t boundary = 65536, threshold = 1024 * 1024;
     auto db = Database::OpenInMemory();
