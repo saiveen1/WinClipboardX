@@ -36,6 +36,10 @@ void RegisterBodyFunctions(sqlite3* db, HMODULE sqliteModule,
 // returns the next borrowed slice (empty at EOF) and can reuse the previous buffer.
 using BodyFrameRefill = std::function<std::string_view()>;
 
+// Compare literal UTF-16, including embedded NUL. Validate the entire frame even on a mismatch.
+bool BodyFrameEquals(std::string_view frame, std::wstring_view expected,
+                     const std::function<bool()>& cancelled, const BodyFrameRefill& refill = {});
+
 // Decode a complete preview directly into its owner, validating every chunk.
 // Cancellation or a malformed frame throws; no partial text is returned.
 std::wstring DecodeBodyPreview(std::string_view frame, const std::function<bool()>& cancelled,

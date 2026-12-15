@@ -51,6 +51,7 @@ TEST_CASE("exact text lookup distinguishes whitespace case newlines Unicode and 
         const auto found = history.FindExactText(texts[index]);
         REQUIRE(found);
         CHECK(found->id == ids[index]);
+        CHECK(history.FindExactTextId(FingerprintedText(texts[index])) == ids[index]);
         CHECK(found->textContent == texts[index]);
     }
     CHECK_FALSE(history.FindExactText(L"SUGAR"));
@@ -112,6 +113,107 @@ TEST_CASE("exact text lookup prefers pinned then recently updated then newest id
     CHECK(history.FindExactText(L"same")->id == newest);
     history.RefreshCapturedText(recent, 30);
     CHECK(history.FindExactText(L"same")->id == recent);
+}
+
+TEST_CASE("exact text ID lookup verifies packed collisions and orders multiple candidates") {
+    for (size_t length : {4096u, 180000u}) {
+        CAPTURE(length);
+        auto db = Database::OpenInMemory();
+        HistoryRepository history(*db);
+        auto body = std::wstring(length, L'x');
+        body.front() = 0xfeff;
+        body.replace(5, 2, L"\U0001f642");
+        body[20] = 0;
+        body.back() = L'末';
+        const FingerprintedText lookup(body);
+        const auto first = history.InsertText(lookup, false, 10);
+        REQUIRE(ReadScalar(*db, L"SELECT text_z IS NOT NULL FROM history_items") == 1);
+        REQUIRE(ReadScalar(*db, L"SELECT count(*) FROM history_bodies") == (length > 131072 ? 1 : 0));
+        CHECK(history.FindExactTextId(lookup) == first);
+        const auto roundTrip = history.GetById(first);
+        REQUIRE(roundTrip);
+        CHECK(bool(roundTrip->textContent == body));
+
+        auto other = body;
+        other.back() = L'_';
+        const FingerprintedText miss(other);
+        CHECK_FALSE(history.FindExactTextId(miss));
+        // A forged key is insufficient even when the two bodies only differ after NUL.
+        auto poison = db->Prepare(L"UPDATE history_items SET dedup_key=? WHERE id=?");
+        poison.Bind(1, miss.key);
+        poison.Bind(2, first);
+        poison.Execute();
+        CHECK_FALSE(history.FindExactTextId(miss));
+
+        const auto newer = history.InsertText(miss, false, 50);
+        CHECK(history.FindExactTextId(miss) == newer);
+        const auto pinned = history.InsertText(miss, true, 1);
+        CHECK(history.FindExactTextId(miss) == pinned);
+        history.DeleteById(pinned);
+        CHECK(history.FindExactTextId(miss) == newer);
+    }
+}
+
+TEST_CASE("exact text ID lookup preserves raw SQLite equality and schema compatibility") {
+    for (const auto encoding : {"PRAGMA encoding='UTF-8'", "PRAGMA encoding='UTF-16le'", "PRAGMA encoding='UTF-16be'"}) {
+        INFO("encoding=" << std::string(encoding));
+        auto db = Database::OpenInMemory({DatabaseOpenMode::ReadWriteCreate, false});
+        db->Execute(encoding);
+        test::CreateLegacyV5Fixture(*db);
+        HistoryRepository history(*db);
+        const std::wstring legacy = L"before";
+        const auto old = history.InsertText(legacy, L"", false, 1);
+        CHECK(history.FindExactTextId(FingerprintedText(legacy)) == old);
+        EnsureSchema(*db);
+        // Keep otherwise compressible inputs raw on this disposable database.
+        db->Execute("DROP TRIGGER history_items_body_ai");
+        for (size_t length : {2u, 512u, 513u, 8193u}) {
+            CAPTURE(length);
+            for (wchar_t prefix : {L'q', wchar_t(0xfeff), wchar_t(0xfffe)}) {
+                CAPTURE(static_cast<unsigned>(prefix));
+                std::wstring body(length, L'q');
+                body.front() = prefix;
+                body[length / 2] = 0;
+                const FingerprintedText lookup(body);
+                const auto id = history.InsertText(lookup, false, 10);
+                // SQLite may consume a leading BOM when reading an overflow page
+                // in a UTF-16 store. Preserve the native BINARY comparison even there.
+                auto native = db->Prepare(L"SELECT id FROM history_items WHERE item_kind='text' AND dedup_key=? "
+                                          L"AND text_content=? COLLATE BINARY");
+                native.Bind(1, lookup.key);
+                native.Bind(2, body);
+                const auto match = history.FindExactTextId(lookup);
+                if (native.Step()) {
+                    CHECK(native.ColumnInt64(0) == id);
+                    CHECK(match == id);
+                } else {
+                    CHECK_FALSE(match);
+                    CHECK(prefix != L'q');
+                    CHECK(db->HistoryTextByteCount(id) == static_cast<int>(2 * length));
+                }
+                auto wrong = body;
+                wrong.back() = L'X';
+                CHECK_FALSE(history.FindExactTextId(FingerprintedText(wrong)));
+            }
+        }
+    }
+}
+
+TEST_CASE("exact text ID lookup rejects a missing or corrupt side frame and recovers after rollback") {
+    auto db = Database::OpenInMemory();
+    HistoryRepository history(*db);
+    const std::wstring body(180000, L'q');
+    const FingerprintedText lookup(body);
+    const auto id = history.InsertText(lookup, false, 10);
+    REQUIRE(ReadScalar(*db, L"SELECT count(*) FROM history_bodies") == 1);
+    for (const auto sql : {"DELETE FROM history_bodies", "UPDATE history_bodies SET frame=x'1234'"}) {
+        db->Execute("SAVEPOINT damage");
+        db->Execute(sql);
+        CHECK_THROWS_AS(history.FindExactTextId(lookup), std::runtime_error);
+        db->Execute("ROLLBACK TO damage");
+        db->Execute("RELEASE damage");
+        CHECK(history.FindExactTextId(lookup) == id);
+    }
 }
 
 TEST_CASE("exact text candidates use the small partial hash index") {

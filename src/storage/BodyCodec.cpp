@@ -605,7 +605,44 @@ template<Op op> void Evaluate(sqlite3_context* ctx, int, sqlite3_value** argv) n
       catch (const std::runtime_error& e) { api.result_error(ctx, e.what(), -1); }
       catch (...) { api.result_error(ctx, "Body codec failed", -1); }
 }
+
+// Check the complete stream even when the consumer already knows its result.
+template<class Check, class Consume>
+void VisitBodyChunks(Frame packed, size_t bytes, Check check, Consume consume) {
+    constexpr size_t chunkBytes = 128 * 1024;
+    std::unique_ptr<wchar_t[]> chunk(new wchar_t[chunkBytes / sizeof(wchar_t)]);
+    wchar_t high = 0;
+    DecodeChunks(packed, bytes, chunk.get(), chunkBytes, [&](std::wstring_view part) {
+        check();
+        ValidateChunk(part, high);
+        consume(part);
+        return true;
+    });
+    RequireText(!high, "Invalid trailing UTF-16 surrogate");
+    check();
+}
+
 } // namespace
+
+bool BodyFrameEquals(std::string_view frame, std::wstring_view expected,
+                     const std::function<bool()>& cancelled, const BodyFrameRefill& refill) {
+    const auto check = [&] {
+        if (cancelled && cancelled()) throw std::runtime_error("History comparison cancelled");
+    };
+    check();
+    const Frame packed{reinterpret_cast<const unsigned char*>(frame.data()), frame.size(), refill ? &refill : nullptr};
+    const auto bytes = RawSize(packed);
+    if (!refill && bytes <= 256 * 1024) return Unpack(packed, bytes) == expected;
+
+    bool equal = bytes / sizeof(wchar_t) == expected.size();
+    VisitBodyChunks(packed, bytes, check, [&](std::wstring_view part) {
+        if (equal) {
+            equal = part == expected.substr(0, part.size());
+            if (equal) expected.remove_prefix(part.size());
+        }
+    });
+    return equal;
+}
 
 std::wstring DecodeBodyPreview(std::string_view frame, const std::function<bool()>& cancelled,
                                const BodyFrameRefill& refill) {
@@ -615,19 +652,9 @@ std::wstring DecodeBodyPreview(std::string_view frame, const std::function<bool(
     check();
     const Frame packed{reinterpret_cast<const unsigned char*>(frame.data()), frame.size(), refill ? &refill : nullptr};
     const auto bytes = RawSize(packed);
-    constexpr size_t chunkBytes = 128 * 1024;
-    std::unique_ptr<wchar_t[]> chunk(new wchar_t[chunkBytes / sizeof(wchar_t)]);
     std::wstring text;
     text.reserve(bytes / sizeof(wchar_t));
-    wchar_t high = 0;
-    DecodeChunks(packed, bytes, chunk.get(), chunkBytes, [&](std::wstring_view part) {
-        check();
-        ValidateChunk(part, high);
-        text.append(part);
-        return true;
-    });
-    RequireText(!high, "Invalid trailing UTF-16 surrogate");
-    check();
+    VisitBodyChunks(packed, bytes, check, [&](std::wstring_view part) { text.append(part); });
     return text;
 }
 

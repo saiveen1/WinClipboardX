@@ -486,6 +486,43 @@ TEST_CASE("body format: an alternate continuation requires a complete checked fi
     CHECK(project(checkedFrame(body)).continuationWindow.empty());
 }
 
+TEST_CASE("body format: exact comparison checks every byte and validates past a mismatch") {
+    std::wstring text(180000, L'a');
+    text[11] = 0;
+    text.replace(65535, 2, L"\U0001f642");
+    text.back() = L'末';
+    const auto packed = checkedFrame(text);
+    REQUIRE(packed.size() > 24);
+    const auto compare = [](std::string_view data, std::wstring_view expected) {
+        const auto head = data.substr(0, 24);
+        data.remove_prefix(head.size());
+        return BodyFrameEquals(head, expected, {}, [&] {
+            const auto part = data.substr(0, 17);
+            data.remove_prefix(part.size());
+            return part;
+        });
+    };
+    CHECK(compare(packed, text));
+    CHECK(BodyFrameEquals(packed, text, {}));
+    auto other = text;
+    other.back() = L'_';
+    CHECK_FALSE(compare(packed, other));
+    CHECK_FALSE(compare(packed, std::wstring_view(text).substr(1)));
+    other.front() = L'!';
+    auto corrupt = packed;
+    corrupt.back() ^= 1;
+    CHECK_THROWS_AS(compare(corrupt, other), std::runtime_error);
+    CHECK_THROWS_AS(compare(packed + packed, other), std::runtime_error);
+    CHECK_THROWS_AS(compare(std::string_view(packed).substr(0, packed.size() - 1), other), std::runtime_error);
+    auto bad = text;
+    bad.back() = 0xd800;
+    CHECK_THROWS_AS(compare(checkedFrame(bad), other), std::runtime_error);
+    int polls = 0;
+    CHECK_THROWS_WITH(BodyFrameEquals(packed, other, [&] { return ++polls == 3; }),
+                      "History comparison cancelled");
+    CHECK(compare(packed, text));
+}
+
 TEST_CASE("body format: incremental prime reads only needed slices and accepts exactly one complete frame") {
     constexpr size_t capacity = 256 * 1024;
     std::wstring body(520000, L' ');

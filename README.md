@@ -60,6 +60,8 @@ When **generating search terms**, History and Favorites keep the same terms in f
 
 In a separate comparison against the 0.5.0 source (`54cc5b2`), scanning ASCII words once and normalizing long fields in blocks cut the median for the same batch shape from **286.81 to 201.28 ms**. All 28 paired batches were faster and all 15,820 outputs matched. The 256 short texts went from 1.00 to 0.81 ms per batch. For the 33 multi-field favorites, median time fell from 0.60 to 0.47 ms while P95 rose from 0.90 to 1.01 ms. These measurements cover term generation only.
 
+**Checking for duplicates during capture.** If a fingerprint has one candidate, the app verifies the full text without sorting. A large compressed entry is compared in chunks through the final checksum. Ambiguous keys still use the ordered SQLite query. Against `1495704`, the median for 276 lookups of existing texts fell from **151.11 to 96.99 ms**. In a separate control using the same texts with a NUL appended in memory to produce misses, it fell from **30.01 to 8.46 ms**. Both comparisons used 28 paired read-only connections. These are batch lookup times after fingerprinting, excluding clipboard access and writes.
+
 ## Build from source
 
 The [Windows CPU optimization plan](design/cpu-optimization.md) calls for one portable x64 EXE for Intel and AMD processors, including machines without AVX2. It describes how the app would select future SIMD and assembly optimizations at run time.

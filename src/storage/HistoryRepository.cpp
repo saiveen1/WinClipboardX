@@ -142,6 +142,23 @@ Database::Statement ExactTextLookup(Database& db, bool packed, std::wstring sele
     return statement;
 }
 
+// A single match needs no sort. An ambiguous key must use the original ordered
+// SQL query, including its binary comparison against every possible source.
+bool IsOnlyExactCandidate(Database& db, Database::Statement& row, long long id, const std::wstring& text) {
+    if (row.ColumnInt(1)) return row.ColumnInt(2) != 0 && !row.Step();
+
+    const auto cancelled = [&] { return db.IsCancellationRequested(); };
+    const auto data = row.ColumnBlob(2);
+    // An inline BLOB is borrowed from the current row. Compare before stepping.
+    if (!data.empty()) return BodyFrameEquals(data, text, cancelled) && !row.Step();
+
+    // Empty BLOBs mark side frames. Avoid decoding one twice when multiple
+    // candidates require the ordered query anyway.
+    if (row.Step()) return false;
+    auto frame = db.OpenHistoryFrame(id);
+    return frame && BodyFrameEquals(frame->Next(), text, cancelled, [&] { return frame->Next(); });
+}
+
 std::optional<std::wstring> ReadPreviewColumn(Database& db, bool packed, long long id,
     HistoryPreviewReadTimings* timings, HistoryPreviewReadTimings::Clock::time_point began) {
     using Clock = HistoryPreviewReadTimings::Clock;
@@ -231,7 +248,21 @@ std::optional<HistoryItem> HistoryRepository::FindExactText(const std::wstring& 
 
 std::optional<long long> HistoryRepository::FindExactTextId(const FingerprintedText& text) const {
     const auto snapshot = PinPageSnapshot(db_);
-    auto match = ExactTextLookup(db_, HasPackedBodies(db_), L"SELECT id FROM history_items ", text);
+    const bool packed = HasPackedBodies(db_);
+    if (packed) {
+        // Verify short raw text in SQLite. For a longer body, leave the comparison
+        // NULL until a raw candidate exists, avoiding a large transient text copy.
+        auto candidates = db_.Prepare(
+            L"SELECT id, text_z IS NULL, CASE WHEN text_z IS NULL THEN text_content = ?2 COLLATE BINARY ELSE text_z END "
+            L"FROM history_items WHERE item_kind = 'text' AND dedup_key = ?1 LIMIT 2");
+        candidates.Bind(1, text.key);
+        if (text.body.size() <= 512) candidates.Bind(2, text.body);
+        else candidates.Bind(2, nullptr);
+        if (!candidates.Step()) return std::nullopt;
+        const auto id = candidates.ColumnInt64(0);
+        if (IsOnlyExactCandidate(db_, candidates, id, text.body)) return id;
+    }
+    auto match = ExactTextLookup(db_, packed, L"SELECT id FROM history_items ", text);
     if (!match.Step()) return std::nullopt;
     return match.ColumnInt64(0);
 }
