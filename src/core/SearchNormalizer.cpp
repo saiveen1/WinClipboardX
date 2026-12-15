@@ -1,32 +1,39 @@
 #include "core/SearchNormalizer.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
+#include <cstring>
 #include <cwctype>
 #include <functional>
 #include <limits>
 #include <set>
-#include <utility>
 #include <string_view>
+#include <type_traits>
+#include <utility>
+
+#if (defined(__SSE2__) || defined(_M_X64)) && WCHAR_MAX == 0xffff
+#include <emmintrin.h>
+#endif
 
 namespace winclipboardx {
 namespace {
 
+// The index and query tokenizers accept the same ASCII alphabet.
+enum class AsciiKind : unsigned char { Other, Separator, Word };
+constexpr auto kAsciiClass = [] {
+    std::array<AsciiKind, 128> table{};
+    for (auto ch : std::wstring_view(L"abcdefghijklmnopqrstuvwxyz0123456789_")) table[ch] = AsciiKind::Word;
+    for (auto ch : std::wstring_view(L"+#./\\:-")) table[ch] = AsciiKind::Separator;
+    return table;
+}();
+
 bool IsAsciiWordChar(const wchar_t ch) {
-    return (ch >= L'a' && ch <= L'z') ||
-        (ch >= L'0' && ch <= L'9') ||
-        ch == L'_';
+    return ch < kAsciiClass.size() && kAsciiClass[ch] == AsciiKind::Word;
 }
 
 bool IsAsciiSegmentChar(const wchar_t ch) {
-    return IsAsciiWordChar(ch) ||
-        ch == L'+' ||
-        ch == L'#' ||
-        ch == L'.' ||
-        ch == L'/' ||
-        ch == L'\\' ||
-        ch == L':' ||
-        ch == L'-';
+    return ch < kAsciiClass.size() && kAsciiClass[ch] != AsciiKind::Other;
 }
 
 bool IsWhitespaceLike(const wchar_t ch) {
@@ -77,6 +84,18 @@ struct IndexTerms {
         return pos;
     }
 
+    // Single characters and CJK pairs fit in a register. Full equality below
+    // is required even when a longer word happens to share the hash.
+    static Size TokenHash(std::wstring_view token) {
+        if (token.size() <= 2) {
+            std::uint32_t word = static_cast<std::uint32_t>(token[0]);
+            if (token.size() == 2) word |= static_cast<std::uint32_t>(token[1]) << 16;
+            word *= 0x9e3779b1u;
+            return word ^ (word >> 16);
+        }
+        return static_cast<Size>(std::hash<std::wstring_view>{}(token));
+    }
+
     void Grow() {
         std::vector<Entry> next(slots.empty() ? 16 : slots.size() * 2);
         for (const auto& entry : slots) {
@@ -88,7 +107,7 @@ struct IndexTerms {
     void Add(std::wstring_view token) {
         if (token.empty()) return;
         if (slots.empty()) Grow();
-        const auto hash = static_cast<Size>(std::hash<std::wstring_view>{}(token));
+        const auto hash = TokenHash(token);
         const auto mask = slots.size() - 1;
         auto pos = hash & mask;
         while (slots[pos].start) {
@@ -122,17 +141,12 @@ wchar_t NormalizeCodepoint(wchar_t ch) {
     }
 }
 
-template<class Terms>
-void AddAsciiTerms(std::wstring_view segment, Terms& terms, wchar_t* indexBuffer) {
-    const bool query = !indexBuffer;
+void AddQuerySegment(std::wstring_view segment, QueryTerms& terms) {
     if (std::all_of(segment.begin(), segment.end(), IsAsciiWordChar)) {
-        if (query) terms.Add(std::wstring(segment) + L'*');
-        else terms.Add(segment);
+        terms.Add(std::wstring(segment) + L'*');
         return;
     }
-
-    // Punctuation-separated pieces are searchable individually; C++/C# also
-    // have aliases. In a query the alias replaces the individual prefix terms.
+    // In a query, C++ and C# aliases replace the individual prefix terms.
     constexpr auto separators = L"./\\:-";
     const auto last = segment.find_last_not_of(separators);
     if (last == segment.npos) return;
@@ -140,34 +154,58 @@ void AddAsciiTerms(std::wstring_view segment, Terms& terms, wchar_t* indexBuffer
     const bool cpp = segment[last] == L'+' && prev != segment.npos && segment[prev] == L'+';
     const bool sharp = segment[last] == L'#';
     std::wstring compact;
-    size_t written = 0;
     for (size_t i = 0; i < segment.size();) {
         if (!IsAsciiWordChar(segment[i])) { ++i; continue; }
         const auto start = i++;
         while (i < segment.size() && IsAsciiWordChar(segment[i])) ++i;
         const auto word = segment.substr(start, i - start);
-        if (indexBuffer) {
-            terms.Add(word);
-            // Only overwrite the consumed part of our local normalization buffer.
-            if (written != start) std::char_traits<wchar_t>::move(indexBuffer + written, word.data(), word.size());
-            written += word.size();
-        } else if (cpp || sharp) compact.append(word);
+        if (cpp || sharp) compact.append(word);
         else terms.Add(std::wstring(word) + L'*');
     }
-    if (indexBuffer) {
-        if (written > 2) terms.Add(segment.substr(0, written));
-        if (cpp || sharp) compact.assign(indexBuffer, written);
-    }
-    if (!compact.empty() && (cpp || sharp)) {
-        compact += cpp ? L"pp" : L"sharp";
-        if (query) compact.push_back(L'*');
+    if (!compact.empty()) {
+        compact += cpp ? L"pp*" : L"sharp*";
         terms.Add(compact);
     }
 }
 
+// Emit each word as we scan it. Compact only the consumed part of the
+// normalization buffer so the input and following segments stay intact.
+template<class Size>
+size_t AddIndexSegment(std::wstring_view text, wchar_t* buffer, IndexTerms<Size>& terms) {
+    size_t i = 0, written = 0;
+    // Separators do not count when recognizing a trailing ++ or #.
+    wchar_t last = 0, prev = 0;
+    while (i < text.size()) {
+        const auto ch = text[i];
+        if (IsAsciiWordChar(ch)) {
+            const auto start = i++;
+            while (i < text.size() && IsAsciiWordChar(text[i])) ++i;
+            const auto word = text.substr(start, i - start);
+            terms.Add(word);
+            if (start != written) std::char_traits<wchar_t>::move(buffer + written, word.data(), word.size());
+            written += word.size();
+            last = 0;
+        } else if (IsAsciiSegmentChar(ch)) {
+            if (ch == L'+' || ch == L'#') {
+                prev = last;
+                last = ch;
+            }
+            ++i;
+        } else break;
+    }
+    if (written > 2 && written != i) terms.Add(text.substr(0, written));
+    if (written && (last == L'#' || (last == L'+' && prev == L'+'))) {
+        std::wstring alias(text.substr(0, written));
+        alias += last == L'#' ? L"sharp" : L"pp";
+        terms.Add(alias);
+    }
+    return i;
+}
+
 template<class Terms>
-void AddTerms(std::wstring& text, bool query, Terms& terms) {
-    const std::wstring_view normalized(text);
+void AddTerms(std::wstring& text, size_t length, Terms& terms) {
+    constexpr bool query = std::is_same_v<Terms, QueryTerms>;
+    const std::wstring_view normalized(text.data(), length);
     for (size_t i = 0; i < normalized.size();) {
         const auto start = i++;
         if (IsCjkCharacter(normalized[start])) {
@@ -177,11 +215,57 @@ void AddTerms(std::wstring& text, bool query, Terms& terms) {
             }
             for (auto j = start; j + 1 < i; ++j) terms.Add(normalized.substr(j, 2));
         } else if (IsAsciiSegmentChar(normalized[start])) {
-            while (i < normalized.size() && IsAsciiSegmentChar(normalized[i])) ++i;
-            AddAsciiTerms(normalized.substr(start, i - start), terms, query ? nullptr : text.data() + start);
+            if constexpr (query) {
+                while (i < normalized.size() && IsAsciiSegmentChar(normalized[i])) ++i;
+                AddQuerySegment(normalized.substr(start, i - start), terms);
+            } else {
+                i = start + AddIndexSegment(normalized.substr(start), text.data() + start, terms);
+            }
         }
     }
 }
+
+size_t IndexChunkEnd(std::wstring_view input, size_t end) {
+    while (end < input.size()) {
+#if (defined(__SSE2__) || defined(_M_X64)) && WCHAR_MAX == 0xffff
+        if (input.size() - end >= 8) {
+            __m128i ch;
+            std::memcpy(&ch, input.data() + end, sizeof(ch));
+            // Whitespace is U+3000 or at most U+0020. Check possible hits exactly.
+            const auto low = _mm_cmpeq_epi16(_mm_subs_epu16(ch, _mm_set1_epi16(0x20)), _mm_setzero_si128());
+            const auto wide = _mm_cmpeq_epi16(ch, _mm_set1_epi16(0x3000));
+            if (!_mm_movemask_epi8(_mm_or_si128(low, wide))) {
+                end += 8;
+                continue;
+            }
+        }
+#endif
+        if (IsWhitespaceLike(input[end])) break;
+        ++end;
+    }
+    return end;
+}
+
+#if (defined(__SSE2__) || defined(_M_X64)) && WCHAR_MAX == 0xffff
+__m128i LowerAscii(__m128i value) {
+    const auto upper = _mm_and_si128(_mm_cmpgt_epi16(value, _mm_set1_epi16(L'A' - 1)),
+                                     _mm_cmpgt_epi16(_mm_set1_epi16(L'Z' + 1), value));
+    return _mm_or_si128(value, _mm_and_si128(upper, _mm_set1_epi16(0x20)));
+}
+
+bool TryLowerAsciiBlock(const wchar_t* input, wchar_t* out) {
+    __m128i a, b;
+    std::memcpy(&a, input, sizeof(a));
+    std::memcpy(&b, input + 8, sizeof(b));
+    const auto high = _mm_srli_epi16(_mm_or_si128(a, b), 7);
+    if (_mm_movemask_epi8(_mm_cmpeq_epi16(high, _mm_setzero_si128())) != 0xffff) return false;
+    a = LowerAscii(a);
+    b = LowerAscii(b);
+    std::memcpy(out, &a, sizeof(a));
+    std::memcpy(out + 8, &b, sizeof(b));
+    return true;
+}
+#endif
 
 template<class Size>
 void AddIndexField(std::wstring_view input, IndexTerms<Size>& terms) {
@@ -194,15 +278,40 @@ void AddIndexField(std::wstring_view input, IndexTerms<Size>& terms) {
         // Read the casing rules once per field so later locale changes are respected.
         for (size_t i = 0; i < ascii.size(); ++i) ascii[i] = NormalizeCodepoint(static_cast<wchar_t>(i));
     }
+#if (defined(__SSE2__) || defined(_M_X64)) && WCHAR_MAX == 0xffff
+    // Some locales map even ASCII capitals differently. Check once per field.
+    constexpr std::wstring_view lower = L"abcdefghijklmnopqrstuvwxyz";
+    const bool standard = mapAscii && std::equal(lower.begin(), lower.end(), ascii.begin() + L'A');
+#endif
     std::wstring part;
     while (!input.empty()) {
-        size_t end = std::min(chunk, input.size());
-        while (end < input.size() && !IsWhitespaceLike(input[end])) ++end;
-        part.clear();
-        part.reserve(end);
-        for (auto ch : input.substr(0, end))
-            part.push_back(mapAscii && ch < ascii.size() ? ascii[ch] : NormalizeCodepoint(ch));
-        AddTerms(part, false, terms);
+        const auto end = IndexChunkEnd(input, std::min(chunk, input.size()));
+        // Retain writable storage between chunks. Only pass the freshly written range.
+        if (part.size() < end) part.resize(end);
+        auto* out = part.data();
+        const auto field = input.substr(0, end);
+        if (mapAscii) {
+            for (size_t i = 0; i < end;) {
+                auto stop = end;
+#if (defined(__SSE2__) || defined(_M_X64)) && WCHAR_MAX == 0xffff
+                if (standard && end - i >= 16) {
+                    if (TryLowerAsciiBlock(field.data() + i, out + i)) {
+                        i += 16;
+                        continue;
+                    }
+                    stop = i + 16;
+                }
+#endif
+                // Use the same mapping for mixed blocks, partial tails and scalar builds.
+                for (; i < stop; ++i) {
+                    const auto ch = field[i];
+                    out[i] = ch < ascii.size() ? ascii[ch] : NormalizeCodepoint(ch);
+                }
+            }
+        } else {
+            for (auto ch : field) *out++ = NormalizeCodepoint(ch);
+        }
+        AddTerms(part, end, terms);
         input.remove_prefix(end + (end < input.size()));
     }
 }
@@ -210,6 +319,11 @@ void AddIndexField(std::wstring_view input, IndexTerms<Size>& terms) {
 template<class Size>
 std::wstring IndexFields(std::wstring_view first, std::wstring_view second, std::wstring_view third) {
     IndexTerms<Size> terms;
+    // Avoid several tiny reallocations without pre-sizing for very long fields.
+    if (first.size() >= 64 && first.size() <= 8192) {
+        terms.joined.reserve(std::min<size_t>(first.size(), 256));
+        terms.slots.resize(first.size() >= 1024 ? 128 : 32);
+    }
     AddIndexField(first, terms);
     if (second != first) AddIndexField(second, terms);
     if (third != first && third != second) AddIndexField(third, terms);
@@ -255,7 +369,7 @@ SearchQueryPlan SearchNormalizer::BuildQueryPlan(const std::wstring& input) {
     if (!plan.normalizedQuery.empty()) {
         plan.likePattern = L"%" + plan.normalizedQuery + L"%";
         QueryTerms terms;
-        AddTerms(plan.normalizedQuery, true, terms);
+        AddTerms(plan.normalizedQuery, plan.normalizedQuery.size(), terms);
         plan.ftsQuery = std::move(terms.joined);
     }
     return plan;

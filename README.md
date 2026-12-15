@@ -58,6 +58,8 @@ For ASCII words with 513–2,048 matches, History can resume from the last known
 
 When **generating search terms**, History and Favorites keep the same terms in first-seen order. No index rebuild is needed. In 28 paired Release runs against `574592b`, generating terms for a batch of 565 inputs took **267.86 ms** at the median, down from **856.21 ms**. The two largest texts accounted for most of the time. The comparison used complete inputs from a read-only history, including separate and repeated favorite fields. All 15,820 output pairs matched exactly. These timings exclude database reads, writes and clipboard access.
 
+In a separate comparison against the 0.5.0 source (`54cc5b2`), scanning ASCII words once and normalizing long fields in blocks cut the median for the same batch shape from **286.81 to 201.28 ms**. All 28 paired batches were faster and all 15,820 outputs matched. The 256 short texts went from 1.00 to 0.81 ms per batch. For the 33 multi-field favorites, median time fell from 0.60 to 0.47 ms while P95 rose from 0.90 to 1.01 ms. These measurements cover term generation only.
+
 ## Build from source
 
 The [Windows CPU optimization plan](design/cpu-optimization.md) calls for one portable x64 EXE for Intel and AMD processors, including machines without AVX2. It describes how the app would select future SIMD and assembly optimizations at run time.

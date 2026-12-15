@@ -508,6 +508,38 @@ TEST_CASE("index terms keep CJK and punctuation aliases intact across normalizat
     CHECK(bool(SearchNormalizer::BuildIndexTerms(mixed) == longWord + L" a b"));
 }
 
+TEST_CASE("index segments preserve aliases across intervening punctuation and repeated words") {
+    using winclipboardx::SearchNormalizer;
+    const std::wstring input = L"...A+./+... B-#.. C.+.D+ xy/x_..++... #++ ... a#b+c x-./Y//Z +#-+";
+    const auto original = input;
+    CHECK(SearchNormalizer::BuildIndexTerms(input) ==
+          L"a app b bsharp c d xy x_ xyx_ xyx_pp abc x y z xyz");
+    CHECK(SearchNormalizer::BuildQueryPlan(input).ftsQuery ==
+          L"app* bsharp* c* d* xyx_pp* a* b* x* y* z*");
+    CHECK(input == original);
+}
+
+TEST_CASE("index normalization keeps mixed lanes, short tails and whitespace boundaries exact") {
+    using winclipboardx::SearchNormalizer;
+    for (size_t lane = 0; lane < 16; ++lane) {
+        CAPTURE(lane);
+        // The second chunk is shorter than the first. Ignore the remainder of the reused buffer.
+        const auto head = std::wstring(4096 + lane, L'Z');
+        const auto lower = std::wstring(head.size(), L'z');
+        for (wchar_t space : {L' ', L'\t', L'\n', L'\r', L'\u3000'}) {
+            CAPTURE(static_cast<unsigned>(space));
+            CHECK(bool(SearchNormalizer::BuildIndexTerms(head + space + L"A") == lower + L" a"));
+        }
+        const auto start = std::wstring(lane, L'A');
+        const auto end = std::wstring(31 - lane, L'B');
+        const auto mixed = start + L"０" + end + wchar_t{} + L"Ｃ＋＋ 甲乙甲";
+        const auto expected = std::wstring(lane, L'a') + L"0" + std::wstring(31 - lane, L'b');
+        const auto field = mixed + std::wstring(4096, L' ') + L"Final-Z";
+        CHECK(bool(SearchNormalizer::BuildCombinedIndexTerms(field, L"甲 C++ 乙", field) ==
+                   expected + L" c cpp 甲 乙 甲乙 乙甲 final z finalz"));
+    }
+}
+
 TEST_CASE("a near-capacity trim does not step over all retained history rows") {
     auto db = winclipboardx::Database::OpenInMemory();
     db->Execute("WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<10000) "
