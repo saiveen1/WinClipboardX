@@ -359,7 +359,7 @@ std::optional<long long> HistoryRepository::RefreshRecentImage(const std::wstrin
 void HistoryRepository::CountCache::RememberListOrder(int offset, const std::vector<HistoryItem>& rows) {
     primeRows = 0; // A swap can change the position of the priming candidate.
     // Put the proven list prefix first without dropping candidates or retaining
-    // another ID vector. Both the set and each search here are bounded by 512.
+    // another ID vector. Each page has at most 512 rows, the set at most 2048.
     for (; orderedRows < offset + static_cast<int>(rows.size()); ++orderedRows) {
         const auto next = matchedIds.begin() + orderedRows;
         const auto found = std::find(next, matchedIds.end(), rows[orderedRows - offset].id);
@@ -599,7 +599,7 @@ HistoryQueryPage HistoryRepository::ListPage(
                               limit <= kSparsePageIdLimit;
     const bool windowed = packed && !kindFilter && sortMode == HistorySortMode::ListOrder &&
         textPreviewLength > 0 && offset >= 0 && limit > 0 && limit <= kSparsePageIdLimit;
-    const bool scanMatches = windowed && filteredPage && plainWord && result &&
+    const bool mediumSet = windowed && filteredPage && plainWord && result &&
         matchedIds.size() == static_cast<size_t>(page.totalCount);
     const bool pageIds = windowed && offset > 0 &&
         (!includeSearchPreview || (plainWord && page.totalCount > kPrefixCandidateLimit));
@@ -609,7 +609,7 @@ HistoryQueryPage HistoryRepository::ListPage(
     // Use the pinned count to walk from the nearer end, including short tails.
     int pageLimit = limit, pageOffset = offset;
     bool reverse = false;
-    if (scanMatches || pageIds) {
+    if (mediumSet || pageIds) {
         pageLimit = std::min(limit, page.totalCount - offset);
         const int fromEnd = page.totalCount - offset - pageLimit;
         reverse = fromEnd < offset;
@@ -617,17 +617,24 @@ HistoryQueryPage HistoryRepository::ListPage(
     }
     const auto* idOrder = reverse ? L"is_pinned ASC, order_rank ASC, updated_at ASC, id ASC" : order.c_str();
     if ((sparsePage || filteredPage || broadProjection) && textPreviewLength > 0 && limit > 0) {
-        auto* orderCache = sparsePage && plainWord && textPreviewLength == 512 && sortMode == HistorySortMode::ListOrder &&
+        auto* orderCache = (sparsePage || mediumSet) && plainWord && textPreviewLength == 512 && sortMode == HistorySortMode::ListOrder &&
             result && offset >= 0 && offset <= result->orderedRows ? result : nullptr;
         const int end = orderCache ? offset + std::min(limit, page.totalCount - offset) : 0;
         const bool reuseOrder = orderCache && end <= orderCache->orderedRows;
+        const bool scanMatches = mediumSet && !reuseOrder;
         const bool orderKeysAvailable = !reuseOrder && sortMode == HistorySortMode::ListOrder &&
                                         (broadProjection || matchedIds.size() > static_cast<size_t>(limit));
         std::optional<Database::Statement> ordered;
+        auto remaining = matchedIds.cbegin();
         if (scanMatches) {
-            // Walk only the order keys; the complete count already proved membership.
+            // Keep the earlier list prefix in display order. Only the remaining
+            // IDs participate in membership checks, including any overlap.
             auto& ids = result->matchedIds;
-            if (!std::is_sorted(ids.begin(), ids.end())) std::sort(ids.begin(), ids.end());
+            result->orderedRows = std::min(result->orderedRows, offset);
+            const auto first = ids.begin() + result->orderedRows;
+            if (!std::is_sorted(first, ids.end())) std::sort(first, ids.end());
+            remaining = first;
+            if (!reverse) pageOffset -= result->orderedRows;
             ordered.emplace(db_.Prepare(std::wstring(L"SELECT id,is_pinned,order_rank,updated_at FROM history_items ORDER BY ") + idOrder));
         } else if (!reuseOrder) {
             const std::wstring selectIds = orderKeysAvailable ? L"SELECT id,is_pinned,order_rank,updated_at FROM history_items "
@@ -693,7 +700,7 @@ HistoryQueryPage HistoryRepository::ListPage(
             if (db_.IsCancellationRequested()) throw std::runtime_error("History page read cancelled");
             const auto id = ordered ? ordered->ColumnInt64(0) : matchedIds[position++];
             if (scanMatches) {
-                if (!std::binary_search(matchedIds.begin(), matchedIds.end(), id)) continue;
+                if (!std::binary_search(remaining, matchedIds.cend(), id)) continue;
                 if (pageOffset > 0) {
                     --pageOffset;
                     continue;
@@ -817,7 +824,7 @@ HistoryQueryPage HistoryRepository::ListPage(
                 segment = now;
             }
         }
-        if (reverse) std::reverse(page.items.begin(), page.items.end());
+        if (reverse && !reuseOrder) std::reverse(page.items.begin(), page.items.end());
         if (orderCache && !reuseOrder) orderCache->RememberListOrder(offset, page.items);
         if (orderCache && !offset && !kindFilter && orderCache->orderedRows >= static_cast<int>(page.size())) {
             if (!orderCache->listIdentity) orderCache->listIdentity = std::make_shared<const HistoryListIdentity>();

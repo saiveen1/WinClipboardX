@@ -709,6 +709,55 @@ TEST_CASE("medium history and its narrowed word share only the existing sparse s
     }
 }
 
+TEST_CASE("medium ordered ranges extend across overlaps without dropping future matches") {
+    using namespace winclipboardx;
+    auto db = Database::OpenInMemory();
+    db->Execute("WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<1026) "
+        "INSERT INTO history_items(id,item_kind,text_content,search_terms,dedup_key,is_pinned,order_rank,created_at,updated_at) "
+        "SELECT x,'text','row '||x,CASE WHEN x%2=1 THEN 'bandage' ELSE 'other' END,'key',x%3=0,x%7,x,x%5 FROM n");
+    HistoryPageTimings timing;
+    HistoryRepository history(*db, &timing);
+    const auto check = [&](int offset, int limit, bool reused, int length = 512) {
+        CAPTURE(offset);
+        CAPTURE(limit);
+        auto expected = db->Prepare(L"SELECT id FROM history_items WHERE id%2=1 "
+            L"ORDER BY is_pinned DESC,order_rank DESC,updated_at DESC,id DESC LIMIT ? OFFSET ?");
+        expected.Bind(1, limit);
+        expected.Bind(2, offset);
+        const auto page = history.ListPage(offset, limit, L"band", {}, length);
+        REQUIRE(page.totalCount == 513);
+        CHECK(timing.sparse.reusedOrder == reused);
+        CHECK(timing.sparse.matchedIdScan != reused);
+        for (const auto& item : page) {
+            REQUIRE(expected.Step());
+            CHECK(item.id == expected.ColumnInt64(0));
+        }
+        CHECK_FALSE(expected.Step());
+    };
+    check(0, 100, false);
+    check(499, 50, false); // A gap, counted from the end.
+    check(0, 100, true);
+    check(70, 110, false); // An overlapping forward scan.
+    check(100, 80, true);
+    check(180, 200, false); // Extend via a reverse scan.
+    check(300, 80, true); // Already in display order, do not reverse again.
+    check(360, 200, false);
+    check(500, 50, true);
+    check(0, 512, true);
+    check(100, 30, false, 511);
+    check(0, 100, true);
+    check(100, 30, false);
+    const auto longer = history.ListPage(0, 50, L"bandage", {}, 512);
+    CHECK(longer.totalCount == 513);
+    CHECK(timing.countPath == HistoryPageTimings::CountPath::Narrow);
+    CHECK(timing.candidateCount == 513);
+    CHECK_FALSE(timing.sparse.reusedOrder);
+    auto writer = db->Clone();
+    writer->Execute("UPDATE history_items SET is_pinned=1,order_rank=999 WHERE id=1");
+    check(0, 50, false);
+    check(0, 50, true);
+}
+
 TEST_CASE("repeated history hints keep only one complete sparse prefix in the same snapshot") {
     using namespace winclipboardx;
     using Path = HistoryPageTimings::CountPath;

@@ -560,9 +560,10 @@ TEST_CASE("history projections preserve every field and stable order across sear
     checkPage(L"needle", 1, 4, 512, 5, {103, 102, 104, 101});
     CHECK(timing.sparse.reusedOrder);
     checkPage(L"broadtoken", 0, 5, 512, 513, {105, 103, 102, 104, 101});
-    checkPage(L"broadtoken", 2, 3, 512, 513, {102, 104, 101});
-    CHECK_FALSE(timing.sparse.reusedOrder);
     CHECK(timing.sparse.matchedIdScan);
+    checkPage(L"broadtoken", 2, 3, 512, 513, {102, 104, 101});
+    CHECK(timing.sparse.reusedOrder);
+    CHECK_FALSE(timing.sparse.matchedIdScan);
     checkPage(L"broadtoken", 510, 50, 512, 513, {1506, 1507, 1508});
     CHECK(timing.sparse.matchedIdScan);
     db.SetCancellationCheck([&] { return timing.sparse.matchedIdScan; });

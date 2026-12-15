@@ -300,6 +300,8 @@ void CheckDatabase(const std::filesystem::path& path) {
     HistoryRepository medium(*db, &mediumTimings);
     Require(checkHistorySearch(medium, L"con", freshLimit) == settledPrefixCount);
     const auto mediumVerifiedCreated = mediumTimings.sparse.verifiedCreatedRows;
+    const bool orderedMedium = mediumTimings.sparse.matchedIdScan &&
+        !mediumTimings.sparse.fullLarge.rows && !mediumTimings.sparse.cachedLarge.rows;
     if (version >= 6 && mediumTimings.sparse.filteredOrder) {
         Require(mediumTimings.sparse.matchedIdScan && settledPrefixCount <= 2048);
         const int offset = settledPrefixCount - 9;
@@ -356,6 +358,10 @@ void CheckDatabase(const std::filesystem::path& path) {
         if (paired) {
             Require(checkHistorySearch(medium, L"con", limit) == settledPrefixCount);
             Require(mediumTimings.countPath == HistoryPageTimings::CountPath::ExactCache);
+            if (orderedMedium) {
+                Require(mediumTimings.sparse.reusedOrder && !mediumTimings.sparse.matchedIdScan);
+                std::cerr << "[real/read-only] medium_order_hit=1\n";
+            }
             Require(checkHistorySearch(medium, L"connect", limit) == matchCount);
             Require(mediumTimings.countPath == HistoryPageTimings::CountPath::ExactCache);
             std::cerr << "[real/read-only] paired_count_hits=2\n";
