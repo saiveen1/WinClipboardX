@@ -48,6 +48,8 @@ Clearing the search shows all rows without discarding the matching IDs for the l
 
 **Browsing older history:** With no search or filters, History can select the page's IDs before decompressing list text. In four alternating Release pairs on the same machine, reading the last complete 50-row page took **8.06 ms** at the median, down from **242.58 ms**. The second page went from 0.97 to 1.12 ms. The comparison used 28 read-only connections per build, verified order and text prefixes against SQL, and measured repository work, not scrolling or painting.
 
+History now also reads the IDs from whichever end is closer. In a separate four-pair comparison against `b39815c`, the last complete page went from **7.72 to 0.44 ms** at the median. At the midpoint there was no gain (4.56 to 4.58 ms). The display order is the same in both directions.
+
 ## Build from source
 
 Use Windows x64, PowerShell 7, CMake 3.28 or later, Ninja, and a MinGW-w64 C++17 toolchain. Put the toolchain's `bin` directory on `PATH` so `g++.exe` resolves to your x64 compiler. Leave `W:` free: the build scripts map the checkout there temporarily. The first configure fetches dependencies unless already available.

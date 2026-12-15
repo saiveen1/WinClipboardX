@@ -244,6 +244,39 @@ TEST_CASE("list text projections bound copies while full records and substring s
     CHECK(favorites.GetById(L"1")->textContent == text);
 }
 
+TEST_CASE("packed browsing from either end preserves ties and a partial final page across snapshots") {
+    using namespace winclipboardx;
+    auto db = Database::OpenInMemory();
+    db->Execute("WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<37) "
+        "INSERT INTO history_items(id,item_kind,text_content,dedup_key,is_pinned,order_rank,created_at,updated_at) "
+        "SELECT x,'text','row '||x,'key',x%3=0,(x/3)%2,x,x%2 FROM n");
+    HistoryRepository history(*db);
+    const auto verify = [&](int offset, int limit) {
+        CAPTURE(offset);
+        CAPTURE(limit);
+        auto ref = db->Prepare(L"SELECT id FROM history_items ORDER BY is_pinned DESC,order_rank DESC,updated_at DESC,id DESC LIMIT ? OFFSET ?");
+        ref.Bind(1, limit);
+        ref.Bind(2, offset);
+        const auto page = history.ListPage(offset, limit, L"", {}, 512);
+        CHECK(page.totalCount == Scalar(*db, L"SELECT count(*) FROM history_items"));
+        for (const auto& item : page) {
+            REQUIRE(ref.Step());
+            CHECK(item.id == ref.ColumnInt64(0));
+            CHECK(item.textContent == L"row " + std::to_wstring(item.id));
+        }
+        CHECK_FALSE(ref.Step());
+    };
+    for (int offset : {0, 1, 14, 15, 16, 18, 27, 29, 30, 36, 37, 38}) verify(offset, 7);
+    for (int limit : {1, 2, 36, 37, 512, 513}) verify(33, limit);
+    auto writer = db->Clone();
+    writer->Execute("DELETE FROM history_items WHERE id=1; UPDATE history_items SET is_pinned=1 WHERE id=2");
+    verify(31, 7);
+    db->Execute("BEGIN; DELETE FROM history_items WHERE id<=8");
+    verify(28, 7);
+    db->Execute("ROLLBACK");
+    verify(28, 7);
+}
+
 TEST_CASE("cached sparse substring matches page without rescanning unrelated clipboard bodies") {
     auto db = winclipboardx::Database::OpenInMemory();
     InsertSearchFixture(*db);

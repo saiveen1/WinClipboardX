@@ -797,11 +797,19 @@ HistoryQueryPage HistoryRepository::ListPage(
     auto select = HistorySelectSql(packed, textPreviewLength, queryPlan.normalizedQuery);
     auto dataSql = sparsePage ? AppendMatchedRowIds(std::move(select), L"id", matchedIds)
                               : AppendHistoryFilters(packed, std::move(select), queryPlan, kindFilter, useCjkCandidates);
+    int pageLimit = limit, pageOffset = offset;
     if (packed && !includeSearchPreview && !kindFilter && sortMode == HistorySortMode::ListOrder &&
         textPreviewLength > 0 && offset > 0 && limit > 0 && limit <= kSparsePageIdLimit) {
         // The order index leaves ID ties to SQLite's sorter. Page the IDs first
         // so it never evaluates wc_prefix for the rows discarded by OFFSET.
-        dataSql += L"WHERE id IN (SELECT id FROM history_items ORDER BY " + order +
+        // Both scans share the pinned count. Walk from the nearer end and
+        // keep the outer order unchanged, even on a short final page.
+        pageLimit = std::min(limit, page.totalCount - offset);
+        const int fromEnd = page.totalCount - offset - pageLimit;
+        const bool reverse = fromEnd < offset;
+        if (reverse) pageOffset = fromEnd;
+        const auto* idOrder = reverse ? L"is_pinned ASC, order_rank ASC, updated_at ASC, id ASC" : order.c_str();
+        dataSql += std::wstring(L"WHERE id IN (SELECT id FROM history_items ORDER BY ") + idOrder +
                    L" LIMIT ? OFFSET ?) ORDER BY " + order;
     } else {
         dataSql += L"ORDER BY " + order + L" LIMIT ? OFFSET ?";
@@ -810,8 +818,8 @@ HistoryQueryPage HistoryRepository::ListPage(
     int dataBindIndex = 1;
     if (includeSearchPreview) dataStatement.Bind(dataBindIndex++, queryPlan.normalizedQuery);
     if (!sparsePage) BindHistoryFilters(packed, dataStatement, dataBindIndex, queryPlan, kindFilter, useCjkCandidates);
-    dataStatement.Bind(dataBindIndex++, limit);
-    dataStatement.Bind(dataBindIndex, offset);
+    dataStatement.Bind(dataBindIndex++, pageLimit);
+    dataStatement.Bind(dataBindIndex, pageOffset);
 
     while (dataStatement.Step()) {
         page.items.push_back(ReadHistoryItem(dataStatement));
