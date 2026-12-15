@@ -739,7 +739,7 @@ TEST_CASE("medium ordered ranges extend across overlaps without dropping future 
     check(0, 100, true);
     check(70, 110, false); // An overlapping forward scan.
     check(100, 80, true);
-    check(180, 200, false); // Extend via a reverse scan.
+    check(180, 200, false); // Resume from the prefix even when crossing the halfway point.
     check(300, 80, true); // Already in display order, do not reverse again.
     check(360, 200, false);
     check(500, 50, true);
@@ -756,6 +756,49 @@ TEST_CASE("medium ordered ranges extend across overlaps without dropping future 
     writer->Execute("UPDATE history_items SET is_pinned=1,order_rank=999 WHERE id=1");
     check(0, 50, false);
     check(0, 50, true);
+}
+
+TEST_CASE("medium history resumes at exact sort boundaries and retries cancelled reads") {
+    using namespace winclipboardx;
+    auto db = Database::OpenInMemory();
+    db->Execute("WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<1024) "
+        "INSERT INTO history_items(id,item_kind,text_content,search_terms,dedup_key,is_pinned,order_rank,created_at,updated_at) "
+        "SELECT x,'text','pathway','pathway','key',4294967297,9223372036854775807,x,0 FROM n");
+    HistoryPageTimings timing;
+    HistoryRepository history(*db, &timing);
+    const auto check = [&](int offset, int limit) {
+        const auto page = history.ListPage(offset, limit, L"path", {}, 512);
+        REQUIRE(page.totalCount == 1024);
+        REQUIRE(page.size() == static_cast<size_t>(std::min(limit, 1024 - offset)));
+        for (size_t i = 0; i < page.size(); ++i) CHECK(page[i].id == 1024 - offset - static_cast<int>(i));
+    };
+    SUBCASE("tie across a page boundary and a gap") {
+        check(0, 100);
+        check(180, 40);
+        CHECK(timing.sparse.matchedIdScan);
+        int steps = 0;
+        db->SetCancellationCheck([&] { return timing.sparse.matchedIdScan && ++steps == 5; });
+        CHECK_THROWS_AS(history.ListPage(100, 100, L"path", {}, 512), std::runtime_error);
+        db->SetCancellationCheck({});
+        check(100, 100);
+        CHECK(timing.sparse.matchedIdScan);
+        check(95, 105);
+        CHECK(timing.sparse.reusedOrder);
+        check(199, 180);
+        check(375, 4);
+        CHECK(timing.sparse.reusedOrder);
+    }
+    SUBCASE("non-integral boundaries must not skip their peers") {
+        for (const auto sql : {"UPDATE history_items SET order_rank=4.75",
+                               "UPDATE history_items SET order_rank=4, updated_at='legacy'",
+                               "UPDATE history_items SET updated_at=0, is_pinned=0.5"}) {
+            db->Execute(sql);
+            check(0, 80);
+            check(80, 80);
+            check(151, 9);
+            CHECK(timing.sparse.reusedOrder);
+        }
+    }
 }
 
 TEST_CASE("repeated history hints keep only one complete sparse prefix in the same snapshot") {

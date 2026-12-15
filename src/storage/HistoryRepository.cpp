@@ -616,7 +616,8 @@ HistoryQueryPage HistoryRepository::ListPage(
     if (mediumSet || pageIds || timeline) {
         pageLimit = std::min(limit, page.totalCount - offset);
         const int fromEnd = page.totalCount - offset - pageLimit;
-        reverse = fromEnd < offset;
+        const int known = mediumSet ? std::min(offset, result->orderedRows) : 0;
+        reverse = fromEnd < offset - known || (fromEnd == 0 && offset > 0);
         if (reverse) pageOffset = fromEnd;
     }
     const auto* idOrder = reverse ? L"is_pinned ASC, order_rank ASC, updated_at ASC, id ASC" : order.c_str();
@@ -638,8 +639,24 @@ HistoryQueryPage HistoryRepository::ListPage(
             const auto first = ids.begin() + result->orderedRows;
             if (!std::is_sorted(first, ids.end())) std::sort(first, ids.end());
             remaining = first;
-            if (!reverse) pageOffset -= result->orderedRows;
-            ordered.emplace(db_.Prepare(std::wstring(L"SELECT id,is_pinned,order_rank,updated_at FROM history_items ORDER BY ") + idOrder));
+            const std::wstring select = L"SELECT id,is_pinned,order_rank,updated_at FROM history_items ";
+            if (!reverse && result->orderedRows > 0) {
+                pageOffset -= result->orderedRows;
+                // Bind the previous match's sort key directly so SQLite can seek
+                // the index. Never truncate legacy REAL or text keys to integers.
+                auto key = db_.Prepare(select + L"WHERE id=? AND typeof(is_pinned)='integer' "
+                    L"AND typeof(order_rank)='integer' AND typeof(updated_at)='integer'");
+                key.Bind(1, ids[result->orderedRows - 1]);
+                if (key.Step()) {
+                    ordered.emplace(db_.Prepare(select + L"WHERE (is_pinned,order_rank,updated_at,id) < (?1,?2,?3,?4) "
+                        L"ORDER BY " + idOrder));
+                    ordered->Bind(1, key.ColumnInt64(1));
+                    ordered->Bind(2, key.ColumnInt64(2));
+                    ordered->Bind(3, key.ColumnInt64(3));
+                    ordered->Bind(4, key.ColumnInt64(0));
+                }
+            }
+            if (!ordered) ordered.emplace(db_.Prepare(select + L"ORDER BY " + idOrder));
         } else if (!reuseOrder) {
             const std::wstring selectIds = orderKeysAvailable ? L"SELECT id,is_pinned,order_rank,updated_at FROM history_items "
                                                               : L"SELECT id FROM history_items ";

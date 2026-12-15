@@ -354,8 +354,14 @@ void CheckDatabase(const std::filesystem::path& path) {
     // the same independent 16-column reference. Not every store has a divergent hit.
     std::optional<HistoryQueryPage> repeatedSuffix;
     if (version >= 6 && settledPrefixCount <= 2048 && matchCount > 0 && matchCount <= kLastPageCheckLimit) {
-        if (settledPrefixCount > freshLimit)
-            Require(medium.ListPage(freshLimit, freshLimit, L"con", {}, 512).totalCount == settledPrefixCount);
+        if (settledPrefixCount > freshLimit) {
+            const auto next = medium.ListPage(freshLimit, freshLimit, L"con", {}, 512);
+            Require(next.totalCount == settledPrefixCount &&
+                    next.size() == static_cast<size_t>(std::min(freshLimit, settledPrefixCount - freshLimit)));
+            Require(expected[2].firstIds.size() >= freshLimit + next.size());
+            for (size_t i = 0; i < next.size(); ++i) Require(next[i].id == expected[2].firstIds[freshLimit + i]);
+            std::cerr << "[real/read-only] adjacent_prefix_rows=" << next.size() << '\n';
+        }
         const auto firstSuffix = medium.ListPage(0, freshLimit, L"connect", {}, 512);
         Require(firstSuffix.totalCount == matchCount);
         const bool paired = mediumTimings.countPath == HistoryPageTimings::CountPath::Narrow &&

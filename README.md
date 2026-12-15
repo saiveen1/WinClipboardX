@@ -52,6 +52,8 @@ History now also reads the IDs from whichever end is closer. In a separate four-
 
 **Paging through broad searches:** When an ASCII word matches more than 2,048 rows, later pages can skip building excerpts for discarded rows. With counts already available, median time to read the last complete 50-row page fell from **446.45 to 18.16 ms** for `c` and **372.26 to 7.01 ms** for `co` in four alternating pairs against `66bdf68`. The second page for `c` was slightly slower (19.26 to 19.83 ms). These measurements exclude the initial search.
 
+For ASCII words with 513–2,048 matches, History can resume from the last known row when loading the next page. In four alternating pairs against `4990533`, reading all 1,454 matches for `con` in 30 pages took **205.80 ms** at the median, down from **331.96 ms**. Each build used 28 read-only connections. The times sum the page reads after counting, excluding display work. On a separate return to three previously loaded pages, P95 rose from 88.32 to 94.88 ms.
+
 ## Build from source
 
 Use Windows x64, PowerShell 7, CMake 3.28 or later, Ninja, and a MinGW-w64 C++17 toolchain. Put the toolchain's `bin` directory on `PATH` so `g++.exe` resolves to your x64 compiler. Leave `W:` free: the build scripts map the checkout there temporarily. The first configure fetches dependencies unless already available.
