@@ -194,7 +194,7 @@ std::wstring Prefix(Frame frame, size_t bytes, int chars, const DatabaseCancella
 #undef Z
 
 wchar_t Fold(wchar_t c) { return c >= L'A' && c <= L'Z' ? static_cast<wchar_t>(c + 32) : c; }
-bool Contains(std::wstring_view body, std::wstring_view literal) {
+bool Contains(std::wstring_view body, std::wstring_view literal, bool* stopped = nullptr) {
     Require(!literal.empty() && literal.size() <= 64, "Invalid body search literal length");
     std::array<wchar_t, 64> word{};
     const auto n = literal.size();
@@ -230,11 +230,15 @@ bool Contains(std::wstring_view body, std::wstring_view literal) {
         if (matches(body.data())) return true;
         body.remove_prefix(1);
     }
+    // On a miss the remaining starts either begin at NUL or are too short.
+    // Inspect just this suffix so the next chunk cannot match past a NUL.
+    if (stopped) *stopped = body.find(L'\0') != body.npos;
 #else
     std::array<size_t, 128> shift;
     shift.fill(n);
     for (size_t i = 0; i + 1 < n; ++i) shift[word[i]] = n - 1 - i;
     const size_t length = std::min(body.size(), body.find(L'\0'));
+    if (stopped) *stopped = length != body.size();
     for (size_t end = n; end <= length;) {
         size_t k = n;
         while (k && Fold(body[end - n + k - 1]) == word[k - 1]) --k;
@@ -262,11 +266,10 @@ bool ContainsLargeFrame(Frame frame, size_t bytes, std::wstring_view word, const
         ValidateChunk(part, high);
         if (matched || stopped || part.empty()) return true;
         const std::wstring_view block(scratch - carry, carry + part.size());
-        matched = Contains(block, word);
-        if (!matched) {
-            stopped = part.find(L'\0') != part.npos;
+        matched = Contains(block, word, &stopped);
+        if (!matched && !stopped) {
             carry = std::min(overlap, block.size());
-            if (!stopped && carry)
+            if (carry)
                 std::memmove(scratch - carry, block.data() + block.size() - carry, carry * sizeof(wchar_t));
         }
         return true;

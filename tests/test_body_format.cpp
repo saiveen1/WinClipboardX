@@ -138,6 +138,17 @@ TEST_CASE("body format: large packed predicates span output chunks and still val
     compare(body, L"needle", 1);
     compare(body, L"z", 1);
     compare(body, L"absent", 0);
+    // A NUL in the final incomplete start group must stop all later chunks,
+    // including when the zero is outside the last complete SIMD comparison.
+    for (size_t back : {1, 2, 7, 8, 9, 62, 63, 64, 65, 71, 72, 73}) {
+        CAPTURE(back);
+        auto terminated = body;
+        terminated[4 * chunk - back] = L'\0';
+        terminated.replace(6 * chunk, 64, L"a" + std::wstring(62, L'y') + L"b");
+        compare(terminated, L"needle", 0);
+        compare(terminated, L"z", 0);
+        compare(terminated, L"a" + std::wstring(62, L'Y') + L"b", 0);
+    }
     body[chunk - 63] = L'\x11'; // Digit lookalike at the beginning of the carry.
     compare(body, longest, 0);
     body[5 * chunk] = L'\0';
