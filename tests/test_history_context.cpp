@@ -9,6 +9,7 @@
 #include "LegacySchemaFixture.h"
 #include "ui/MainWindow.h"
 
+#include <algorithm>
 #include <filesystem>
 #include <chrono>
 
@@ -89,6 +90,36 @@ TEST_CASE("history context timeline normalizes legacy seconds with stable ties a
         CHECK(history.FindIndex(image, L"match", ItemKind::Image, mode) == 0);
         CHECK_FALSE(history.FindIndex(seconds, L"match", ItemKind::Image, mode));
         CHECK_FALSE(history.FindIndex(seconds, L"absent", std::nullopt, mode));
+    }
+}
+
+TEST_CASE("history context timeline ranks and tail pages agree across normalized timestamp ties") {
+    auto db = Database::OpenInMemory();
+    db->Execute("WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<73) "
+        "INSERT INTO history_items(id,item_kind,text_content,dedup_key,is_pinned,order_rank,created_at,updated_at) "
+        "SELECT x,'text','row '||x,'key',x%2,1000-x,"
+        "(1794000000+x%7)*CASE WHEN x%2=0 THEN 1 ELSE 1000 END,"
+        "(1794000000+x%3)*CASE WHEN x%5=0 THEN 1 ELSE 1000 END FROM n");
+    HistoryRepository history(*db);
+    for (auto mode : {HistorySortMode::FirstCaptured, HistorySortMode::LastActivity}) {
+        std::vector<int> expected;
+        for (int id = 1; id <= 73; ++id) expected.push_back(id);
+        const int groups = mode == HistorySortMode::FirstCaptured ? 7 : 3;
+        std::sort(expected.begin(), expected.end(), [&](int a, int b) {
+            return a % groups != b % groups ? a % groups > b % groups : a > b;
+        });
+        for (int start : {0, 1, 31, 32, 33, 55, 68, 72, 73}) {
+            CAPTURE(start);
+            const auto page = history.ListPage(start, 9, L"", {}, 512, mode);
+            REQUIRE(page.totalCount == 73);
+            REQUIRE(page.size() == static_cast<size_t>(std::min(9, 73 - start)));
+            for (size_t i = 0; i < page.size(); ++i) {
+                const int index = start + static_cast<int>(i);
+                CHECK(page[i].id == expected[index]);
+                CHECK(page[i].textContent == L"row " + std::to_wstring(expected[index]));
+                CHECK(history.FindIndex(expected[index], L"", {}, mode) == index);
+            }
+        }
     }
 }
 

@@ -599,8 +599,10 @@ HistoryQueryPage HistoryRepository::ListPage(
     // Keep medium ID sets out of the SQL text; project only the rows that survive LIMIT.
     const bool filteredPage = matchedIds.size() > kSparsePageIdLimit && sortMode == HistorySortMode::ListOrder &&
                               limit <= kSparsePageIdLimit;
-    const bool windowed = packed && !kindFilter && sortMode == HistorySortMode::ListOrder &&
-        textPreviewLength > 0 && offset >= 0 && limit > 0 && limit <= kSparsePageIdLimit;
+    const bool boundedPage = packed && !kindFilter && textPreviewLength > 0 &&
+        offset >= 0 && limit > 0 && limit <= kSparsePageIdLimit;
+    const bool windowed = boundedPage && sortMode == HistorySortMode::ListOrder;
+    const bool timeline = boundedPage && !windowed && !includeSearchPreview;
     const bool mediumSet = windowed && filteredPage && plainWord && result &&
         matchedIds.size() == static_cast<size_t>(page.totalCount);
     const bool pageIds = windowed && offset > 0 &&
@@ -611,7 +613,7 @@ HistoryQueryPage HistoryRepository::ListPage(
     // Use the pinned count to walk from the nearer end, including short tails.
     int pageLimit = limit, pageOffset = offset;
     bool reverse = false;
-    if (mediumSet || pageIds) {
+    if (mediumSet || pageIds || timeline) {
         pageLimit = std::min(limit, page.totalCount - offset);
         const int fromEnd = page.totalCount - offset - pageLimit;
         reverse = fromEnd < offset;
@@ -847,7 +849,11 @@ HistoryQueryPage HistoryRepository::ListPage(
     } else {
         dataSql = sparsePage ? AppendMatchedRowIds(std::move(dataSql), L"id", matchedIds)
                              : AppendHistoryFilters(packed, std::move(dataSql), queryPlan, kindFilter, useCjkCandidates);
-        dataSql += L"ORDER BY " + order + L" LIMIT ? OFFSET ?";
+        // The time indexes already include the ID tie-break. Read a tail page
+        // backwards directly, then restore display order after projection.
+        if (timeline && reverse) dataSql += L"ORDER BY " + TimelineTimeSql(sortMode) + L" ASC, id ASC";
+        else dataSql += L"ORDER BY " + order;
+        dataSql += L" LIMIT ? OFFSET ?";
     }
     auto dataStatement = db_.Prepare(dataSql);
     int dataBindIndex = 1;
@@ -860,6 +866,7 @@ HistoryQueryPage HistoryRepository::ListPage(
         page.items.push_back(ReadHistoryItem(dataStatement));
         remember(page.items.back());
     }
+    if (timeline && reverse) std::reverse(page.items.begin(), page.items.end());
 
     return page;
 }
@@ -920,6 +927,16 @@ std::optional<int> HistoryRepository::FindIndex(
         BindHistoryFilters(packed, target, bind, plan, kindFilter, candidates);
         target.Bind(bind, id);
         if (!target.Step()) return std::nullopt;
+        if (!kindFilter && plan.normalizedQuery.empty()) {
+            // Give the timeline expression index two disjoint ranges instead
+            // of scanning the whole index for a (normalized time, ID) tuple.
+            auto rank = db_.Prepare(L"SELECT (SELECT count(*) FROM history_items WHERE " + time +
+                L" > ?1) + (SELECT count(*) FROM history_items WHERE " + time + L" = ?1 AND id > ?2)");
+            rank.Bind(1, target.ColumnInt64(0));
+            rank.Bind(2, id);
+            if (!rank.Step()) return std::nullopt;
+            return rank.ColumnInt(0);
+        }
         auto count = db_.Prepare(AppendHistoryFilters(packed, BaseHistoryCountSql(), plan, kindFilter, candidates) +
             conjunction + L"(" + time + L", id) > (?, ?)");
         bind = 1;
