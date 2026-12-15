@@ -465,6 +465,49 @@ TEST_CASE("index and query terms retain token order across aliases punctuation a
     CHECK(SearchNormalizer::BuildIndexTerms(std::wstring(L"hello\0world", 11)) == L"hello world");
 }
 
+TEST_CASE("index terms keep complete words through reallocation and repeated fields") {
+    using winclipboardx::SearchNormalizer;
+    std::wstring first, reverse, expected;
+    for (int i = 0; i < 4096; ++i) {
+        const auto word = L"word" + std::to_wstring(i);
+        first += word + (i % 2 ? L"\t" : L"\u3000");
+        reverse += L"WORD" + std::to_wstring(4095 - i) + L" ";
+        if (i) expected += L" ";
+        expected += word;
+    }
+    const auto original = first;
+    CHECK(bool(SearchNormalizer::BuildIndexTerms(first) == expected));
+    CHECK(bool(SearchNormalizer::BuildCombinedIndexTerms(first, reverse, first) == expected));
+    CHECK(bool(SearchNormalizer::BuildCombinedIndexTerms(first, reverse, L"word WORD1 tail") ==
+               expected + L" word tail"));
+    CHECK(bool(first == original));
+}
+
+TEST_CASE("index terms keep CJK and punctuation aliases intact across normalization boundaries") {
+    using winclipboardx::SearchNormalizer;
+    for (size_t offset = 4080; offset <= 4100; ++offset) {
+        CAPTURE(offset);
+        const auto prefix = std::wstring(offset, L' ');
+        const auto path = prefix + L"Ｆｏｏ－BAR/baz...++\r\nC.#";
+        const auto cjk = prefix + L"中国人民\u3000人民银行";
+        const auto aliases = L"foo bar baz foobarbaz foobarbazpp c csharp";
+        CHECK(SearchNormalizer::BuildIndexTerms(path) == aliases);
+        CHECK(SearchNormalizer::BuildIndexTerms(cjk) == L"中 国 人 民 中国 国人 人民 银 行 民银 银行");
+        CHECK(SearchNormalizer::BuildCombinedIndexTerms(path, cjk, L"C++ foo-BAZ") ==
+              std::wstring(aliases) + L" 中 国 人 民 中国 国人 人民 银 行 民银 银行 cpp foobaz");
+        const auto plan = SearchNormalizer::BuildQueryPlan(path);
+        CHECK(plan.normalizedQuery == L"foo-bar/baz...++ c.#");
+        CHECK(plan.ftsQuery == L"foobarbazpp* csharp*");
+    }
+    const std::wstring longWord(32769, L'a');
+    const auto compound = L"b-" + longWord + L"#";
+    const auto joined = L"b" + longWord;
+    CHECK(bool(SearchNormalizer::BuildIndexTerms(compound) ==
+               L"b " + longWord + L" " + joined + L" " + joined + L"sharp"));
+    const auto mixed = longWord + wchar_t{} + L"A\r\nB\t" + longWord;
+    CHECK(bool(SearchNormalizer::BuildIndexTerms(mixed) == longWord + L" a b"));
+}
+
 TEST_CASE("a near-capacity trim does not step over all retained history rows") {
     auto db = winclipboardx::Database::OpenInMemory();
     db->Execute("WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<10000) "

@@ -54,6 +54,8 @@ History now also reads the IDs from whichever end is closer. In a separate four-
 
 For ASCII words with 513–2,048 matches, History can resume from the last known row when loading the next page. In four alternating pairs against `4990533`, reading all 1,454 matches for `con` in 30 pages took **205.80 ms** at the median, down from **331.96 ms**. Each build used 28 read-only connections. The times sum the page reads after counting, excluding display work. On a separate return to three previously loaded pages, P95 rose from 88.32 to 94.88 ms.
 
+When **generating search terms**, History and Favorites keep the same terms in first-seen order. No index rebuild is needed. In 28 paired Release runs against `574592b`, generating terms for a batch of 565 inputs took **267.86 ms** at the median, down from **856.21 ms**. The two largest texts accounted for most of the time. The comparison used complete inputs from a read-only history, including separate and repeated favorite fields. All 15,820 output pairs matched exactly. These timings exclude database reads, writes and clipboard access.
+
 ## Build from source
 
 Use Windows x64, PowerShell 7, CMake 3.28 or later, Ninja, and a MinGW-w64 C++17 toolchain. Put the toolchain's `bin` directory on `PATH` so `g++.exe` resolves to your x64 compiler. Leave `W:` free: the build scripts map the checkout there temporarily. The first configure fetches dependencies unless already available.
