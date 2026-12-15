@@ -127,6 +127,44 @@ TEST_CASE("history context return uses only the exact list, order and snapshot")
     CHECK_FALSE(history.FindIndex(4, L"nested"));
 }
 
+TEST_CASE("history context keeps direct search positions across unordered ID batches without a hint") {
+    auto db = Database::OpenInMemory();
+    db->Execute("WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<4096) "
+        "INSERT INTO history_items(id,item_kind,text_content,search_terms,dedup_key,is_pinned,order_rank,created_at,updated_at) "
+        "SELECT x,'text','value',CASE WHEN x%2=0 THEN 'anchor' ELSE 'outside' END,'key',x%5=0,x%7,x,x%3 FROM n");
+    HistoryPageTimings t;
+    HistoryRepository history(*db, &t);
+    const auto orderedId = [&](int index) {
+        auto sql = db->Prepare(L"SELECT id FROM history_items WHERE id%2=0 ORDER BY is_pinned DESC,order_rank DESC,updated_at DESC,id DESC LIMIT 1 OFFSET ?");
+        sql.Bind(1, index);
+        REQUIRE(sql.Step());
+        return sql.ColumnInt64(0);
+    };
+    REQUIRE(history.ListPage(0, 50, L"anchor", {}, 512).totalCount == 2048);
+    for (auto mode : {HistorySortMode::FirstCaptured, HistorySortMode::LastActivity}) {
+        const auto all = history.ListPage(0, 50, L"", {}, 512, mode);
+        REQUIRE(all.totalCount == 4096);
+        REQUIRE(all.size() == 50);
+        CHECK(history.ListPage(50, 50, L"", {}, 512, mode).totalCount == 4096);
+        CHECK(t.countPath == HistoryPageTimings::CountPath::ExactCache);
+        for (int index : {0, 49, 50, 511, 512, 513, 1024, 1536, 2047}) {
+            CAPTURE(index);
+            CHECK(history.FindIndex(orderedId(index), L"Anchor") == index);
+        }
+        CHECK_FALSE(history.FindIndex(1, L"anchor"));
+        const auto back = history.ListPage(2045, 50, L"anchor", {}, 512);
+        REQUIRE(back.size() == 3);
+        CHECK(t.countPath == HistoryPageTimings::CountPath::ExactCache);
+        for (int i = 0; i < 3; ++i) CHECK(back[i].id == orderedId(2045 + i));
+    }
+    REQUIRE(history.ListPage(0, 50, L"", {}, 512, HistorySortMode::FirstCaptured).size() == 50);
+    auto writer = db->Clone();
+    writer->Execute("UPDATE history_items SET is_pinned=1,order_rank=999 WHERE id=2");
+    CHECK(history.FindIndex(2, L"anchor") == 0);
+    CHECK(history.ListPage(0, 50, L"anchor", {}, 512).totalCount == 2048);
+    CHECK(t.countPath == HistoryPageTimings::CountPath::Full);
+}
+
 TEST_CASE("history context upgrade creates time indices without changing clipboard records") {
     auto db = Database::OpenInMemory({DatabaseOpenMode::ReadWriteCreate, false});
     winclipboardx::test::CreateLegacyV5Fixture(*db);

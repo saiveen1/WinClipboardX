@@ -409,14 +409,16 @@ HistoryQueryPage HistoryRepository::ListPage(
         ? &*countCache_ : nullptr;
     CountCache* result = current && current->query == needle ? current : nullptr;
     if (!result && saved && saved->query == needle) result = saved;
-    // Clearing a typed suffix needs only a total, never the suffix IDs. Keep
-    // both complete sets for retyping, with the total tied to the same token.
-    const bool clearSuffix = needle.empty() && saved && current && saved->query.size() == 4 &&
-        current->query.size() <= 64 && IsAsciiWordExtension(saved->query, current->query);
+    // A timeline temporarily clears even a pasted word with no typing hint.
+    // Only reuse the unfiltered total here, never the search IDs for timeline rows.
+    const bool keepSearch = needle.empty() && current && !kindFilter && current->query.size() <= 64 &&
+        ((saved && saved->query.size() == 4 && IsAsciiWordExtension(saved->query, current->query)) ||
+         (packed && sortMode != HistorySortMode::ListOrder && IsAsciiSearchWord(current->query) &&
+          current->matchedIds.size() == static_cast<size_t>(current->totalCount)));
     HistoryQueryPage page;
     bool useCjkCandidates = false;
     std::vector<long long> collectedIds;
-    if (clearSuffix && current->unfilteredTotal) {
+    if (keepSearch && current->unfilteredTotal) {
         if (timings_) timings_->countPath = HistoryPageTimings::CountPath::ExactCache;
         page.totalCount = *current->unfilteredTotal;
     } else if (result) {
@@ -485,7 +487,7 @@ HistoryQueryPage HistoryRepository::ListPage(
             }
         }
         if (timings_) timings_->asciiBodyPrefilter = asciiBodyPrefilter;
-        if (clearSuffix) {
+        if (keepSearch) {
             countCache_->unfilteredTotal = page.totalCount;
         } else if (canCache) {
             // After a medium prefix settles, a pasted or queued suffix can skip
@@ -882,7 +884,21 @@ std::optional<int> HistoryRepository::FindIndex(
             if (found == ids.end()) return std::nullopt;
             const auto index = static_cast<int>(found - ids.begin());
             if (index < count.orderedRows) return index;
-            if (ids.size() > kSparsePageIdLimit) break;
+            if (ids.size() > kSparsePageIdLimit) {
+                // Count only the as-yet unordered candidates ahead of the target.
+                int position = count.orderedRows;
+                for (size_t first = count.orderedRows; first < ids.size(); first += kSparsePageIdLimit) {
+                    const auto end = std::min(ids.size(), first + kSparsePageIdLimit);
+                    const std::vector<long long> part(ids.begin() + first, ids.begin() + end);
+                    auto ahead = db_.Prepare(AppendMatchedRowIds(BaseHistoryCountSql(), L"id", part) +
+                        L"AND (is_pinned,order_rank,updated_at,id) > "
+                        L"(SELECT is_pinned,order_rank,updated_at,id FROM history_items WHERE id=?1)");
+                    ahead.Bind(1, id);
+                    if (!ahead.Step()) return std::nullopt;
+                    position += ahead.ColumnInt(0);
+                }
+                return position;
+            }
             auto ordered = db_.Prepare(AppendMatchedRowIds(L"SELECT id FROM history_items ", L"id", ids) +
                 L"ORDER BY is_pinned DESC, order_rank DESC, updated_at DESC, id DESC");
             int position = 0;

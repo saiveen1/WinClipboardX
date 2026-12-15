@@ -322,6 +322,13 @@ void CheckDatabase(const std::filesystem::path& path) {
             historyProjection.Reset();
         }
         std::cerr << "[real/read-only] medium_membership_tail=" << tail.size() << '\n';
+        const auto context = medium.ListPage(0, limit, L"", {}, 512, HistorySortMode::FirstCaptured);
+        checkPage(context, count, 0);
+        for (int index : {0, settledPrefixCount / 2, settledPrefixCount - 1})
+            Require(medium.FindIndex(expected[2].firstIds[index], L"con") == index);
+        Require(checkHistorySearch(medium, L"con", limit) == settledPrefixCount);
+        Require(mediumTimings.countPath == HistoryPageTimings::CountPath::ExactCache);
+        std::cerr << "[real/read-only] medium_context_positions=3\n";
     }
     HistoryPageTimings narrowTimings;
     HistoryRepository narrowed(*db, &narrowTimings);
