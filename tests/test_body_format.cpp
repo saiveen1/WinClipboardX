@@ -223,6 +223,25 @@ TEST_CASE("body format: large SQL predicates observe the active job across moves
     CHECK(checks == previous);
 }
 
+TEST_CASE("body format: an obsolete large prefix stops during tail validation and retries cleanly") {
+    auto db = Database::OpenInMemory();
+    db->Execute("CREATE TABLE packed AS SELECT wc_pack('abc'||hex(zeroblob(600000))) AS frame");
+    const auto read = [&](int length) {
+        auto sql = db->Prepare(L"SELECT wc_prefix(frame,?1) FROM packed");
+        sql.Bind(1, length);
+        if (!sql.Step()) throw std::runtime_error("Missing prefix result");
+        return sql.ColumnText(0);
+    };
+    for (int length : {0, 3, 512, 4096}) {
+        int checks = 0;
+        db->SetCancellationCheck([&] { return ++checks == 4; });
+        CHECK_THROWS_WITH(read(length), "Failed to step SQLite statement: Body prefix cancelled");
+        db->SetCancellationCheck({});
+        CHECK(checks == 4);
+        CHECK(bool(read(length) == (L"abc" + std::wstring(4096, L'0')).substr(0, length)));
+    }
+}
+
 TEST_CASE("body format: large projections preserve deep hits and validate beyond early ones") {
     constexpr size_t boundary = 65536, threshold = 1024 * 1024;
     auto db = Database::OpenInMemory();

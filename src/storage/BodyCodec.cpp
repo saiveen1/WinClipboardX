@@ -171,11 +171,12 @@ template<class Visit> bool DecodeChunks(Frame frame, size_t expected, wchar_t* s
     Require(!frame.refill || (*frame.refill)().empty(), "Trailing body frame data");
     return true;
 }
-std::wstring Prefix(Frame frame, int chars) {
+std::wstring Prefix(Frame frame, size_t bytes, int chars, const DatabaseCancellation* cancellation) {
     std::array<wchar_t, 16 * 1024> scratch;
     std::wstring out;
     wchar_t high = 0;
-    DecodeChunks(frame, RawSize(frame), scratch.data(), sizeof(scratch), [&](std::wstring_view chunk) {
+    DecodeChunks(frame, bytes, scratch.data(), sizeof(scratch), [&](std::wstring_view chunk) {
+        if (cancellation && cancellation->Requested()) throw std::runtime_error("Body prefix cancelled");
         // Once the prefix is complete, validate the tail without extracting scalars.
         if (!chars) {
             ValidateChunk(chunk, high);
@@ -510,7 +511,11 @@ template<Op op> void Evaluate(sqlite3_context* ctx, int, sqlite3_value** argv) n
             Require(api.value_type(argv[1]) == 1, "Body preview length must be INTEGER");
             const auto chars = api.value_int64(argv[1]);
             Require(chars >= 0 && chars <= kMaxPrefix, "Body preview length out of range");
-            ReturnText(ctx, Prefix(Blob(argv[0]), static_cast<int>(chars)));
+            const auto frame = Blob(argv[0]);
+            const auto bytes = RawSize(frame);
+            std::shared_ptr<const DatabaseCancellation> check;
+            if (bytes > kDirectProjectionBytes) check = static_cast<const CancellationSlot*>(api.user_data(ctx))->lock();
+            ReturnText(ctx, Prefix(frame, bytes, static_cast<int>(chars), check.get()));
         }
     } catch (const std::bad_alloc&) { api.result_error_nomem(ctx); }
       catch (const InvalidText& e) { if constexpr (op != Op::PackLegacy) api.result_error(ctx, e.what(), -1); }
@@ -582,8 +587,7 @@ void RegisterBodyFunctions(sqlite3* db, HMODULE sqliteModule, CancellationSlot c
         {"wc_pack_legacy", 1, innocuous, Evaluate<Op::PackLegacy>}, // retains anomalous TEXT verbatim in packing triggers
         {"wc_utf16_bytes", 1, innocuous, Evaluate<Op::Utf16Bytes>},
         {"wc_unpack", 1, directOnly, Evaluate<Op::Unpack>},
-        {"wc_match_window", 2, directOnly, Evaluate<Op::MatchWindow>},
-        {"wc_prefix", 2, directOnly, Evaluate<Op::Prefix>}
+        {"wc_match_window", 2, directOnly, Evaluate<Op::MatchWindow>}
     };
     for (const auto& fn : functions) {
         Require(api.create_function_v2(db, fn.name, fn.argc, deterministic | fn.access, nullptr, fn.callback,
@@ -591,8 +595,12 @@ void RegisterBodyFunctions(sqlite3* db, HMODULE sqliteModule, CancellationSlot c
     }
     // A deferred inspection close can leave statements alive after their owner.
     // SQLite owns only a weak reference, including on registration failure.
-    Require(api.create_function_v2(db, "wc_contains", 2, deterministic | directOnly,
-        new CancellationSlot(std::move(cancellation)), Evaluate<Op::Contains>, nullptr, nullptr,
-        [](void* slot) { delete static_cast<CancellationSlot*>(slot); }) == 0, "Could not register body search");
+    const auto cancellable = [&](const char* name, Scalar evaluate) {
+        Require(api.create_function_v2(db, name, 2, deterministic | directOnly,
+            new CancellationSlot(cancellation), evaluate, nullptr, nullptr,
+            [](void* slot) { delete static_cast<CancellationSlot*>(slot); }) == 0, "Could not register body search");
+    };
+    cancellable("wc_contains", Evaluate<Op::Contains>);
+    cancellable("wc_prefix", Evaluate<Op::Prefix>);
 }
 } // namespace winclipboardx
