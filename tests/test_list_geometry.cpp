@@ -184,6 +184,49 @@ TEST_CASE("async first list row is fully inside the viewport before any selectio
     CHECK_FALSE(::IsWindowVisible(fixture.window.Handle()));
 }
 
+TEST_CASE("native single selection preserves focus and skips an already aligned scroll origin") {
+    struct Calls {
+        int clearAll = 0;
+        int forceTop = 0;
+        static LRESULT CALLBACK Observe(HWND list, UINT message, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR data) {
+            auto& calls = *reinterpret_cast<Calls*>(data);
+            if (message == LVM_SETITEMSTATE && w == static_cast<WPARAM>(-1)) ++calls.clearAll;
+            if (message == WM_VSCROLL && LOWORD(w) == SB_TOP) ++calls.forceTop;
+            return ::DefSubclassProc(list, message, w, l);
+        }
+    } calls;
+    GeometryWindow fixture;
+    fixture.Pump();
+    const auto list = fixture.list;
+    REQUIRE((::GetWindowLongPtrW(list, GWL_STYLE) & LVS_SINGLESEL) != 0);
+    REQUIRE(::SetWindowSubclass(list, Calls::Observe, 1, reinterpret_cast<DWORD_PTR>(&calls)));
+    const auto select = [&](int index, bool preserve = false) {
+        fixture.window.SetSelectedIndex(index, preserve);
+        CHECK(fixture.window.State().SelectedIndex() == index);
+        CHECK(ListView_GetSelectedCount(list) == 1);
+        CHECK(ListView_GetNextItem(list, -1, LVNI_SELECTED) == index);
+        CHECK(ListView_GetNextItem(list, -1, LVNI_FOCUSED) == index);
+    };
+    select(1);
+    select(0);
+    select(2);
+    CHECK(calls.clearAll == 0);
+    CHECK(calls.forceTop == 0);
+    CHECK(ListView_GetTopIndex(list) == 0);
+    select(120);
+    const int scrolled = ListView_GetTopIndex(list);
+    REQUIRE(scrolled > 0);
+    select(0, true);
+    CHECK(ListView_GetTopIndex(list) == scrolled);
+    select(1);
+    select(0);
+    fixture.CheckCompleteFirstRow("selection returned to origin");
+    const int beforeHome = calls.forceTop;
+    ::SendMessageW(list, WM_KEYDOWN, VK_HOME, 0);
+    CHECK(calls.forceTop > beforeHome);
+    CHECK(::RemoveWindowSubclass(list, Calls::Observe, 1));
+}
+
 TEST_CASE("empty search then clear restores complete first row and separated search bounds") {
     GeometryWindow fixture;
     fixture.Pump();

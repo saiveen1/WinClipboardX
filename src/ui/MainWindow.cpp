@@ -727,7 +727,9 @@ void HideListHeaderWindow(const HWND listControl) {
     }
 }
 
-bool NormalizeListTopOffset(const HWND listControl, const bool forceTopCommand = false) {
+enum class TopAlignment { RepairClipping, ForceTop, AfterSelection };
+
+bool NormalizeListTopOffset(const HWND listControl, TopAlignment alignment = TopAlignment::RepairClipping) {
     if (listControl == nullptr || ::IsWindow(listControl) == FALSE || ListView_GetItemCount(listControl) <= 0) {
         return false;
     }
@@ -741,6 +743,16 @@ bool NormalizeListTopOffset(const HWND listControl, const bool forceTopCommand =
         return false;
     }
 
+    const bool forceTopCommand = alignment != TopAlignment::RepairClipping;
+    if (alignment == TopAlignment::AfterSelection && topIndex == 0 && hasScrollInfo &&
+        scrollInfo.nPos == scrollInfo.nMin) {
+        // EnsureVisible may already have restored the exact origin. A top index
+        // of zero alone does not rule out a clipped row after a layout change.
+        RECT bounds{}, client{};
+        if (ListView_GetItemRect(listControl, 0, &bounds, LVIR_BOUNDS) && ::GetClientRect(listControl, &client) &&
+            bounds.top >= 0 && bounds.top <= 4 && bounds.bottom > bounds.top && bounds.bottom <= client.bottom &&
+            !(::GetWindowLongPtrW(listControl, GWL_STYLE) & WS_HSCROLL)) return false;
+    }
     if (forceTopCommand) {
         ::SendMessageW(listControl, WM_VSCROLL, SB_TOP, 0);
         ListView_EnsureVisible(listControl, 0, FALSE);
@@ -957,7 +969,7 @@ void ApplyListControlUpdate(const MainWindowListControlUpdate& request) {
         } else {
             ListView_EnsureVisible(request.control, selection, FALSE);
             if (selection == 0 || ListView_GetTopIndex(request.control) == 0) {
-                NormalizeListTopOffset(request.control, true);
+                NormalizeListTopOffset(request.control, TopAlignment::ForceTop);
             }
         }
         NormalizeListTopOffset(request.control);
@@ -1293,7 +1305,8 @@ LRESULT CALLBACK ListControlSubclassProc(HWND hwnd, UINT message, WPARAM wParam,
             const auto result = DefSubclassProc(hwnd, message, wParam, lParam);
             bool normalized = false;
             if (wParam == VK_HOME || wParam == VK_UP || wParam == VK_PRIOR) {
-                normalized = NormalizeListTopOffset(hwnd, wParam == VK_HOME);
+                normalized = NormalizeListTopOffset(hwnd,
+                    wParam == VK_HOME ? TopAlignment::ForceTop : TopAlignment::RepairClipping);
             }
             if (scrollKey && (normalized || ListViewportChanged(before, CaptureListViewportSnapshot(hwnd)))) {
                 window->HandleListPointerLeave();
@@ -3227,7 +3240,10 @@ bool MainWindow::TrySyncListControlSelectionOnly(
         : -1;
 
     syncingListControl_ = true;
-    ListView_SetItemState(listControl_, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
+    // A single-selection list transfers both states when selecting the target.
+    if (selection < 0 || !(::GetWindowLongPtrW(listControl_, GWL_STYLE) & LVS_SINGLESEL)) {
+        ListView_SetItemState(listControl_, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
+    }
     if (selection >= 0) {
         ListView_SetItemState(
             listControl_,
@@ -3242,7 +3258,7 @@ bool MainWindow::TrySyncListControlSelectionOnly(
     } else if (selection >= 0) {
         ListView_EnsureVisible(listControl_, selection, FALSE);
         if (selection == 0 || ListView_GetTopIndex(listControl_) == 0) {
-            NormalizeListTopOffset(listControl_, true);
+            NormalizeListTopOffset(listControl_, TopAlignment::AfterSelection);
         }
         NormalizeListTopOffset(listControl_);
     }
