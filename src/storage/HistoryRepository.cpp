@@ -712,9 +712,9 @@ HistoryQueryPage HistoryRepository::ListPage(
         auto encoding = db_.Prepare(L"PRAGMA main.encoding");
         const auto storeEncoding = encoding.Step() ? encoding.ColumnText(0) : std::wstring{};
         const auto body = L"CASE WHEN ?2 IS NOT NULL AND typeof(text_content)='text' THEN ?2 ELSE text_content END";
-        auto full = db_.Prepare(HistorySelectSql(packed, textPreviewLength, queryPlan.normalizedQuery, body) + L"WHERE id=?3");
-        auto excerpt = db_.Prepare(L"SELECT " + HistorySearchPreviewSql(packed, queryPlan.normalizedQuery, body) +
-                                   L" FROM history_items WHERE id=?3");
+        // A fully proved page needs neither fallback. Compile each statement
+        // only for the first row that actually uses it in this snapshot.
+        std::optional<Database::Statement> full, excerpt;
         // Inline and side frames can both supply the prefix and match window.
         // The packer moves text above 256 KiB to the side table. Keep unusual
         // storage classes and oversized inline BLOBs on the ordinary SQL path.
@@ -774,12 +774,7 @@ HistoryQueryPage HistoryRepository::ListPage(
                 timings_->sparse.orderedIds += now - segment;
                 segment = now;
             }
-            bool largeBody = false;
-            const auto prefix = db_.TryHistoryProjectionPrefix(
-                id, textPreviewLength, queryPlan.normalizedQuery, storeEncoding, &largeBody);
-            if (largeBody) orderCache = nullptr; // Keep the ordered cursor's metadata proof for large raw rows.
-            const auto prefixEnd = timings_ ? Clock::now() : Clock::time_point{};
-            auto* cached = cachedRow(id, largeBody);
+            auto* cached = cachedRow(id, false);
             const bool knownFrame = cached && plainWord && cached->first.units;
             const bool knownSide = knownFrame && !cached->inlineHit;
             const bool primary = knownFrame && cached->first.Matches(cached->item.searchPreview, needle);
@@ -787,6 +782,16 @@ HistoryQueryPage HistoryRepository::ListPage(
             // When the first hit moves, read the known side frame through the cancellable
             // full-row projection rather than materializing its BLOB in the excerpt SQL.
             const bool fromCache = cached && (!knownSide || reuse);
+            const auto prefixStart = timings_ ? Clock::now() : Clock::time_point{};
+            // A matching excerpt already proves the same packed row in this
+            // snapshot. It needs neither a raw BLOB handle nor a new prefix.
+            bool largeBody = false;
+            const auto prefix = reuse ? std::wstring{} :
+                db_.TryHistoryProjectionPrefix(id, textPreviewLength, needle, storeEncoding, &largeBody);
+            if (largeBody) {
+                orderCache = nullptr; // Keep the cursor's metadata proof for large raw rows.
+                if (cached) cachedRow(id, true);
+            }
             HistoryPageTimings::SparseRowTimings* rowTiming = nullptr;
             if (timings_) {
                 const auto now = Clock::now();
@@ -795,8 +800,8 @@ HistoryQueryPage HistoryRepository::ListPage(
                                      : (largeBody ? &sparse.fullLarge : &sparse.fullOther);
                 ++rowTiming->rows;
                 if (!prefix.empty()) ++rowTiming->acceptedPrefixes;
-                rowTiming->prefix += prefixEnd - segment;
-                rowTiming->cacheReset += now - prefixEnd;
+                rowTiming->prefix += now - prefixStart;
+                rowTiming->cacheReset += prefixStart - segment;
                 segment = now;
             }
             if (reuse) {
@@ -862,7 +867,12 @@ HistoryQueryPage HistoryRepository::ListPage(
                 packedFrame->Reset();
                 if (shared && !projected) projected.emplace(PrepareProjectedRow(db_, needle));
             }
-            auto& row = fromCache ? excerpt : capture ? *indexedFull : shared ? *projected : full;
+            if (fromCache && !excerpt)
+                excerpt.emplace(db_.Prepare(L"SELECT " + HistorySearchPreviewSql(packed, needle, body) +
+                                             L" FROM history_items WHERE id=?3"));
+            if (!fromCache && !capture && !shared && !full)
+                full.emplace(db_.Prepare(HistorySelectSql(packed, textPreviewLength, needle, body) + L"WHERE id=?3"));
+            auto& row = fromCache ? *excerpt : capture ? *indexedFull : shared ? *projected : *full;
             if (capture) {
                 row.Bind(4, ordered->ColumnInt(1));
                 row.Bind(5, ordered->ColumnInt64(2));
