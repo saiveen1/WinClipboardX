@@ -2,7 +2,7 @@
 
 English · [简体中文](cpu-optimization.zh-CN.md) · [Project README](../README.md)
 
-**Proposal following P158.** A user should be able to copy the same portable `WinClipboardX.exe` between supported Windows x64 machines and keep every feature. An older Intel processor, an AMD processor and a virtual machine with AVX2 disabled must produce identical results for the same input and settings. The user never has to choose a CPU build.
+**Compatibility goal.** A user should be able to copy the same portable `WinClipboardX.exe` between supported Windows x64 machines and keep every feature. An older Intel processor, an AMD processor and a virtual machine with AVX2 disabled must produce identical results for the same input and settings. The user never has to choose a CPU build.
 
 ## Compatibility and current scope
 
@@ -15,35 +15,44 @@ The [release workflow](../.github/workflows/release.yml) targets MinGW-w64 `x86_
 | Windows on Arm running an emulated x64 process | Use only capabilities exposed to the process. Record emulation tests separately. |
 | Native Windows ARM64 or 32-bit x86 | Keep the algorithm and reference tests portable. Native support needs a matching toolchain, dependencies, package checks and runs on the target. ARM64 could later use NEON. Neither target currently has a release here. |
 
-The existing [fingerprint encoder](../src/core/ContentFingerprint.cpp), [body codec](../src/storage/BodyCodec.cpp) and [SQLite text filter](../src/storage/Database.cpp) already contain compile-time SSE2 paths. The proposed AVX2 selection and hand-written assembly have **not been implemented**.
+The [indexer](../src/core/SearchNormalizer.cpp), [fingerprint encoder](../src/core/ContentFingerprint.cpp), [body codec](../src/storage/BodyCodec.cpp), [mask builder](../src/storage/BodyScreen.cpp) and [SQLite filter](../src/storage/Database.cpp) have compile-time SSE2 paths. The retained changes use the existing x64 baseline. AVX2 and hand-written x64 assembly were tested only in local comparison builds.
 
 Share the same C++17 interfaces and output rules across Windows targets. Each native architecture needs its own executable. Keep all x86-specific headers, detection and assembly out of native ARM64 builds.
 
-## Where to start
+## Results through P200
 
-Start with [index generation](../src/core/SearchNormalizer.cpp). The Release loop in `AddIndexField` still checks capacity and writes a string terminator for individual characters. Compare a bounded, contiguous C++ write against the current loop before introducing wider instructions. That improvement could reach every supported machine.
+P159–P200 covered 42 numbered experiments. The work moved from instruction selection to repeated passes over text, database binding and temporary memory as the measurements identified their costs. Four performance commits changed the product.
 
-| Earlier paired Release measurement | Median before → after | What it measured |
-| --- | ---: | --- |
-| P150, 565 inputs per batch | 856.21 → 267.86 ms | Ordered index terms. Two very long texts dominated the batch. |
-| P158, two very long texts | 118.687 → 107.058 ms | Encoding and SHA-256 together. The final SSE2 version won all 28 pairs. |
-| P158, 256 short texts | 0.400 → 0.410 ms | No short-text improvement. Keep a short-input control in every comparison. |
-
-These measurements cover computation on read-only inputs. They do not measure disk writes or UI latency. In the earlier P155 diagnostic, hash updates took 103.822 ms of 131.743 ms for the long pair. Remeasure the split on the current build before estimating what faster encoding could save.
-
-### Proposed experiments
-
-The ranges below describe a possible sequence. Assign experiment numbers when work starts. Skip a stage if profiling no longer supports it.
-
-| Tentative range | Question and comparison |
+| Work | Decision and evidence |
 | --- | --- |
-| P159–P163 | Profile the current Release build. Separate normalization, token scanning, table lookups, encoding and hash updates. Include ordinary inputs and measure the cost of selecting an implementation. |
-| P164–P170 | Compare contiguous C++ normalization, SSE2 and AVX2 on the same fields. Use the current locale's mapping and fall back for cases the fast path cannot reproduce. |
-| P171–P176 | Compare scalar and vector detection of words and separators. Measure index generation and packed search independently. |
-| P177–P182 | Compare AVX2 against the retained SSE2 ASCII packer with the same 4 KiB buffer. Verify byte order across the two 128-bit lanes and the first mixed group. |
-| P183–P188 | If hashing dominates, compare Windows BCrypt with a vetted equivalent on identical bytes. Keep SHA-256, the stored key format and exact text verification. |
-| P189–P194 | Only investigate hand-written assembly for a measured bottleneck where compiler output leaves specific avoidable work. Compare with the best equivalent intrinsics on both vendors. |
-| P195–P200 | Evaluate compiler choice, profile-guided optimization (PGO) and link-time optimization (LTO) separately. Use generated training data and repeat compatibility checks on the final linked binary. |
+| P159–P176 · `5f266b7` | Scan ASCII segments once, fill bounded storage and verify short hash hits. Only fold blocks when the current locale agrees. For 565 inputs the median fell from 286.81 to 201.28 ms. In P175 a variant with explicit SIMD disabled also improved on the original. |
+| P177–P182 · `1495704` | Format the SHA-256 key directly in one allocation. With both first-call orders represented, 256 short fingerprints took 0.445 → 0.361 ms. The existing 4 KiB stream and Windows CNG remain. |
+| P183–P190 · `7f49be2` | Look up the key before copying long bodies. Verify unique candidates fully, stream large frames through their checksums and retain ordered SQL for ambiguous keys. In P189, four independent process pairs had median peak working sets of 171.99 → 57.21 MiB during two long repeat lookups. Peak commit fell from 158.96 to 44.45 MiB. These are process peaks including source loading. |
+| P191–P198 · `21196ac` | Reuse the 63-scalar overlap between 256-scalar blocks. Compare all 64 bytes on mask hash hits. P196 verified 7,728 outputs in each dictionary mode, including the original algorithm, scalar code and the new SQL function. A 64-input short inline group had a higher trained P95 (0.485 → 0.541 ms). |
+
+**Why stay at SSE2?** In P167 the guarded AVX2 version of index normalization and whitespace scanning took 311.09 ms versus 298.68 ms for SSE2, with fewer cycles in 13 of 28 pairs. In P180 hand-written assembly for a 16-unit ASCII fingerprint loop won 5 of 14 large-text comparisons. Neither result justified another production path. The machine used for these comparisons was an Intel x64 host. AMD, instruction-limited hardware and native ARM64 remain unverified.
+
+### P200 · Read-only comparison against 0.5.0
+
+Two independent Release builds (`54cc5b2` and `21196ac`) ran in serial AB/BA/AB/BA order after warm-up. Each process used seven new read-only connections. Each sample covered the two largest eligible side frames with 2–64 MiB decoded text. Each mode checked the original IDs, full stored terms and complete document and block masks. The same two inputs were repeated.
+
+| Operation, ms per pair of texts | 0.5.0 median / P95 | P200 median / P95 |
+| --- | ---: | ---: |
+| Fingerprint plus exact ID lookup | 216.30 / 249.01 | 175.57 / 218.89 |
+| Generate ordered terms | 222.94 / 246.70 | 153.20 / 182.15 |
+| Build the search mask in SQLite, input already bound | 184.30 / 203.37 | 87.46 / 101.31 |
+
+The three operations each improved in all four process pairs. Hashing alone improved in two pairs and its P95 rose from 122.98 to 138.08 ms. The rows cover separate operations and must not be added together. The measurements exclude fetching the source text, OS clipboard access, UI painting and database writes.
+
+### P199 · Isolated write control
+
+Three Release builds ran in all six orders. Each process used seven disposable in-memory databases per group and verified the complete body, terms, timestamps and identity. For a generated 2,097,152-unit text with an embedded NUL, median first insertion went from 138.78 to 119.21 ms and a repeat from 25.74 to 17.33 ms between `54cc5b2` and `21196ac`. Against the intermediate `7f49be2`, the last change reduced first insertion from 125.85 ms and repeat time rose from 16.92 ms. These controls measure `IngestText` on generated input. Real disk writes were not timed.
+
+### P201–P208 · Compiler and loop choices
+
+Keep the ordinary Release flags. In four alternating process pairs, link-time optimization (LTO) increased probe link time from 0.71 to 26.81 seconds in the measured builds and search first-page P95 from 94.39 to 102.35 ms. Profile-guided optimization (PGO) trained exclusively on generated captures reduced long-text indexing from 147.14 to 133.61 ms. In its separate search comparison first-page P95 rose from 92.69 to 102.68 ms. One PGO process reached 204.32 ms against the 200 ms budget.
+
+The portable indexer now keeps each scratch string exactly as long as the current chunk. Its terminator bounds an ASCII segment while the outer scan continues after embedded NUL. Against `21196ac`, median / P95 for 565 inputs fell from 184.45 / 226.95 to 177.99 / 213.17 ms. A pair of smaller side frames had a higher P95 (15.56 → 17.82 ms). All 15,820 outputs agreed. The paired comparisons have different baselines.
 
 ## Selecting an implementation safely
 

@@ -142,18 +142,20 @@ void AddQuerySegment(std::wstring_view segment, QueryTerms& terms) {
 // Emit each word as we scan it. Compact only the consumed part of the
 // normalization buffer so the input and following segments stay intact.
 template<class Size>
-size_t AddIndexSegment(std::wstring_view text, wchar_t* buffer, IndexTerms<Size>& terms) {
+size_t AddIndexSegment(std::wstring& source, size_t offset, IndexTerms<Size>& terms) {
+    // The string terminator bounds the scan. Embedded NUL ends only this segment.
+    auto* const text = source.data() + offset;
     size_t i = 0, written = 0;
     // Separators do not count when recognizing a trailing ++ or #.
     wchar_t last = 0, prev = 0;
-    while (i < text.size()) {
+    for (;;) {
         const auto ch = text[i];
         if (IsAsciiWordChar(ch)) {
             const auto start = i++;
-            while (i < text.size() && IsAsciiWordChar(text[i])) ++i;
-            const auto word = text.substr(start, i - start);
+            while (IsAsciiWordChar(text[i])) ++i;
+            const std::wstring_view word(text + start, i - start);
             terms.Add(word);
-            if (start != written) std::char_traits<wchar_t>::move(buffer + written, word.data(), word.size());
+            if (start != written) std::char_traits<wchar_t>::move(text + written, word.data(), word.size());
             written += word.size();
             last = 0;
         } else if (IsAsciiSegmentChar(ch)) {
@@ -164,9 +166,9 @@ size_t AddIndexSegment(std::wstring_view text, wchar_t* buffer, IndexTerms<Size>
             ++i;
         } else break;
     }
-    if (written > 2 && written != i) terms.Add(text.substr(0, written));
+    if (written > 2 && written != i) terms.Add(std::wstring_view(text, written));
     if (written && (last == L'#' || (last == L'+' && prev == L'+'))) {
-        std::wstring alias(text.substr(0, written));
+        std::wstring alias(text, written);
         alias += last == L'#' ? L"sharp" : L"pp";
         terms.Add(alias);
     }
@@ -174,9 +176,9 @@ size_t AddIndexSegment(std::wstring_view text, wchar_t* buffer, IndexTerms<Size>
 }
 
 template<class Terms>
-void AddTerms(std::wstring& text, size_t length, Terms& terms) {
+void AddTerms(std::wstring& text, Terms& terms) {
     constexpr bool query = std::is_same_v<Terms, QueryTerms>;
-    const std::wstring_view normalized(text.data(), length);
+    const std::wstring_view normalized(text);
     for (size_t i = 0; i < normalized.size();) {
         const auto start = i++;
         if (IsCjkCharacter(normalized[start])) {
@@ -190,7 +192,7 @@ void AddTerms(std::wstring& text, size_t length, Terms& terms) {
                 while (i < normalized.size() && IsAsciiSegmentChar(normalized[i])) ++i;
                 AddQuerySegment(normalized.substr(start, i - start), terms);
             } else {
-                i = start + AddIndexSegment(normalized.substr(start), text.data() + start, terms);
+                i = start + AddIndexSegment(text, start, terms);
             }
         }
     }
@@ -257,8 +259,8 @@ void AddIndexField(std::wstring_view input, IndexTerms<Size>& terms) {
     std::wstring part;
     while (!input.empty()) {
         const auto end = IndexChunkEnd(input, std::min(chunk, input.size()));
-        // Retain writable storage between chunks. Only pass the freshly written range.
-        if (part.size() < end) part.resize(end);
+        // Keep the terminator at the used length, including after a shorter chunk.
+        part.resize(end);
         auto* out = part.data();
         const auto field = input.substr(0, end);
         if (mapAscii) {
@@ -282,7 +284,7 @@ void AddIndexField(std::wstring_view input, IndexTerms<Size>& terms) {
         } else {
             for (auto ch : field) *out++ = NormalizeCodepoint(ch);
         }
-        AddTerms(part, end, terms);
+        AddTerms(part, terms);
         input.remove_prefix(end + (end < input.size()));
     }
 }
@@ -338,7 +340,7 @@ SearchQueryPlan SearchNormalizer::BuildQueryPlan(const std::wstring& input) {
     if (!plan.normalizedQuery.empty()) {
         plan.likePattern = L"%" + plan.normalizedQuery + L"%";
         QueryTerms terms;
-        AddTerms(plan.normalizedQuery, plan.normalizedQuery.size(), terms);
+        AddTerms(plan.normalizedQuery, terms);
         plan.ftsQuery = std::move(terms.joined);
     }
     return plan;
