@@ -111,4 +111,51 @@ Assert-Rejected @($b,@{ arm='C'; metrics=$a.metrics }) 'recorded unknown arm' -R
 Assert-Rejected @(@{ arm='b'; metrics=$b.metrics },$a) 'recorded lowercase arm' -RecordedOrder
 Assert-Rejected @($a,@{ arm=@('B'); metrics=$b.metrics }) 'recorded array arm' -RecordedOrder
 
+# The first AB pair lost the candidate prime. Only the BA pair has complete timings.
+$priming = @(
+    @{ arm='A'; prime_starts=1; prime_returns=1; metrics=[ordered]@{ first_post_prime_ms=@(99); paint=@(10); first_prime_ms=@(50) } }
+    @{ arm='B'; prime_starts=1; prime_returns=0; metrics=[ordered]@{ first_post_prime_ms=@(0); paint=@(20); first_prime_ms=@(0) } }
+    @{ arm='B'; prime_starts=2; prime_returns=2; metrics=[ordered]@{ first_post_prime_ms=@(6); paint=@(11); first_prime_ms=@(3) } }
+    @{ arm='A'; prime_starts=1; prime_returns=1; metrics=[ordered]@{ first_post_prime_ms=@(4); paint=@(11); first_prime_ms=@(5) } }
+)
+$summary = Get-ComparisonStatistics -Runs $priming
+Assert ($summary.paint.pairs -eq 2 -and $summary.paint.slower_pairs -eq 1 -and $summary.paint.tied_pairs -eq 1 -and
+    $summary.paint.candidate.p95 -eq 20) 'retain adverse primary samples after a cancelled prime'
+foreach ($key in 'first_prime_ms','first_post_prime_ms') {
+    $item = $summary[$key]
+    Assert ($item.pairs -eq 1 -and $item.baseline.count -eq 1 -and $item.candidate.count -eq 1) "paired exclusion for $key"
+}
+Assert ($summary.first_prime_ms.baseline.median -eq 5 -and $summary.first_prime_ms.candidate.median -eq 3 -and
+    $summary.first_prime_ms.faster_pairs -eq 1 -and $summary.first_post_prime_ms.slower_pairs -eq 1 -and
+    $summary.first_post_prime_ms.baseline.p95 -eq 4) 'only complete BA timings contribute'
+
+$priming[3].prime_starts = 2
+$missing = Get-ComparisonStatistics -Runs $priming
+Assert (($missing.Keys -join ',') -ceq 'paint' -and $missing.paint.pairs -eq 2) 'cancelled and partial pairs omit both timings'
+$priming[1].metrics.first_post_prime_ms[0] = -1
+Assert-Rejected $priming 'negative post-count sample despite cancellation'
+$priming[1].metrics.first_post_prime_ms[0] = 0
+$priming[2].metrics.first_prime_ms[0] = -1
+Assert-Rejected $priming 'negative count sample despite incomplete peer'
+
+$pair = $priming[0,1]
+$pair[1].prime_starts = 0
+Assert (((Get-ComparisonStatistics -Runs $pair).Keys -join ',') -ceq 'paint') 'no prime started'
+$pair[1].prime_starts = $pair[1].prime_returns = 1
+$complete = Get-ComparisonStatistics -Runs $pair
+Assert ($complete.first_prime_ms.candidate.median -eq 0 -and $complete.first_post_prime_ms.pairs -eq 1) 'confirmed zero is measured'
+
+foreach ($run in $pair) {
+    $run.Remove('prime_starts')
+    $run.Remove('prime_returns')
+}
+$pair[1].metrics.first_post_prime_ms[0] = 2
+Assert (((Get-ComparisonStatistics -Runs $pair).Keys -join ',') -ceq 'paint') 'historical zero count excludes both timings'
+$pair[1].metrics.first_prime_ms[0] = 8
+$pair[1].metrics.first_post_prime_ms[0] = 0
+$historical = Get-ComparisonStatistics -Runs $pair[1,0] -RecordedOrder
+Assert ($historical.first_prime_ms.pairs -eq 1 -and $historical.first_post_prime_ms.candidate.median -eq 0) 'historical positive count'
+$pair[1].prime_returns = 1
+Assert (((Get-ComparisonStatistics -Runs $pair[1,0] -FirstB).Keys -join ',') -ceq 'paint') 'one counter is not historical'
+
 '[comparison statistics] PASS'

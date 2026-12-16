@@ -214,7 +214,7 @@ long long HistoryRepository::InsertText(
 }
 
 long long HistoryRepository::InsertText(const FingerprintedText& text, const bool pinned, const long long timestamp) {
-    auto write = db_.TakeHistoryWrite(Database::HistoryWrite::InsertText);
+    auto write = db_.TakeHistoryStatement(Database::HistorySql::InsertText);
     auto& insert = write.statement;
     insert.Bind(1, std::wstring(ToStorageValue(ItemKind::Text)));
     insert.Bind(2, text.body);
@@ -232,7 +232,7 @@ long long HistoryRepository::InsertText(const FingerprintedText& text, const boo
     insert.Bind(14, nullptr);
     insert.Execute();
     const auto id = db_.LastInsertRowId();
-    db_.ReturnHistoryWrite(std::move(write));
+    db_.ReturnHistoryStatement(std::move(write));
     return id;
 }
 
@@ -253,15 +253,20 @@ std::optional<long long> HistoryRepository::FindExactTextId(const FingerprintedT
     if (packed) {
         // Verify short raw text in SQLite. For a longer body, leave the comparison
         // NULL until a raw candidate exists, avoiding a large transient text copy.
-        auto candidates = db_.Prepare(
-            L"SELECT id, text_z IS NULL, CASE WHEN text_z IS NULL THEN text_content = ?2 COLLATE BINARY ELSE text_z END "
-            L"FROM history_items WHERE item_kind = 'text' AND dedup_key = ?1 LIMIT 2");
+        auto query = db_.TakeHistoryStatement(Database::HistorySql::FingerprintCandidates);
+        auto& candidates = query.statement;
         candidates.Bind(1, text.key);
         if (text.body.size() <= 512) candidates.Bind(2, text.body);
         else candidates.Bind(2, nullptr);
-        if (!candidates.Step()) return std::nullopt;
+        if (!candidates.Step()) {
+            db_.ReturnHistoryStatement(std::move(query));
+            return std::nullopt;
+        }
         const auto id = candidates.ColumnInt64(0);
-        if (IsOnlyExactCandidate(db_, candidates, id, text.body)) return id;
+        const bool exact = IsOnlyExactCandidate(db_, candidates, id, text.body);
+        // A mismatch or a second row can leave the cursor on SQLITE_ROW.
+        db_.ReturnHistoryStatement(std::move(query));
+        if (exact) return id;
     }
     auto match = ExactTextLookup(db_, packed, L"SELECT id FROM history_items ", text);
     if (!match.Step()) return std::nullopt;
@@ -327,12 +332,12 @@ std::shared_ptr<const std::wstring> HistoryRepository::LoadSharedPreviewText(con
 }
 
 void HistoryRepository::RefreshCapturedText(const long long id, const long long timestamp) {
-    auto write = db_.TakeHistoryWrite(Database::HistoryWrite::RefreshCapturedText);
+    auto write = db_.TakeHistoryStatement(Database::HistorySql::RefreshCapturedText);
     write.statement.Bind(1, timestamp);
     write.statement.Bind(2, timestamp);
     write.statement.Bind(3, id);
     write.statement.Execute();
-    db_.ReturnHistoryWrite(std::move(write));
+    db_.ReturnHistoryStatement(std::move(write));
 }
 
 long long HistoryRepository::InsertImage(

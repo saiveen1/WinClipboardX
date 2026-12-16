@@ -7,7 +7,7 @@ param(
     [Parameter(ParameterSetName='Compare')][string]$Experiment,
     [Parameter(ParameterSetName='Compare')][string]$Method,
     [Parameter(ParameterSetName='Compare')][ValidateSet('A','B', IgnoreCase=$false)][string]$FirstArm = 'A',
-    [Parameter(ParameterSetName='Compare')][ValidateSet('Search','Capture','Ingest')][string]$Workload = 'Search',
+    [Parameter(ParameterSetName='Compare')][ValidateSet('Search','Capture','Ingest','IngestFile')][string]$Workload = 'Search',
     [Parameter(ParameterSetName='Compare')][ValidateRange(1,64)][int]$Pairs = 4
 )
 $ErrorActionPreference = 'Stop'
@@ -33,11 +33,11 @@ $directory = Join-Path $root ('out/comparisons/' + [guid]::NewGuid().ToString('N
 $null = [IO.Directory]::CreateDirectory($cache)
 $null = [IO.Directory]::CreateDirectory($directory)
 $path = Join-Path $directory 'manifest.json'
-$Workload = @{Search='Search'; Capture='Capture'; Ingest='Ingest'}[$Workload]
-$check = @{Search='Performance'; Capture='FreshPage'; Ingest='Regression'}[$Workload]
+$Workload = @{Search='Search'; Capture='Capture'; Ingest='Ingest'; IngestFile='IngestFile'}[$Workload]
+$check = @{Search='Performance'; Capture='FreshPage'; Ingest='Regression'; IngestFile='Regression'}[$Workload]
 $record = [ordered]@{
     format='WinClipboardX.compare.1'; status='running'; workload=$Workload
-    scope=$(if ($Workload -eq 'Ingest') { 'isolated-memory' } else { 'active-read-only' })
+    scope=(Get-ComparisonScope $Workload)
     pairs=$Pairs; order='alternating'; first_arm=$FirstArm; started_utc=[datetime]::UtcNow.ToString('o')
     sources=[ordered]@{}; warmups=@(); runs=@()
 }
@@ -54,8 +54,8 @@ function Invoke-ComparisonRun([string]$Arm, [switch]$Warm) {
     $dir = Join-Path $cache $source.build_key
     $entry = Join-Path $dir 'scripts/run-check.ps1'
     $options = @()
-    if ($Workload -eq 'Ingest') {
-        $options = @('-Filter','performance replay isolated ingest')
+    if ($check -eq 'Regression') {
+        $options = @('-Filter',(Get-IngestFilter $Workload))
         $binary = 'debug/winclipboardx_tests.exe'
     } else {
         if (!$Warm) { $options = @('-SkipBuild') }
@@ -68,20 +68,26 @@ function Invoke-ComparisonRun([string]$Arm, [switch]$Warm) {
     $PSNativeCommandUseErrorActionPreference = $false
     & (Join-Path $PSHOME 'pwsh.exe') -NoProfile -NonInteractive -File $entry $check @options 2>&1 |
         ForEach-Object {
-            if ("$_" -match '^\[\w+\] pid=\d+ log=(.+)[\\/]out[\\/]checks[\\/]([0-9a-f-]{36})[\\/]run.log$') {
-                if ($record.current.worker -or $Matches[1] -ine $dir) { throw 'Unexpected worker directory.' }
-                $record.current.worker = $Matches[2]
+            if ("$_" -match '^\[\w+\] pid=(\d+) log=(.+)[\\/]out[\\/]checks[\\/]([0-9a-f-]{36})[\\/]run.log$') {
+                if ($record.current.worker -or $Matches[2] -ine $dir) { throw 'Unexpected worker directory.' }
+                $record.current.worker = $Matches[3]
+                $record.current.pid = [int]$Matches[1]
+                Set-ComparisonWorker $cache $source.build_key $record.current.worker $record.current.pid
                 Save-Progress
                 Write-Host "[compare] worker=$($record.current.worker)"
+            } elseif ("$_" -match 'Observation deadline reached') {
+                $record.current.timed_out = $true
             }
         }
     $record.current.exit = $LASTEXITCODE
+    if ($record.current.timed_out) { throw "Observation deadline reached at $phase $Arm. Inspect the worker before another run." }
     if ($LASTEXITCODE -or !$record.current.worker) { throw "Check failed at $phase $Arm. See the recorded worker log." }
     if ($Warm) {
         $source.build = Get-ComparisonBuildInfo $dir $Workload $record.environment $source.dependencies
         $source.binary_sha256 = (Get-FileHash -LiteralPath (Join-Path $dir "out/build/local/$binary")).Hash
     }
     $result = Read-ComparisonReceipt -Root $dir -Workload $Workload -Arm $Arm -WorkerId $record.current.worker -ExpectedSha256 $source.binary_sha256
+    Assert-ComparisonIdle $cache
     if ($Warm) { $record.warmups += $result } else { $record.runs += $result }
     if (($record.warmups[0].cohort -join ',') -cne ($result.cohort -join ',')) {
         throw 'Input cohort changed. Retained the incomplete comparison.'
@@ -94,6 +100,7 @@ Write-Host "[compare] $path"
 # binaries at once or reuse an already occupied build drive.
 $lock = [IO.File]::Open((Join-Path $cache 'comparison.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
 try {
+    Assert-ComparisonIdle $cache
     $compiler = (Get-Command g++.exe -CommandType Application | Select-Object -First 1).Source
     $record.current = @{phase='resolve'}
     $version = & $compiler -dumpfullversion

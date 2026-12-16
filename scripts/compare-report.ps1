@@ -1,6 +1,17 @@
 #requires -Version 7.0
 . (Join-Path $PSScriptRoot 'compare-statistics.ps1')
 . (Join-Path $PSScriptRoot 'compare-html.ps1')
+. (Join-Path $PSScriptRoot 'compare-json.ps1')
+
+function Get-ComparisonScope([string]$Workload) {
+    switch -CaseSensitive ($Workload) {
+        'Ingest' { 'isolated-memory' }
+        'IngestFile' { 'isolated-file-wal' }
+        'Capture' { 'active-read-only' }
+        'Search' { 'active-read-only' }
+        default { throw 'Unknown comparison workload.' }
+    }
+}
 
 function Get-ComparisonSummary($Record) {
     function Test-Digest($Value, $Length = 64) {
@@ -15,6 +26,12 @@ function Get-ComparisonSummary($Record) {
     }
     if ($Record.Contains('archive') -and $Record.archive -isnot [bool]) { throw 'Invalid archive flag.' }
     $archive = $Record.Contains('archive') -and $Record.archive
+    # Historical sample files used "method" for an explanatory sentence.
+    $methodField = if ($archive) { 'method_key' } else { 'method' }
+    if ($Record.Contains($methodField) -and
+        ($Record[$methodField] -isnot [string] -or !(Test-ComparisonMethod $Record[$methodField]))) {
+        throw 'Invalid method key.'
+    }
     if ($Record.Contains('first_arm') -and
         ($archive -or $Record.first_arm -isnot [string] -or $Record.first_arm -cnotin 'A','B')) {
         throw 'Invalid first measured arm.'
@@ -43,7 +60,7 @@ function Get-ComparisonSummary($Record) {
     if ($sources.A.tree -ieq $sources.B.tree -or $sources.A['harness_sha256'] -ine $sources.B['harness_sha256']) {
         throw 'Expected distinct source trees and a common measurement harness.'
     }
-    if ($sources.A.Contains('build') -or $sources.B.Contains('build')) {
+    if (!$archive -or $sources.A.Contains('build') -or $sources.B.Contains('build')) {
         foreach ($arm in 'A','B') {
             $source = $sources[$arm]
             if ($source.build -isnot [Collections.IDictionary] -or !'Release'.Equals($source.build.BUILD_TYPE) -or
@@ -82,20 +99,34 @@ function Get-ComparisonSummary($Record) {
             $sizes.repeat_paint_ms = 6
         }
         'Capture' {
-            $cohortSize = 5
+            $cohortSize = if ($archive -and $expected.Length -eq 5) { 5 } else { 7 }
             foreach ($key in 'hash_ms','lookup_ms','combined_ms','terms_ms','screen_ms') { $sizes[$key] = 7 }
             $sizes.peak_working_set_bytes = $sizes.peak_commit_bytes = 1
         }
-        'Ingest' {
-            $expected = 128,8192,262144,2097152
+        { $_ -cin 'Ingest','IngestFile' } {
+            $units = if ($_ -ceq 'IngestFile') { 128,8192 } else { 128,8192,262144,2097152 }
+            if ($_ -ceq 'IngestFile') {
+                $sync = $expected[4]
+                if (($sync -isnot [long] -and $sync -isnot [int]) -or $sync -lt 0 -or $sync -gt 3) {
+                    throw 'Missing SQLite synchronization level.'
+                }
+                $expected = $units + @(4,2,$sync)
+            } else { $expected = $units }
             $cohortSize = $expected.Length
-            foreach ($n in $expected) {
+            if ($Record.workload -ceq 'Ingest' -and $Record.runs[0].metrics.Contains('peak_working_set_bytes')) {
+                $sizes.peak_working_set_bytes = $sizes.peak_commit_bytes = 1
+            }
+            foreach ($n in $units) {
+                # File comparisons predating the thread counter retain only elapsed times.
+                if ($Record.workload -ceq 'IngestFile' -and $Record.runs[0].metrics.Contains('insert_128_mcycles')) {
+                    $sizes["insert_$($n)_mcycles"] = $sizes["repeat_$($n)_mcycles"] = 7
+                }
                 $sizes["insert_${n}_ms"] = $sizes["repeat_${n}_ms"] = 7
             }
         }
         default { throw 'Unknown comparison workload.' }
     }
-    $scope = if ($Record.workload -ceq 'Ingest') { 'isolated-memory' } else { 'active-read-only' }
+    $scope = Get-ComparisonScope $Record.workload
     if (!$scope.Equals($Record.scope)) { throw 'Wrong comparison data source.' }
 
     # Apply the same arm, metric and numeric checks without pooling warmups into the measured samples.
@@ -139,7 +170,25 @@ function Get-ComparisonSummary($Record) {
             }
         }
         if ($Record.workload -ne 'Search' -and $null -ne $run['budgets_met']) { throw 'Unexpected budget outcome.' }
+        if ($sizes.Contains('peak_commit_bytes')) {
+            foreach ($key in 'peak_working_set_bytes','peak_commit_bytes') {
+                $bytes = $metrics[$key][0]
+                if (($bytes -isnot [long] -and $bytes -isnot [int]) -or !$bytes) { throw 'Invalid measurement peak.' }
+            }
+        }
         if ($Record.workload -eq 'Search') {
+            if (!$archive -or $run.Contains('prime_starts') -or $run.Contains('prime_returns')) {
+                foreach ($key in 'prime_starts','prime_returns') {
+                    $value = $run[$key]
+                    if (($value -isnot [long] -and $value -isnot [int]) -or $value -lt 0 -or $value -gt [uint32]::MaxValue) {
+                        throw 'Invalid prime counter.'
+                    }
+                }
+                if ($run.prime_returns -gt $run.prime_starts -or (!$run.prime_returns -and
+                    ($metrics.first_prime_ms[0] -ne 0 -or $metrics.first_post_prime_ms[0] -ne 0))) {
+                    throw 'Inconsistent prime completion.'
+                }
+            }
             if ($cohort[6] -ne $cohort[7]) { throw 'Search final count differs from the last prefix.' }
             $paint = $metrics.first_paint_ms + $metrics.repeat_paint_ms
             for ($j = 0; $j -lt 7; ++$j) {
@@ -157,10 +206,7 @@ function Get-ComparisonSummary($Record) {
             if (!$ok -and $i -lt $Record.runs.Length) { ++$misses[$run.arm] }
         } elseif ($Record.workload -eq 'Capture') {
             if ($cohort[1] -ne 2 -or !$cohort[2] -or !$cohort[3] -or !$cohort[4]) { throw 'Invalid capture inputs.' }
-            foreach ($key in 'peak_working_set_bytes','peak_commit_bytes') {
-                $bytes = $metrics[$key][0]
-                if (($bytes -isnot [long] -and $bytes -isnot [int]) -or !$bytes) { throw 'Invalid capture peak.' }
-            }
+            if ($cohort.Length -eq 7 -and !$cohort[5]) { throw 'Missing capture database size.' }
             for ($j = 0; $j -lt 7; ++$j) {
                 if ([math]::Abs([double]$metrics.hash_ms[$j] + $metrics.lookup_ms[$j] - $metrics.combined_ms[$j]) -gt 0.000001) {
                     throw 'Capture sum mismatch.'
@@ -184,9 +230,13 @@ function Format-ComparisonSummary($Record, $Summary) {
     ''
     $unit = if ($Summary.pairs -eq 1) { 'pair' } else { 'pairs' }
     "$($Summary.scope) · $($Summary.pairs) $unit · warm-ups excluded"
+    if ($Summary.workload -eq 'IngestFile') {
+        "SQLite WAL · synchronous=$([int]$Record.runs[0].cohort[4]) · 4 × 128 and 2 × 8192 UTF-16 units per sample"
+    }
     ''
     if ($Summary.workload -eq 'Search') {
         "Processes over budget · A $($Summary.budget_misses.A) · B $($Summary.budget_misses.B)"
+        "Complete first-prime pairs · $([int]$Summary.metrics.first_prime_ms.pairs) / $($Summary.pairs). Other timings include every pair."
         ''
     }
     'Negative changes indicate lower values. Wins compare the two process medians within each pair.'
@@ -209,7 +259,7 @@ function Format-ComparisonSummary($Record, $Summary) {
     }
 }
 
-function Read-ComparisonManifest([string]$Manifest, [switch]$Render, [string]$CatalogId) {
+function Read-ComparisonManifest([string]$Manifest, [switch]$Render, [string]$CatalogId, [string]$CatalogMethod) {
     $path = (Resolve-Path -LiteralPath $Manifest).ProviderPath
     $expected = [IO.File]::ReadAllText("$path.sha256").Trim()
     $bytes = [IO.File]::ReadAllBytes($path)
@@ -218,10 +268,15 @@ function Read-ComparisonManifest([string]$Manifest, [switch]$Render, [string]$Ca
     if ($expected -notmatch '^[0-9a-f]{64}$' -or $digest -ine $expected) {
         throw 'Manifest checksum mismatch.'
     }
-    $record = [Text.UTF8Encoding]::new($false, $true).GetString($bytes) | ConvertFrom-Json -AsHashtable -NoEnumerate
+    $text = [Text.UTF8Encoding]::new($false,$true).GetString($bytes)
+    Assert-UniqueComparisonJson $text
+    $record = ConvertFrom-Json -InputObject $text -AsHashtable -NoEnumerate
     $summary = Get-ComparisonSummary $record
     if ($CatalogId -and (!$record.archive -or !$CatalogId.Equals($record.experiment))) {
         throw 'The archive and method catalog IDs disagree.'
+    }
+    if ($CatalogMethod -and $record.Contains('method_key') -and !$CatalogMethod.Equals($record.method_key)) {
+        throw 'The archive and catalog method keys disagree.'
     }
     if ($Render) {
         $out = Join-Path (Split-Path -Parent $PSScriptRoot) 'out/comparisons/replayed'

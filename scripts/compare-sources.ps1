@@ -58,7 +58,7 @@ function Get-ComparisonDependencyHash([string]$Path) {
 }
 
 function Get-ComparisonBuildInfo([string]$Directory, [string]$Workload, $Environment, $Dependencies) {
-    $preset = if ($Workload -eq 'Ingest') { 'debug' } else { 'release' }
+    $preset = if ($Workload -in 'Ingest','IngestFile') { 'debug' } else { 'release' }
     $cache = [IO.File]::ReadAllLines((Join-Path $Directory "out/build/local/$preset/CMakeCache.txt"))
     $info = [ordered]@{}
     foreach ($name in 'BUILD_TYPE','CXX_FLAGS','CXX_FLAGS_RELEASE','CXX_COMPILER','MAKE_PROGRAM','COMMAND') {
@@ -92,8 +92,7 @@ function Get-ComparisonBuildInfo([string]$Directory, [string]$Workload, $Environ
 function Initialize-ComparisonBuild($Root, $Cache, $Source, $Arm, $Workload, $Toolchain, $Directory) {
     $utf8 = [Text.UTF8Encoding]::new($false)
     $tree = $Source.tree
-    # Preserve the actual staged inputs for a rejected candidate, even after
-    # the index changes. Never reuse a zip supplied by an earlier comparison.
+    # Export only build inputs. All intermediate snapshots stay under out/.
     $archive = Join-Path $Directory "$Arm.zip"
     # Only the fixed set of runner scripts below is ever invoked. Changes to
     # unrelated script names or protocol tests must not evict the native build.
@@ -117,22 +116,28 @@ function Initialize-ComparisonBuild($Root, $Cache, $Source, $Arm, $Workload, $To
                  'scripts/measure-performance.ps1','scripts/performance-report-validation.ps1',
                  'scripts/test-debug.ps1','tools/performance_probe.cpp')
     if ($Workload -eq 'Capture') { $harness += 'tools/performance_workloads.h' }
-    if ($Workload -eq 'Ingest') { $harness += 'tools/ingest_benchmark.cpp' }
+    $ingest = $Workload -in 'Ingest','IngestFile'
+    if ($ingest) { $harness += 'tools/ingest_benchmark.cpp' }
     foreach ($file in $harness) { $inputs[$file] = [IO.File]::ReadAllBytes((Join-Path $Root $file)) }
 
     $rules = $utf8.GetString($inputs['CMakeLists.txt'])
     $presets = $utf8.GetString($inputs['CMakePresets.json']) | ConvertFrom-Json -AsHashtable
-    $preset = if ($Workload -eq 'Ingest') { 'debug' } else { 'release' }
+    $preset = if ($ingest) { 'debug' } else { 'release' }
     $config = @($presets.configurePresets | Where-Object name -eq $preset)
     if ($config.Count -ne 1) { throw 'Missing project build preset.' }
     $options = $config[0].cacheVariables
     if ($Workload -eq 'Capture') {
         $rules += [Environment]::NewLine + 'target_compile_definitions(performance_probe PRIVATE WINCLIPBOARDX_CAPTURE_WORKLOAD=1)'
-    } elseif ($Workload -eq 'Ingest') {
+    } elseif ($ingest) {
         # Regression retains its isolated test main and its usual directory.
         $options.CMAKE_BUILD_TYPE = 'Release'
         $options.WINCLIPBOARDX_GROUP_RELEASE_SOURCES = 'ON'
         $rules += [Environment]::NewLine + 'set_property(TARGET winclipboardx_tests PROPERTY SOURCES tests/test_main.cpp tools/ingest_benchmark.cpp resources/app.rc)'
+        if ($Workload -ceq 'IngestFile') {
+            $rules += [Environment]::NewLine + 'target_compile_definitions(winclipboardx_tests PRIVATE WINCLIPBOARDX_FILE_INGEST=1)'
+        } else {
+            $rules += [Environment]::NewLine + 'target_link_libraries(winclipboardx_tests PRIVATE psapi)'
+        }
     }
     if ($options.CMAKE_BUILD_TYPE -cne 'Release') { throw 'Comparison requires a Release build.' }
     $inputs['CMakeLists.txt'] = $utf8.GetBytes($rules + [Environment]::NewLine)
@@ -158,7 +163,7 @@ function Initialize-ComparisonBuild($Root, $Cache, $Source, $Arm, $Workload, $To
 
     # Prefer the already configured project sources. FetchContent retains its
     # usual behavior when a dependency has not been downloaded here yet.
-    $deps = if ($Workload -eq 'Ingest') { 'nlohmann_json','wcx_zstd','doctest' } else { 'nlohmann_json','wcx_zstd' }
+    $deps = if ($ingest) { 'nlohmann_json','wcx_zstd','doctest' } else { 'nlohmann_json','wcx_zstd' }
     $Source.dependencies = [ordered]@{}
     foreach ($dep in $deps) {
         $from = Join-Path $Root "out/build/local/$preset/_deps/$dep-src"
@@ -189,4 +194,63 @@ function Initialize-ComparisonBuild($Root, $Cache, $Source, $Arm, $Workload, $To
     $Source.cmake_sha256 = Get-BenchmarkDigest $inputs['CMakeLists.txt']
     foreach ($name in $inputs.Keys) { Set-BenchmarkInput $dir $name $inputs[$name] }
     return $dir
+}
+
+# The caller holds comparison.lock. A timed-out worker can outlive that lock.
+function Assert-ComparisonIdle($Cache) {
+    $process = $null
+    try {
+        $marker = Resolve-ComparisonInput $Cache 'comparison.worker'
+        try { $record = [IO.File]::ReadAllText($marker) }
+        catch [IO.FileNotFoundException] { return }
+        if ($record -cnotmatch '\Abuild_key=([AB]-[0-9a-f]{16}) worker=([0-9a-f-]{36}) pid=([1-9][0-9]{0,9}) started=([0-9]{1,19})\n\z') {
+            throw 'Invalid marker.'
+        }
+        $key = $Matches[1]
+        $worker = [guid]::ParseExact($Matches[2], 'D')
+        $workerPid = [int]$Matches[3]
+        $started = [long]$Matches[4]
+        if ($worker -eq [guid]::Empty -or $started -gt [datetime]::MaxValue.Ticks) { throw 'Invalid identity.' }
+
+        $exitFile = Resolve-ComparisonInput $Cache "$key/out/checks/$worker/exit-$workerPid.txt"
+        if ([IO.File]::Exists($exitFile)) {
+            # A nonzero exit also ends the worker. Receipt validation decides success.
+            $code = [IO.File]::ReadAllText($exitFile)
+            $exitCode = 0
+            if ($code -cnotmatch '\A(?:0|-?[1-9][0-9]*)(?:\r?\n)?\z' -or ![int]::TryParse($code, [ref]$exitCode)) {
+                throw 'Invalid exit.'
+            }
+        } else {
+            try { $process = [Diagnostics.Process]::GetProcessById($workerPid) }
+            catch [ArgumentException] { } # No process owns the PID.
+            # Only a newer process proves the PID has been reused.
+            if ($process -and !$process.HasExited -and
+                (!$started -or $process.StartTime.ToUniversalTime().Ticks -le $started)) { throw 'Still running.' }
+        }
+        [IO.File]::Delete($marker)
+    } catch { throw 'Previous comparison worker is still running or its completion cannot be verified.' }
+    finally { if ($process) { $process.Dispose() } }
+}
+
+function Set-ComparisonWorker($Cache, [string]$BuildKey, [string]$WorkerId, [int]$WorkerPid) {
+    Assert-ComparisonIdle $Cache
+    try {
+        $worker = [guid]::ParseExact($WorkerId, 'D')
+        if ($worker -eq [guid]::Empty -or $BuildKey -cnotmatch '\A[AB]-[0-9a-f]{16}\z' -or $WorkerPid -le 0) {
+            throw 'Invalid identity.'
+        }
+        $marker = Resolve-ComparisonInput $Cache 'comparison.worker'
+        # A partial write leaves an invalid marker, which blocks reuse.
+        $stream = [IO.File]::Open($marker, 'CreateNew', 'Write', 'None')
+        try {
+            $process = $null
+            try {
+                $process = [Diagnostics.Process]::GetProcessById($WorkerPid)
+                $started = $process.StartTime.ToUniversalTime().Ticks
+            } catch { $started = 0L } # Unknown start time keeps the PID guarded until exit.
+            finally { if ($process) { $process.Dispose() } }
+            $bytes = [Text.Encoding]::ASCII.GetBytes("build_key=$BuildKey worker=$worker pid=$WorkerPid started=$started`n")
+            $stream.Write($bytes, 0, $bytes.Length)
+        } finally { $stream.Dispose() }
+    } catch { throw 'Cannot record comparison worker.' }
 }

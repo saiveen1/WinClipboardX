@@ -1,6 +1,7 @@
 #requires -Version 7.0
 $ErrorActionPreference = 'Stop'
 . (Join-Path (Split-Path $PSScriptRoot) 'compare-archive.ps1')
+. (Join-Path (Split-Path $PSScriptRoot) 'compare-methods.ps1')
 
 function Json($Value) { ConvertTo-Json -InputObject $Value -Depth 8 -Compress }
 function Assert-Rejected($Case, [scriptblock]$Edit, $Experiment = 'P9876') {
@@ -14,12 +15,14 @@ function Assert-Rejected($Case, [scriptblock]$Edit, $Experiment = 'P9876') {
 $record = [ordered]@{
     format='WinClipboardX.compare.1'; status='complete'; order='alternating'; pairs=2
     workload='Search'; scope='active-read-only'; sources=[ordered]@{}; warmups=@(); runs=@()
-    environment=@{ machine='PRIVATE_MACHINE' }; method='PRIVATE_NOTE'; current='PRIVATE_PATH'
+    environment=@{ machine='PRIVATE_MACHINE' }; method='search.test-archive'; memo='PRIVATE_NOTE'; current='PRIVATE_PATH'
 }
 foreach ($arm in 'B','A') {
     $record.sources[$arm] = @{
         commit='c'*40; tree=$arm*40; staged=($arm -eq 'B'); binary_sha256=$arm*64
         harness_sha256='d'*64; build_key='PRIVATE_SLOT'; archive_sha256='e'*64
+        cmake_sha256='e'*64; preset_sha256='e'*64; dependencies=@{dependency='c'*64}
+        build=@{BUILD_TYPE='Release'; CXX_FLAGS=''; CXX_FLAGS_RELEASE='-O3 -DNDEBUG'}
     }
 }
 foreach ($i in 1..6) {
@@ -36,6 +39,7 @@ foreach ($i in 1..6) {
         arm=$arm; binary_sha256=$arm*64; worker="00000000-0000-0000-0000-00000000000$i"
         log_sha256=('a','b','c','d','e','f')[$i-1]*64; report='PRIVATE_REPORT'; log='PRIVATE_LOG'
         cohort=@(30,18,12,10,8,4,3,3); metrics=$metrics; budgets_met=($i -ne 4)
+        prime_starts=1; prime_returns=[int]($i -ne 4)
     }
     if ($i -le 2) { $record.warmups += $run } else { $record.runs += $run }
 }
@@ -45,7 +49,8 @@ if ($output.Count -ne 1 -or (Json $record) -cne $original) { throw 'Expected a s
 $archive = $output[0]
 $jsonText = Json $archive
 if ($jsonText -match 'PRIVATE_|00000000-' -or $archive.experiment -cne 'P9876' -or
-    ($archive.Keys -join ',') -cne 'format,status,archive,experiment,workload,scope,pairs,order,sources,warmups,runs' -or
+    $archive.method_key -cne $record.method -or
+    ($archive.Keys -join ',') -cne 'format,status,archive,experiment,workload,scope,pairs,order,sources,method_key,warmups,runs' -or
     ($archive.sources.Keys -join ',') -cne 'A,B') { throw 'Unexpected archive metadata.' }
 foreach ($arm in 'A','B') {
     $source = $archive.sources[$arm]
@@ -59,7 +64,8 @@ foreach ($phase in 'warmups','runs') {
     for ($i=0; $i -lt $record[$phase].Length; ++$i) {
         $before = $record[$phase][$i]
         $after = $archive[$phase][$i]
-        if (($after.Keys -join ',') -cne 'arm,binary_sha256,worker,cohort,metrics,budgets_met' -or
+        if (($after.Keys -join ',') -cne 'arm,binary_sha256,worker,cohort,metrics,budgets_met,prime_starts,prime_returns' -or
+            $before.prime_starts -ne $after.prime_starts -or $before.prime_returns -ne $after.prime_returns -or
             $after.worker -cne $before.log_sha256 -or $after.arm -cne $before.arm -or
             (Json $after.cohort) -cne (Json $before.cohort) -or (Json $after.metrics) -cne (Json $before.metrics)) {
             throw 'Unexpected worker fields, process order or samples.'
@@ -68,11 +74,44 @@ foreach ($phase in 'warmups','runs') {
 }
 $summary = Get-ComparisonSummary (ConvertFrom-Json -InputObject $jsonText -AsHashtable)
 if ($summary.budget_misses.B -ne 1 -or $summary.metrics.first_paint_ms.candidate.count -ne 2) { throw 'Replay changed results.' }
+
+# A routine run has no files in the tracked archive folder. Match both the
+# experiment number and method key before offering its numeric comparison.
+$temp = [IO.Path]::GetTempPath()
+$root = (New-Item -ItemType Directory -Path (Join-Path $temp ('wcx-local-replay-' + [guid]::NewGuid()))).FullName
+try {
+    $out = Join-Path $root ('out/comparisons/' + [guid]::NewGuid().ToString('N'))
+    $null = [IO.Directory]::CreateDirectory($out)
+    $path = Join-Path $out 'P9876.json'
+    [IO.File]::WriteAllText($path, $jsonText)
+    if ((Get-MethodReplayFiles $root).Count -ne 0) { throw 'Offered a partial replay.' }
+    [IO.File]::WriteAllText("$path.sha256", (Get-FileHash -LiteralPath $path).Hash)
+    $found = Get-MethodReplayFiles $root
+    if ($found.Count -ne 1 -or $found.P9876 -cne $path) { throw 'Missing local replay.' }
+    $null = Read-ComparisonManifest $found.P9876 -CatalogId 'P9876' -CatalogMethod $record.method
+    $denied = $false
+    try { $null = Read-ComparisonManifest $found.P9876 -CatalogId 'P9876' -CatalogMethod 'search.other' }
+    catch { $denied = $_.Exception.Message.Contains('method keys disagree') }
+    if (!$denied) { throw 'Offered an unrelated local replay.' }
+    $copy = Join-Path $root ('out/comparisons/' + [guid]::NewGuid().ToString('N'))
+    $null = [IO.Directory]::CreateDirectory($copy)
+    [IO.File]::Copy($path, (Join-Path $copy 'P9876.json'))
+    [IO.File]::Copy("$path.sha256", (Join-Path $copy 'P9876.json.sha256'))
+    $duplicates = Get-MethodReplayFiles $root 3>$null
+    if ($duplicates.Contains('P9876')) { throw 'Silently selected one of two ambiguous runs.' }
+} finally {
+    if ((Resolve-Path -LiteralPath $root).ProviderPath -ne $root -or
+        [IO.Path]::GetDirectoryName($root) -ne [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath($temp))) {
+        throw 'Unexpected local replay test directory.'
+    }
+    Remove-Item -LiteralPath $root -Recurse -Force
+}
 $archive.runs[0].metrics.first_paint_ms[0] = 0
 $archive.warmups[0].cohort[0] = 0
 if ((Json $record) -cne $original) { throw 'Archive shares mutable arrays with input.' }
 
 Assert-Rejected 'incomplete' { param($r) $r.status = 'running' }
+Assert-Rejected 'freeform method' { param($r) $r.method = 'PRIVATE_NOTE' }
 Assert-Rejected 'invalid live order' { param($r) $r.runs = $r.runs[1,0,2,3] }
 Assert-Rejected 'existing archive' {
     param($r)

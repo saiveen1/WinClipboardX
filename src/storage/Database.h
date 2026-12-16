@@ -138,13 +138,13 @@ public:
 
 private:
     friend class HistoryRepository;
-    enum class HistoryWrite { InsertText, RefreshCapturedText };
-    struct PendingHistoryWrite {
-        const HistoryWrite kind;
+    enum class HistorySql { InsertText, RefreshCapturedText, FingerprintCandidates };
+    struct PendingHistoryStatement {
+        const HistorySql kind;
         Statement statement;
     };
-    PendingHistoryWrite TakeHistoryWrite(HistoryWrite kind);
-    void ReturnHistoryWrite(PendingHistoryWrite write) noexcept;
+    PendingHistoryStatement TakeHistoryStatement(HistorySql kind);
+    void ReturnHistoryStatement(PendingHistoryStatement pending) noexcept;
 
     static std::unique_ptr<Database> OpenAndInitialize(
         const std::wstring& location,
@@ -164,8 +164,8 @@ private:
     // Keep the callback slot stable across moves and replacement of the active job.
     std::shared_ptr<DatabaseCancellation> cancellation_ = std::make_shared<DatabaseCancellation>();
     std::shared_ptr<InspectionFiles> inspection_;
-    std::mutex historyWriteMutex_;
-    std::array<std::optional<Statement>, 2> idleHistoryWrites_{};
+    std::mutex historyStatementMutex_;
+    std::array<std::optional<Statement>, 3> idleHistoryStatements_{};
 };
 
 }  // namespace winclipboardx

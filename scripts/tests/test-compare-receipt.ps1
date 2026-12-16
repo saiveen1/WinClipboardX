@@ -8,10 +8,12 @@ function Write-IngestRequest([string]$Filter = 'performance replay isolated inge
         ConvertTo-Json -Compress | Set-Content -LiteralPath $requestFile
 }
 
-function Write-IngestLog([int]$WorkerPid = 4242, [switch]$Duplicate, [string[]]$Summaries = $doctest) {
-    $line = '[ingest-samples] ' + (ConvertTo-Json -InputObject $samples -Compress)
+function Write-IngestLog([int]$WorkerPid = 4242, [switch]$Duplicate, [string[]]$Summaries = $doctest, [switch]$File) {
+    $marker = if ($File) { '[ingest-file-samples] ' } else { '[ingest-samples] ' }
+    $line = $marker + (ConvertTo-Json -InputObject $samples -Compress)
     @(
         "[worker] started pid=$WorkerPid"
+        if ($File) { '[ingest-file-profile] wal 2 4 2' }
         $line
         if ($Duplicate) { $line }
         $Summaries
@@ -54,6 +56,8 @@ try {
             $samples["${operation}_${size}_ms"] = @(0, 1.25, 2, 4, 3, 5, $samples.Count)
         }
     }
+    $samples.peak_working_set_bytes = @(8192)
+    $samples.peak_commit_bytes = @(16384)
     Write-IngestRequest
     Write-IngestLog
     [IO.File]::WriteAllText($exitFile, '0')
@@ -102,11 +106,42 @@ try {
     Write-IngestLog
     Assert-ReceiptRejected 'incomplete sample group'
     $samples.repeat_2097152_ms = $original
+    $samples.peak_commit_bytes = @(0)
+    Write-IngestLog
+    Assert-ReceiptRejected 'empty ingest peak'
+    $samples.peak_commit_bytes = @(16384)
     Write-IngestLog
 
     Write-IngestRequest -Filter 'unrelated regression'
     Assert-ReceiptRejected 'wrong regression filter'
+    $options.Workload = 'IngestFile'
     Write-IngestRequest
+    Assert-ReceiptRejected 'memory request for a file test'
+    Write-IngestRequest -Filter 'performance replay isolated file ingest'
+    Assert-ReceiptRejected 'memory results for a file test'
+    Write-IngestLog -File
+    Assert-ReceiptRejected 'unexpected file groups'
+    foreach ($size in 262144,2097152) {
+        $samples.Remove("insert_$($size)_ms")
+        $samples.Remove("repeat_$($size)_ms")
+    }
+    $samples.Remove('peak_working_set_bytes')
+    $samples.Remove('peak_commit_bytes')
+    Write-IngestLog -File
+    Assert-ReceiptRejected 'missing file thread cycles'
+    foreach ($size in 128,8192) {
+        $samples["insert_$($size)_mcycles"] = @(1..7)
+        $samples["repeat_$($size)_mcycles"] = @(1..7)
+    }
+    Write-IngestLog -File
+    $disk = Read-ComparisonReceipt @options
+    if ($disk.metrics.Count -ne 8 -or ($disk.cohort -join ',') -cne '128,8192,4,2,2') { throw 'Unexpected file receipt.' }
+    [IO.File]::WriteAllText($log,[IO.File]::ReadAllText($log).Replace('wal 2 4 2','wal 2 64 8'))
+    Assert-ReceiptRejected 'wrong file batch sizes'
+    Write-IngestLog -File
+    Add-Content -LiteralPath $log -Value '[ingest-samples] {}'
+    Assert-ReceiptRejected 'mixed memory and file evidence'
+    Write-IngestLog -File
     [IO.File]::WriteAllText($binary, 'changed inert test file')
     Assert-ReceiptRejected 'binary digest mismatch'
 } finally {

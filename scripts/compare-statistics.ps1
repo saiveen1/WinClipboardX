@@ -1,6 +1,18 @@
 #requires -Version 7.0
 
 function Get-ComparisonStatistics($Runs, [switch]$RecordedOrder, [switch]$FirstB) {
+    function Test-CompletedPrime($Run) {
+        if ($Run.Contains('prime_starts') -or $Run.Contains('prime_returns')) {
+            $starts = $Run['prime_starts']
+            $returns = $Run['prime_returns']
+            return ($starts -is [int] -or $starts -is [long]) -and ($returns -is [int] -or $returns -is [long]) -and
+                $returns -gt 0 -and $returns -eq $starts
+        }
+        # Older probes also recorded zero when no prime returned.
+        $first = $Run['metrics']['first_prime_ms']
+        return $first -is [array] -and $first.Length -eq 1 -and $first[0] -gt 0
+    }
+
     function Get-SortedMedian($Values) {
         $middle = $Values.Count -shr 1
         if ($Values.Count % 2) { return $Values[$middle] }
@@ -62,6 +74,7 @@ function Get-ComparisonStatistics($Runs, [switch]$RecordedOrder, [switch]$FirstB
     $numericTypes = [byte], [sbyte], [int16], [uint16], [int], [uint32], [long], [uint64],
         [System.Numerics.BigInteger], [single], [double], [decimal]
     foreach ($key in $Runs[0]['metrics'].psbase.Keys) {
+        $prime = $key -cin 'first_prime_ms','first_post_prime_ms'
         $pool = @{ A = [Collections.Generic.List[double]]::new(); B = [Collections.Generic.List[double]]::new() }
         $medians = @{}
         $faster = $tied = $slower = 0
@@ -82,6 +95,13 @@ function Get-ComparisonStatistics($Runs, [switch]$RecordedOrder, [switch]$FirstB
                 }
                 $values[$j] = $sample
             }
+            # Validate both runs even when one unfinished prime excludes this pair from both timings.
+            if ($prime) {
+                if ($i % 2 -eq 0) {
+                    $includePair = (Test-CompletedPrime $Runs[$i]) -and (Test-CompletedPrime $Runs[$i + 1])
+                }
+                if (!$includePair) { continue }
+            }
             $pool[$arm].AddRange($values)
             [array]::Sort($values)
             $medians[$arm] = Get-SortedMedian $values
@@ -94,6 +114,11 @@ function Get-ComparisonStatistics($Runs, [switch]$RecordedOrder, [switch]$FirstB
             }
         }
 
+        $pairs = $faster + $tied + $slower
+        if (!$pairs) {
+            $result.Remove($key)
+            continue
+        }
         $baseline = Get-ArmSummary $pool.A
         $candidate = Get-ArmSummary $pool.B
         $result[$key] = [ordered]@{
@@ -101,7 +126,7 @@ function Get-ComparisonStatistics($Runs, [switch]$RecordedOrder, [switch]$FirstB
             candidate = $candidate
             median_change_percent = Get-PercentChange $baseline.median $candidate.median
             p95_change_percent = Get-PercentChange $baseline.p95 $candidate.p95
-            pairs = $Runs.Length -shr 1
+            pairs = $pairs
             faster_pairs = $faster
             tied_pairs = $tied
             slower_pairs = $slower

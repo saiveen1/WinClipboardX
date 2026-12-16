@@ -12,6 +12,7 @@ function ConvertTo-ComparisonArchive($Record, [string]$Experiment) {
         workload=$Record.workload; scope=$Record.scope; pairs=$Record.pairs; order='recorded'
         sources=[ordered]@{}
     }
+    if ($Record.Contains('method')) { $archive.method_key = $Record.method }
     foreach ($arm in 'A','B') {
         $source = $Record.sources[$arm]
         $identity = [ordered]@{ commit=$source.commit; tree=$source.tree }
@@ -29,10 +30,15 @@ function ConvertTo-ComparisonArchive($Record, [string]$Experiment) {
             if ($digest -isnot [string]) { throw 'Missing verified worker log digest.' }
             $metrics = [ordered]@{}
             foreach ($key in $run.metrics.psbase.Keys) { $metrics[$key] = $run.metrics[$key].Clone() }
-            [ordered]@{
+            $entry = [ordered]@{
                 arm=$run.arm; binary_sha256=$run.binary_sha256; worker=$digest
                 cohort=$run.cohort.Clone(); metrics=$metrics; budgets_met=$run['budgets_met']
             }
+            if ($Record.workload -ceq 'Search') {
+                $entry.prime_starts = $run.prime_starts
+                $entry.prime_returns = $run.prime_returns
+            }
+            $entry
         })
     }
 

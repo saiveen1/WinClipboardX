@@ -34,10 +34,14 @@ function ConvertTo-ComparisonHtml($Record, $Summary) {
     foreach ($n in 128,8192,262144,2097152) {
         $labels["insert_$($n)_ms"] = "首次写入 · $n 单元"
         $labels["repeat_$($n)_ms"] = "重复写入 · $n 单元"
+        $labels["insert_$($n)_mcycles"] = "首次写入线程 · $n 单元"
+        $labels["repeat_$($n)_mcycles"] = "重复写入线程 · $n 单元"
     }
     $columns = foreach ($key in $labels.psbase.Keys) {
         if ($Summary.metrics.psbase.Keys -cnotcontains $key) { continue }
-        $unit, $scale = if ($key.EndsWith('_bytes')) { 'MiB', 1MB } else { 'ms', 1 }
+        $unit, $scale = if ($key.EndsWith('_bytes')) { 'MiB', 1MB }
+            elseif ($key.EndsWith('_mcycles')) { '百万周期', 1 }
+            else { 'ms', 1 }
         @{ Key=$key; Scale=$scale; Label="$($labels[$key]) <small>$unit</small>" }
     }
 
@@ -53,12 +57,14 @@ function ConvertTo-ComparisonHtml($Record, $Summary) {
             $ma, $mb = [int]$Summary.budget_misses.A, [int]$Summary.budget_misses.B
             $tone = if ($ma + $mb) { 'bad' } else { '' }
             $budget = "<p class='notice $tone'><b>超预算进程数　A $ma　B $mb</b>　按各进程的 P95 单独判定，汇总 P95 可能掩盖单次超限。</p>"
+            $budget += "<p>首次预取完整返回的对照共 $([int]$Summary.metrics.first_prime_ms.pairs) 对。未完成的预取不参与两项预取耗时比较，首屏和预览仍保留全部样本。</p>"
         }
         Capture {
             $title = '采集计算'
             $scope = "活动库只读 · 每次合计 $([int]$group[1]) 篇长文本，共 $([long]$group[2]) 个 UTF-16 单元 · 进程峰值取首个样本"
         }
         Ingest { $title = '文本写入'; $scope = '隔离内存数据库 · 四组生成文本，长度以 UTF-16 单元计 · 每组各测 7 次' }
+        IngestFile { $title = '文件库文本写入'; $scope = "一次性文件库 · WAL · synchronous=$([int]$group[4]) · 每批 4 × 128 或 2 × 8192 个 UTF-16 单元，分别测 7 次 · 关闭后只读重开验证" }
     }
     $rows = foreach ($col in $columns) {
         $m = $Summary.metrics[$col.Key]
@@ -75,6 +81,7 @@ function ConvertTo-ComparisonHtml($Record, $Summary) {
         $tone, $status = '', ''
         if ($Summary.workload -eq 'Search') {
             if ($run.budgets_met) { $status = '预算内' } else { $tone = 'bad'; $status = '超出预算' }
+            if ($run.Contains('prime_returns')) { $status += " · 预取返回 $([int]$run.prime_returns)/$([int]$run.prime_starts)" }
         }
         $values = foreach ($col in $columns) {
             $samples = foreach ($x in $run.metrics[$col.Key]) { Format-Reading $x $col.Scale }

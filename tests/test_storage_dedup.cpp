@@ -267,6 +267,48 @@ TEST_CASE("exact text ID lookup verifies packed collisions and orders multiple c
     }
 }
 
+TEST_CASE("exact text ID lookup releases candidate reads and sees changes from another connection") {
+    auto db = Database::OpenInMemory();
+    auto other = db->Clone();
+    REQUIRE(other);
+    HistoryRepository history(*db), writer(*other);
+    const std::wstring body(4096, L'x');
+    const FingerprintedText packed(body);
+    const auto original = history.InsertText(packed, false, 10);
+    REQUIRE(ReadScalar(*db, L"SELECT length(text_z) > 0 FROM history_items") == 1);
+    REQUIRE(history.FindExactTextId(packed) == original);
+    writer.RefreshCapturedText(original, 20);
+
+    db->Execute("BEGIN IMMEDIATE");
+    const auto pinned = history.InsertText(packed, true, 5);
+    REQUIRE(pinned != original);
+    REQUIRE(history.FindExactTextId(packed) == pinned);
+    db->Execute("ROLLBACK");
+
+    // Write before the next lookup can reset a cursor left on the second candidate.
+    writer.RefreshCapturedText(original, 30);
+    const std::wstring left(L"a\0b", 3), right(L"a\0c", 3);
+    const FingerprintedText hit(left), miss(right);
+    REQUIRE_FALSE(history.FindExactTextId(hit));
+    const auto raw = writer.InsertText(hit, false, 40);
+    REQUIRE(history.FindExactTextId(hit) == raw);
+
+    // A stale body binding would accept this forged key despite the different suffix.
+    auto change = other->Prepare(L"UPDATE history_items SET dedup_key=? WHERE id=?");
+    change.Bind(1, miss.key);
+    change.Bind(2, raw);
+    REQUIRE(change.ExecuteChanges() == 1);
+    REQUIRE_FALSE(history.FindExactTextId(miss));
+    REQUIRE(writer.DeleteById(raw));
+
+    REQUIRE(history.FindExactTextId(packed) == original);
+    other->Execute("CREATE INDEX candidate_rank ON history_items(order_rank)");
+    REQUIRE(history.FindExactTextId(packed) == original);
+    REQUIRE(writer.DeleteById(original));
+    REQUIRE_FALSE(history.FindExactTextId(packed));
+    other->Execute("DROP INDEX candidate_rank");
+}
+
 TEST_CASE("exact text ID lookup preserves raw SQLite equality and schema compatibility") {
     for (const auto encoding : {"PRAGMA encoding='UTF-8'", "PRAGMA encoding='UTF-16le'", "PRAGMA encoding='UTF-16be'"}) {
         INFO("encoding=" << std::string(encoding));

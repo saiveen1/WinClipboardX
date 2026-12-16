@@ -2,7 +2,7 @@
 # Offline only. No check in this file launches an executable or opens a store.
 $ErrorActionPreference = 'Stop'
 $scripts = Split-Path -Parent $PSScriptRoot
-foreach ($component in 'statistics','receipt','integrity','archive','sources','methods','methods-html') {
+foreach ($component in 'statistics','receipt','integrity','archive','sources','methods','methods-html','json') {
     $messages = @(& (Join-Path $PSScriptRoot "test-compare-$component.ps1"))
     if ($messages.Count -ne 1 -or $messages[0] -cne "[comparison $component] PASS") {
         throw "Missing verified $component marker."
@@ -24,7 +24,8 @@ foreach ($id in 'P199','P200','P220','P221') {
 foreach ($id in $archives.BaseName) {
     $path = Join-Path $root "benchmarks/replays/$id.json"
     if ($rows.id -cnotcontains $id) { throw "Missing method for $id." }
-    $report = Read-ComparisonManifest $path -CatalogId $id
+    $item = $rows | Where-Object id -CEQ $id
+    $report = Read-ComparisonManifest $path -CatalogId $id -CatalogMethod $item.method
     $record = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json -AsHashtable
     $stats = Get-ComparisonSummary $record
     $page = ConvertTo-ComparisonHtml $record $stats

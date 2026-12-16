@@ -68,6 +68,46 @@ try {
     [IO.File]::WriteAllText($example,'{}')
     [IO.File]::WriteAllText("$example.sha256",'f'*64)
     Assert-SourceFailure 'checksum mismatch' { Read-ComparisonManifest $example }
+
+    # Stand in for a timed-out worker with this process and inert exit files.
+    $builds = [IO.Directory]::CreateDirectory((Join-Path $root 'builds')).FullName
+    $key = 'A-0123456789abcdef'
+    $worker = [guid]::NewGuid().ToString()
+    $marker = Join-Path $builds 'comparison.worker'
+    $run = [IO.Directory]::CreateDirectory((Join-Path $builds "$key/out/checks/$worker")).FullName
+    Assert-ComparisonIdle $builds
+    Assert-SourceFailure 'cannot record' { Set-ComparisonWorker $builds '../outside' $worker $PID }
+    Assert-SourceFailure 'cannot record' { Set-ComparisonWorker $builds $key ([guid]::Empty) $PID }
+    Set-ComparisonWorker $builds $key $worker $PID
+    Assert-SourceFailure 'previous comparison worker' { Assert-ComparisonIdle $builds }
+    Assert-SourceFailure 'previous comparison worker' { Set-ComparisonWorker $builds $key ([guid]::NewGuid()) $PID }
+    foreach ($wrong in "B-0123456789abcdef/out/checks/$worker", "$key/out/checks/$([guid]::NewGuid())") {
+        $null = [IO.Directory]::CreateDirectory((Join-Path $builds $wrong))
+        [IO.File]::WriteAllText((Join-Path $builds "$wrong/exit-$PID.txt"), '0')
+    }
+    [IO.File]::WriteAllText((Join-Path $run "exit-0$PID.txt"), '0')
+    Assert-SourceFailure 'previous comparison worker' { Assert-ComparisonIdle $builds }
+    $exitFile = Join-Path $run "exit-$PID.txt"
+    [IO.File]::WriteAllText($exitFile, 'unfinished')
+    Assert-SourceFailure 'previous comparison worker' { Assert-ComparisonIdle $builds }
+    [IO.File]::WriteAllText($exitFile, '1')
+    Assert-ComparisonIdle $builds
+    if ([IO.File]::Exists($marker)) { throw 'Completed worker marker was not cleared.' }
+
+    # A successful warmup can be followed by another worker under the same lock.
+    [IO.File]::WriteAllText($exitFile, '0')
+    Set-ComparisonWorker $builds $key $worker $PID
+    Set-ComparisonWorker $builds $key ([guid]::NewGuid()) $PID
+    $saved = [IO.File]::ReadAllText($marker)
+    [IO.File]::WriteAllText($marker, $saved.TrimEnd())
+    Assert-SourceFailure 'previous comparison worker' { Assert-ComparisonIdle $builds }
+    [IO.File]::WriteAllText($marker, $saved.Replace($key, '../outside'))
+    Assert-SourceFailure 'previous comparison worker' { Assert-ComparisonIdle $builds }
+    [IO.File]::WriteAllText($marker, ($saved -replace 'started=[0-9]+$', 'started=0'))
+    Assert-SourceFailure 'previous comparison worker' { Assert-ComparisonIdle $builds }
+    [IO.File]::WriteAllText($marker, ($saved -replace 'started=[0-9]+$', "started=$([datetime]::UnixEpoch.Ticks)"))
+    Assert-ComparisonIdle $builds
+    if ([IO.File]::Exists($marker)) { throw 'Reused PID blocked a subsequent comparison.' }
 } finally {
     if ((Resolve-Path -LiteralPath $root).ProviderPath -ne $root -or
         [IO.Path]::GetDirectoryName($root) -ne [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath($base))) {
