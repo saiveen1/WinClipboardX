@@ -667,6 +667,23 @@ Database::PendingHistoryStatement Database::TakeHistoryStatement(HistorySql kind
     throw std::logic_error("Unknown history statement");
 }
 
+void Database::BindHistoryInsertBody(Statement& insert, const std::wstring& body) {
+    // The regular binder handles the local BOM escape buffer and size errors.
+    // Only borrow bodies above the 256 KiB side-frame threshold.
+    if (body.size() <= 256 * 1024 / sizeof(wchar_t) || body.front() == 0xfeff || body.front() == 0xfffe ||
+        body.size() > static_cast<size_t>(std::numeric_limits<int>::max()) / sizeof(wchar_t)) {
+        insert.Bind(2, body);
+        return;
+    }
+
+    // SQLITE_STATIC borrows the unchanged FingerprintedText body. InsertText
+    // clears bindings before caching the statement or finalizes it on failure,
+    // both within the caller's lifetime. Keep the explicit length across NULs.
+    const auto rc = GetApi().bind_text16(insert.handle_, 2, body.c_str(),
+                                        static_cast<int>(body.size() * sizeof(wchar_t)), nullptr);
+    if (rc != kSqliteOk) throw MakeError(insert.databaseHandle_, "Failed to bind SQLite text value");
+}
+
 void Database::ReturnHistoryStatement(PendingHistoryStatement pending) noexcept {
     try {
         pending.statement.Reset(); // Close any remaining cursor and clear every binding before reuse.

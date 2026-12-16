@@ -144,6 +144,9 @@ private:
         Statement statement;
     };
     PendingHistoryStatement TakeHistoryStatement(HistorySql kind);
+    // The source must outlive the checked-out insert and stay unchanged until its bindings are cleared.
+    static void BindHistoryInsertBody(Statement& insert, const std::wstring& body);
+    static void BindHistoryInsertBody(Statement&, const std::wstring&&) = delete;
     void ReturnHistoryStatement(PendingHistoryStatement pending) noexcept;
 
     static std::unique_ptr<Database> OpenAndInitialize(

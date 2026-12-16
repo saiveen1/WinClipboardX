@@ -217,7 +217,7 @@ long long HistoryRepository::InsertText(const FingerprintedText& text, const boo
     auto write = db_.TakeHistoryStatement(Database::HistorySql::InsertText);
     auto& insert = write.statement;
     insert.Bind(1, std::wstring(ToStorageValue(ItemKind::Text)));
-    insert.Bind(2, text.body);
+    Database::BindHistoryInsertBody(insert, text.body);
     insert.Bind(3, nullptr);
     insert.Bind(4, nullptr);
     insert.Bind(5, nullptr);

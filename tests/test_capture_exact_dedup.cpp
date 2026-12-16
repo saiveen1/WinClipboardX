@@ -4,9 +4,12 @@
 #include "app/RuntimeServices.h"
 #include "core/ContentFingerprint.h"
 #include "core/PasteService.h"
+#include "core/SearchNormalizer.h"
 #include "storage/FavoritesRepository.h"
+#include "storage/Schema.h"
 
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -76,6 +79,106 @@ TEST_CASE("exact capture retains case whitespace line endings and differences be
     }
     HistoryRepository history(*database);
     CHECK(history.ListPage(0, 1, L"").totalCount == static_cast<int>(values.size()));
+}
+
+TEST_CASE("exact capture long inserts match copied SQLite bindings in every store encoding") {
+    for (const auto encoding : {"PRAGMA encoding='UTF-8'", "PRAGMA encoding='UTF-16le'", "PRAGMA encoding='UTF-16be'"}) {
+        INFO(encoding);
+        auto db = Database::OpenInMemory({DatabaseOpenMode::ReadWriteCreate, false});
+        db->Execute(encoding);
+        EnsureSchema(*db);
+        ClipboardCaptureService capture(*db);
+        HistoryRepository history(*db);
+        const auto check = [&](size_t units, wchar_t first, wchar_t last) {
+            CAPTURE(units);
+            CAPTURE(static_cast<unsigned>(first));
+            CAPTURE(static_cast<unsigned>(last));
+            std::wstring body(units, L'a');
+            for (size_t i = 31; i < units; i += 32) body[i] = L' ';
+            body.front() = first;
+            body.replace(65535, 2, L"\U0001f642");
+            body[65540] = L'\0';
+            body.back() = last;
+            // The temporary owner goes away immediately after capture.
+            const auto result = capture.IngestText(std::wstring(body), 10);
+            REQUIRE(result.inserted);
+            REQUIRE(db->IsAutocommit());
+
+            // A normal public bind must still take a copy. Exercise the same
+            // storage triggers with a separate key, including raw fallbacks.
+            auto control = db->Prepare(L"INSERT INTO history_items(item_kind,text_content,dedup_key,search_terms,"
+                                       L"order_rank,created_at,updated_at) VALUES('text',?1,'control',?2,10,10,10)");
+            auto source = body;
+            control.Bind(1, source);
+            source.back() = L'!';
+            control.Bind(2, SearchNormalizer::BuildIndexTerms(body));
+            control.Execute();
+            const auto reference = db->LastInsertRowId();
+            REQUIRE(reference != result.historyId);
+            auto match = db->Prepare(
+                L"SELECT typeof(a.text_content)=typeof(b.text_content),"
+                L"CAST(a.text_content AS BLOB) IS CAST(b.text_content AS BLOB),a.text_z IS b.text_z,"
+                L"af.frame IS bf.frame,am.bits IS bm.bits,am.blocks IS bm.blocks,"
+                L"a.search_terms=b.search_terms,a.dedup_key=?3,af.frame IS NOT NULL "
+                L"FROM history_items a JOIN history_items b ON b.id=?2 "
+                L"LEFT JOIN history_bodies af ON af.doc=a.id LEFT JOIN history_bodies bf ON bf.doc=b.id "
+                L"JOIN history_body_screen am ON am.doc=a.id JOIN history_body_screen bm ON bm.doc=b.id "
+                L"WHERE a.id=?1");
+            match.Bind(1, result.historyId);
+            match.Bind(2, reference);
+            match.Bind(3, ContentFingerprint::ForText(body));
+            REQUIRE(match.Step());
+            for (int column = 0; column < 8; ++column) {
+                CAPTURE(column);
+                CHECK(match.ColumnInt(column) == 1);
+            }
+            const auto full = history.ReadPreviewText(result.historyId);
+            REQUIRE(full);
+            CHECK(bool(full == history.ReadPreviewText(reference)));
+            // A native SQLite projection can normalize unusual inputs.
+            if (first == L'a' && last == L'\u672b') {
+                CHECK(bool(*full == body));
+                CHECK(match.ColumnInt(8) == (units > 131072));
+            }
+        };
+        check(131073, L'a', L'\u672b');
+        check(131072, L'a', L'\u672b');
+        check(180000, 0xfeff, L'x');
+        check(180000, 0xfffe, L'y');
+        check(180000, L'a', 0xd800);
+    }
+}
+
+TEST_CASE("exact capture long inserts release their source on abort and rebind after rollback") {
+    auto db = Database::OpenInMemory({DatabaseOpenMode::ReadWriteCreate, false});
+    db->Execute("PRAGMA encoding='UTF-16le'");
+    EnsureSchema(*db);
+    ClipboardCaptureService capture(*db);
+    HistoryRepository history(*db);
+    std::wstring original(180000, L'x');
+    original[10] = L'\0';
+    auto input = original;
+    const auto first = capture.IngestText(input, 10);
+    REQUIRE(first.inserted);
+    // Force reprepare of the idle insert, then fail while its body is bound.
+    db->Execute("CREATE TRIGGER reject_long BEFORE INSERT ON history_items WHEN NEW.created_at=20 "
+                "BEGIN SELECT RAISE(ABORT, 'synthetic failure'); END");
+    input.back() = L'y';
+    REQUIRE_THROWS_AS(capture.IngestText(input, 20), std::runtime_error);
+    REQUIRE(db->IsAutocommit());
+    REQUIRE_FALSE(history.FindExactTextId(FingerprintedText(input)));
+    const auto retry = capture.IngestText(input, 30);
+    REQUIRE(retry.inserted);
+    REQUIRE(retry.historyId != first.historyId);
+    const auto expected = input;
+    std::wstring{}.swap(input);
+    const auto shortRow = capture.IngestText(L"short", 40);
+    REQUIRE(shortRow.inserted);
+    CHECK(bool(history.ReadPreviewText(first.historyId) == original));
+    CHECK(bool(history.ReadPreviewText(retry.historyId) == expected));
+    const auto repeat = capture.IngestText(expected, 50);
+    CHECK(repeat.updatedExisting);
+    CHECK(repeat.historyId == retry.historyId);
 }
 
 TEST_CASE("exact capture lookup respects an uncommitted pinned duplicate and caller rollback") {
