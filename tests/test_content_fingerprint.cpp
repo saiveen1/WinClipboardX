@@ -145,14 +145,19 @@ TEST_CASE("streamed fingerprints resume ASCII runs after isolated Unicode and lo
         CheckFingerprintBytes(text, bytes);
     }
 
-    // Leave the retry loop at each possible scalar flush position. Exercise
-    // failed and successful retries immediately before a dense CJK suffix.
-    for (size_t offset : {4092u, 4093u, 4094u, 4095u, 4096u}) {
+    // Start with a full ASCII group so the first mixed group enters recovery.
+    // Put the next group at byte 4059, 4060 or 4061, straddling the last
+    // retry boundary, then check scalar flush positions around byte 4096.
+    for (size_t offset : {4059u, 4060u, 4061u, 4092u, 4093u, 4094u, 4095u, 4096u}) {
         for (size_t gap : {0u, 15u, 16u, 17u}) {
             CAPTURE(offset);
             CAPTURE(gap);
-            auto text = L"\u4e2d" + std::wstring(offset - 3, L'b') + L"\U0001f600" + std::wstring(gap, L'c');
-            auto bytes = "\xe4\xb8\xad" + std::string(offset - 3, 'b') + "\xf0\x9f\x98\x80" + std::string(gap, 'c');
+            const auto lead = 16 + (offset - 3) % 16;
+            const auto run = offset - lead - 3; // Multiple of 16, so the emoji starts the failed group.
+            auto text = std::wstring(lead, L'a') + L'\u4e2d' + std::wstring(run, L'b') +
+                        L"\U0001f600" + std::wstring(gap, L'c');
+            auto bytes = std::string(lead, 'a') + "\xe4\xb8\xad" + std::string(run, 'b') +
+                         "\xf0\x9f\x98\x80" + std::string(gap, 'c');
             text.append(4096, L'\u7cd6');
             for (size_t j = 0; j < 4096; ++j) bytes += "\xe7\xb3\x96";
             CheckFingerprintBytes(text, bytes);
