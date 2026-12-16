@@ -24,6 +24,14 @@ inline const wchar_t* BodyFrameSql(BodyStore store) {
         L"WHERE doc=history_items.id), X'') ELSE text_z END";
 }
 
+// Single-item reads project this value and a separate text_z IS NULL flag.
+// A legacy text_content BLOB is still a raw column, even if it resembles a frame.
+inline std::wstring StoredBodySql(bool packed, BodyStore store) {
+    if (!packed) return L"COALESCE(text_content, '')";
+    return std::wstring(L"CASE WHEN text_z IS NULL THEN COALESCE(text_content, '') ELSE ") +
+           BodyFrameSql(store) + L" END";
+}
+
 inline std::wstring LogicalBodySql(bool packed, BodyStore store, const wchar_t* raw = L"text_content") {
     if (!packed) return raw;
     return std::wstring(L"CASE WHEN text_z IS NULL THEN ") + raw + L" ELSE wc_unpack(" + BodyFrameSql(store) + L") END";

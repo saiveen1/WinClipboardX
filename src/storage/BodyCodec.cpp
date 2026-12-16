@@ -702,7 +702,50 @@ void VisitBodyChunks(Frame packed, size_t bytes, Check check, Consume consume) {
     check();
 }
 
+// ReturnText escapes a leading BOM. Some SQLite builds normalize noncharacters
+// on conversion. This text has already passed the full UTF-16 validation.
+bool NeedsSqlTextConversion(std::wstring_view text) {
+    if (!text.empty() && text.front() == 0xfeff) return true;
+    size_t i = 0;
+#if defined(__SSE2__) || defined(_M_X64)
+    for (; text.size() - i >= 8; i += 8) {
+        __m128i block;
+        std::memcpy(&block, text.data() + i, sizeof(block));
+        // Only DFFE, DFFF, FFFE and FFFF become FFFF when bits 13 and 0
+        // are set. Also test the 32 consecutive noncharacters at FDD0.
+        const auto ends = _mm_cmpeq_epi16(_mm_or_si128(block, _mm_set1_epi16(0x2001)), _mm_set1_epi16(-1));
+        const auto range = _mm_sub_epi16(block, _mm_set1_epi16(static_cast<short>(0xfdd0)));
+        const auto reserved = _mm_cmpeq_epi16(_mm_srli_epi16(range, 5), _mm_setzero_si128());
+        if (_mm_movemask_epi8(_mm_or_si128(ends, reserved))) break;
+    }
+#endif
+    for (; i < text.size(); ++i) {
+        const auto ch = text[i];
+        if (ch < 0xdffe) continue;
+        if (ch >= 0xfffe || (ch >= 0xfdd0 && ch <= 0xfdef)) return true;
+        // The last two scalars of each supplementary plane end in FFFE/FFFF.
+        if (ch <= 0xdfff && i && (text[i - 1] & 0x3f) == 0x3f) return true;
+    }
+    return false;
+}
+
 } // namespace
+
+std::wstring DecodeStoredBody(Database& db, std::string_view frame) {
+    const Frame packed{reinterpret_cast<const unsigned char*>(frame.data()), frame.size()};
+    const auto bytes = RawSize(packed);
+    // Leave extreme sizes to SQLite's result limits (up to three UTF-8 bytes per unit).
+    if (bytes / sizeof(wchar_t) <= kMaxBytes / 3) {
+        auto text = Unpack(packed, bytes);
+        if (!NeedsSqlTextConversion(text)) return text;
+    }
+    // Drop the temporary before the rare fallback. Use the same pinned bytes,
+    // without looking up the row again or guessing the engine's conversion rules.
+    auto original = db.Prepare(L"SELECT wc_unpack(?)");
+    original.BindBlob(1, frame);
+    Require(original.Step(), "Missing decoded body");
+    return original.ColumnText(0);
+}
 
 bool BodyFrameEquals(std::string_view frame, std::wstring_view expected,
                      const std::function<bool()>& cancelled, const BodyFrameRefill& refill) {

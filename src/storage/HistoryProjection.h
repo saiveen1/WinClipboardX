@@ -5,13 +5,15 @@
 #include "storage/HistoryBodySql.h"
 #include "storage/SearchPreview.h"
 
+#include <utility>
+
 namespace winclipboardx {
 
-inline HistoryItem ReadHistoryItem(Database::Statement& row) {
+inline HistoryItem ReadHistoryItem(Database::Statement& row, std::wstring body) {
     HistoryItem item;
     item.id = row.ColumnInt64(0);
     item.kind = ItemKindFromStorage(row.ColumnText(1));
-    item.textContent = row.ColumnText(2);
+    item.textContent = std::move(body);
     item.imageRelPath = row.ColumnText(3);
     item.thumbRelPath = row.ColumnText(4);
     item.legacyContentType = row.ColumnText(5);
@@ -29,12 +31,17 @@ inline HistoryItem ReadHistoryItem(Database::Statement& row) {
     return item;
 }
 
+inline HistoryItem ReadHistoryItem(Database::Statement& row) {
+    return ReadHistoryItem(row, row.ColumnText(2));
+}
+
 inline std::wstring HistorySearchPreviewSql(bool packed, std::wstring_view query, const wchar_t* body) {
     return SearchPreviewSql({body, L"image_rel_path", L"thumb_rel_path"}, query,
                             packed ? BodyFrameSql(BodyStore::History) : nullptr);
 }
 
-inline std::wstring HistoryRowSql(const std::wstring& text, const std::wstring& preview, bool clipped, bool indexedMetadata) {
+inline std::wstring HistoryRowSql(const std::wstring& text, const std::wstring& preview, bool clipped,
+                                  bool indexedMetadata, bool includeRawFlag = false) {
     const auto dedupKey = clipped ? L"''" : L"COALESCE(dedup_key, '')";
     const auto metadata = indexedMetadata ? L"?4, paste_count, ?5, ?6, ?7" : L"is_pinned, paste_count, order_rank, created_at, updated_at";
     return
@@ -42,7 +49,7 @@ inline std::wstring HistoryRowSql(const std::wstring& text, const std::wstring& 
         L"COALESCE(thumb_rel_path, ''), COALESCE(legacy_content_type, ''), COALESCE(source_app, ''), "
         + dedupKey + L", " + metadata + L", "
         L"COALESCE(imported_legacy_id, 0), COALESCE(imported_legacy_uuid, ''), " +
-        preview + L" FROM history_items ";
+        preview + (includeRawFlag ? L", text_z IS NULL FROM history_items " : L" FROM history_items ");
 }
 
 inline std::wstring HistorySelectSql(bool packed, int textPreviewLength, std::wstring_view previewQuery = {},

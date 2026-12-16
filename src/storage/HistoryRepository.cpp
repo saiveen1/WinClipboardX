@@ -1229,11 +1229,16 @@ void HistoryRepository::IncrementPasteCount(const long long id, const long long 
 
 std::optional<HistoryItem> HistoryRepository::GetById(const long long id) const {
     const auto snapshot = PinPageSnapshot(db_);
-    auto statement = db_.Prepare(HistorySelectSql(HasPackedBodies(db_), 0) + L"WHERE id = ?");
+    const bool packed = HasPackedBodies(db_);
+    auto statement = db_.Prepare(HistoryRowSql(StoredBodySql(packed, BodyStore::History),
+        L"''", false, false, packed) + L"WHERE id = ?");
     statement.Bind(1, id);
     if (!statement.Step()) {
         return std::nullopt;
     }
+    // The optional raw flag follows searchPreview, preserving all column indices.
+    if (packed && !statement.ColumnInt(16))
+        return ReadHistoryItem(statement, DecodeStoredBody(db_, statement.ColumnBlob(2)));
     return ReadHistoryItem(statement);
 }
 

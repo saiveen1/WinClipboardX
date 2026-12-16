@@ -6,6 +6,7 @@
 #include "storage/Database.h"
 #include "storage/DataMaintenance.h"
 #include "storage/Schema.h"
+#include "storage/HistoryProjection.h"
 #include "storage/HistoryRepository.h"
 #include "storage/FavoritesRepository.h"
 #include <filesystem>
@@ -1026,6 +1027,156 @@ TEST_CASE("body format: incremental prime reads only needed slices and accepts e
     CHECK_THROWS_AS(prime(checkedFrame(body), capacity), std::runtime_error);
     CHECK_THROWS_AS(page(checkedFrame(body), L"conn"), std::runtime_error);
     CHECK_THROWS_AS(preview(checkedFrame(body), capacity), std::runtime_error);
+}
+
+namespace {
+void seedFullReads(Database& db) {
+    db.Execute("INSERT INTO history_items(id,item_kind,dedup_key,image_rel_path,thumb_rel_path,legacy_content_type,"
+               "source_app,is_pinned,paste_count,order_rank,created_at,updated_at,imported_legacy_id,imported_legacy_uuid) "
+               "VALUES(1,'text','key','image','thumb','legacy','app',1,7,41,42,43,44,'uuid');"
+               "INSERT INTO favorites(id,item_kind,title,image_rel_path,thumb_rel_path,order_rank,created_at,updated_at) "
+               "VALUES('f','text','title','image','thumb',1,2,3)");
+}
+
+void setFullReadBlobs(Database& db, std::string_view bytes, bool raw) {
+    for (const auto table : {L"history_items", L"favorites"}) {
+        auto row = db.Prepare(std::wstring(L"UPDATE ") + table + (raw ? L" SET text_content=?" : L" SET text_z=?"));
+        row.BindBlob(1, bytes);
+        REQUIRE(row.ExecuteChanges() == 1);
+    }
+}
+
+void moveFullReadToSide(Database& db) {
+    db.Execute("INSERT OR REPLACE INTO history_bodies(doc,frame) SELECT id,text_z FROM history_items;"
+               "UPDATE history_items SET text_z=X''");
+}
+}
+
+TEST_CASE("body format: full history and favorite paste agree with the original SQL projections") {
+    struct Encoding { const char* pragma; const wchar_t* name; };
+    const Encoding encodings[]{{"PRAGMA encoding='UTF-8'", L"UTF-8"}, {"PRAGMA encoding='UTF-16le'", L"UTF-16le"},
+                               {"PRAGMA encoding='UTF-16be'", L"UTF-16be"}};
+    for (const auto& encoding : encodings) {
+        CAPTURE(encoding.pragma);
+        auto db = Database::OpenInMemory({DatabaseOpenMode::ReadWriteCreate, false});
+        db->Execute(encoding.pragma);
+        test::CreateLegacyV5Fixture(*db);
+        {
+            auto actual = db->Prepare(L"PRAGMA encoding");
+            REQUIRE(actual.Step());
+            REQUIRE(bool(actual.ColumnText(0) == encoding.name));
+        }
+        seedFullReads(*db);
+        HistoryRepository history(*db);
+        FavoritesRepository favorites(*db);
+        const auto compare = [&](bool packed) {
+            // Keep the old whole-row SELECT as the oracle, including SQLite's
+            // own UTF-16 projection of raw BLOBs and decoded noncharacters.
+            auto old = db->Prepare(HistorySelectSql(packed, 0) + L"WHERE id=1");
+            REQUIRE(old.Step());
+            const auto item = history.GetById(1);
+            REQUIRE(item.has_value());
+            CHECK(bool(item->textContent == old.ColumnText(2)));
+            CHECK((item->id == 1 && item->kind == ItemKindFromStorage(old.ColumnText(1))));
+            CHECK((item->imageRelPath == L"image" && item->thumbRelPath == L"thumb"));
+            CHECK((item->legacyContentType == L"legacy" && item->sourceApp == L"app" && item->dedupKey == L"key"));
+            CHECK((item->pinned && item->pasteCount == 7 && item->orderRank == 41));
+            CHECK((item->createdAt == 42 && item->updatedAt == 43 && item->importedLegacyId == 44));
+            CHECK((item->importedLegacyUuid == L"uuid" && item->searchPreview.empty()));
+
+            auto favorite = db->Prepare(L"SELECT id,item_kind," + ProjectBodySql(packed, BodyStore::Favorite, 0) +
+                L",COALESCE(image_rel_path,''),COALESCE(thumb_rel_path,'') FROM favorites WHERE id='f'");
+            REQUIRE(favorite.Step());
+            const auto paste = favorites.GetForPaste(L"f");
+            REQUIRE(paste.has_value());
+            CHECK((paste->id == favorite.ColumnText(0) && paste->kind == ItemKindFromStorage(favorite.ColumnText(1))));
+            CHECK(bool(paste->textContent == favorite.ColumnText(2)));
+            CHECK((paste->imageRelPath == favorite.ColumnText(3) && paste->thumbRelPath == favorite.ColumnText(4)));
+        };
+        compare(false);
+        const auto raw = checkedFrame(sample(4096));
+        setFullReadBlobs(*db, raw, true);
+        compare(false);
+        test::MigrateV5FixtureToV6(*db);
+        REQUIRE(scalar(*db, L"SELECT typeof(text_content)='blob' AND text_z IS NULL FROM history_items") == 1);
+        REQUIRE(scalar(*db, L"SELECT typeof(text_content)='blob' AND text_z IS NULL FROM favorites") == 1);
+        compare(true); // A valid frame in text_content is still a raw BLOB.
+        setFullReadBlobs(*db, std::string_view("a\0b", 3), true);
+        compare(true);
+        db->Execute("UPDATE history_items SET text_content='short'; UPDATE favorites SET text_content='short'");
+        compare(true);
+        db->Execute("UPDATE history_items SET item_kind='image',text_content=NULL;"
+                    "UPDATE favorites SET item_kind='image',text_content=NULL");
+        compare(true);
+        db->Execute("UPDATE history_items SET item_kind='text'; UPDATE favorites SET item_kind='text'");
+        compare(true);
+
+        const auto checkFrame = [&](const std::wstring& text) {
+            setFullReadBlobs(*db, checkedFrame(text), false);
+            compare(true);
+            moveFullReadToSide(*db);
+            compare(true);
+        };
+        checkFrame(L"");
+        auto large = sample(150000);
+        large[512] = L'\0';
+        large.replace(65535, 2, L"\U0001f642");
+        checkFrame(large + L"\U0001f3ff");
+        checkFrame(L"\ufeff" + large);
+        checkFrame(wchar_t(0xfffe) + large);
+        for (const auto tail : {L"\ufdd0", L"\ufdef", L"\ufffe", L"\uffff", L"\U0001fffe", L"\U0010ffff"})
+            checkFrame(std::wstring(L"a\0b", 3) + tail);
+        // Move the exceptional units across every lane, including a low
+        // surrogate at the start of a new group. The skin tone is ordinary.
+        for (size_t offset = 0; offset < 8; ++offset) {
+            CAPTURE(offset);
+            const auto head = std::wstring(7 + offset, L'a') + wchar_t{};
+            checkFrame(head + L"\ufdd0" + std::wstring(10, L'b'));
+            checkFrame(head + L"\U0001ffff" + std::wstring(10, L'c'));
+            checkFrame(head + L"\U0001f3ff" + std::wstring(10, L'd'));
+        }
+        CHECK_FALSE(history.GetById(2).has_value());
+        CHECK_FALSE(favorites.GetForPaste(L"missing").has_value());
+    }
+}
+
+TEST_CASE("body format: full reads reject invalid frames wherever the original SQL rejects them") {
+    auto db = Database::OpenInMemory();
+    seedFullReads(*db);
+    HistoryRepository history(*db);
+    FavoritesRepository favorites(*db);
+    const auto rejectHistory = [&] {
+        auto old = db->Prepare(HistorySelectSql(true, 0) + L"WHERE id=1");
+        CHECK_THROWS_AS(old.Step(), std::runtime_error);
+        CHECK_THROWS_AS(history.GetById(1), std::runtime_error);
+    };
+    const auto rejectBoth = [&] {
+        rejectHistory();
+        CHECK_THROWS_AS(favorites.GetById(L"f"), std::runtime_error);
+        CHECK_THROWS_AS(favorites.GetForPaste(L"f"), std::runtime_error);
+    };
+    db->Execute("UPDATE history_items SET text_z='not a blob'; UPDATE favorites SET text_z='not a blob'");
+    rejectBoth();
+    setFullReadBlobs(*db, {}, false); // Missing side frame and empty favorite frame.
+    rejectBoth();
+    const auto rejectFrame = [&](std::string_view bytes) {
+        setFullReadBlobs(*db, bytes, false);
+        rejectBoth();
+        moveFullReadToSide(*db);
+        rejectHistory();
+    };
+    auto body = sample(150000);
+    auto frame = checkedFrame(body);
+    auto noChecksum = frame;
+    noChecksum[4] ^= 4;
+    noChecksum.resize(noChecksum.size() - 4); // Otherwise valid, with no trailing checksum.
+    rejectFrame(noChecksum);
+    rejectFrame(frame + frame);
+    rejectFrame(std::string_view(frame).substr(0, frame.size() - 1));
+    frame.back() ^= 1;
+    rejectFrame(frame);
+    body.back() = 0xd800;
+    rejectFrame(checkedFrame(body)); // A valid checksum cannot repair invalid UTF-16.
 }
 
 TEST_CASE("body format: migrate v5, compare ordered queries, restore complete history and favorite independently") {

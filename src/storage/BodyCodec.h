@@ -12,6 +12,7 @@ struct sqlite3;
 namespace winclipboardx {
 
 class HistoryPrimeHandoff;
+class Database;
 struct DatabaseCancellation;
 
 // Only the two packing-trigger helpers, wc_pack_legacy and wc_utf16_bytes,
@@ -39,6 +40,10 @@ using BodyFrameRefill = std::function<std::string_view()>;
 // Compare literal UTF-16, including embedded NUL. Validate the entire frame even on a mismatch.
 bool BodyFrameEquals(std::string_view frame, std::wstring_view expected,
                      const std::function<bool()>& cancelled, const BodyFrameRefill& refill = {});
+
+// Full row reads only. The frame is borrowed until this call returns.
+// Preserve the same UTF-16 result as selecting wc_unpack on this connection.
+std::wstring DecodeStoredBody(Database& db, std::string_view frame);
 
 // Decode a complete preview directly into its owner, validating every chunk.
 // Cancellation or a malformed frame throws; no partial text is returned.
