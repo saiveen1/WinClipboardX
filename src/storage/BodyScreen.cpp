@@ -14,6 +14,9 @@
 #if (defined(__SSE2__) || defined(_M_X64)) && WCHAR_MAX == 0xffff
 #include <cstring>
 #include <emmintrin.h>
+#ifdef _MSC_VER
+#include <intrin.h>
+#endif
 #endif
 
 struct sqlite3_context;
@@ -92,6 +95,59 @@ template<class F> void VisitGrams(std::wstring_view s, F visit) {
         previous = d;
     }
 }
+// Summary clips long bodies at the first NUL before splitting them into windows.
+// Only ASCII can form a trigram, so both halves of a surrogate pair are separators.
+template<class F> void VisitWindowGrams(std::wstring_view text, F visit) {
+#if (defined(__SSE2__) || defined(_M_X64)) && WCHAR_MAX == 0xffff
+    static_assert(kDomain <= 65536);
+    const auto zero = _mm_setzero_si128();
+    auto previousValid = zero;
+    auto previousDigits = zero;
+    size_t pos = 0;
+    for (; text.size() - pos >= 8; pos += 8) {
+        __m128i units;
+        std::memcpy(&units, text.data() + pos, sizeof(units));
+        // Test digits before folding: U+0010..U+0019 would otherwise become digits.
+        const auto number = _mm_sub_epi16(units, _mm_set1_epi16('0'));
+        const auto letter = _mm_sub_epi16(_mm_or_si128(units, _mm_set1_epi16(0x20)), _mm_set1_epi16('a'));
+        const auto isNumber = _mm_cmpeq_epi16(_mm_subs_epu16(number, _mm_set1_epi16(9)), zero);
+        const auto isLetter = _mm_cmpeq_epi16(_mm_subs_epu16(letter, _mm_set1_epi16(25)), zero);
+        const auto valid = _mm_or_si128(isNumber, isLetter);
+        const auto digits = _mm_or_si128(_mm_and_si128(number, isNumber),
+                                         _mm_and_si128(_mm_add_epi16(letter, _mm_set1_epi16(10)), isLetter));
+
+        // Low two bits come from the previous group. Bit i of starts names
+        // the trigram ending at current lane i, including both crossing cases.
+        const unsigned lanes = _mm_movemask_epi8(_mm_packs_epi16(previousValid, valid)) >> 6;
+        unsigned starts = lanes & (lanes >> 1) & (lanes >> 2);
+        if (starts) {
+            const auto first = _mm_or_si128(_mm_srli_si128(previousDigits, 12), _mm_slli_si128(digits, 4));
+            const auto second = _mm_or_si128(_mm_srli_si128(previousDigits, 14), _mm_slli_si128(digits, 2));
+            const auto keys = _mm_add_epi16(digits, _mm_add_epi16(
+                _mm_mullo_epi16(first, _mm_set1_epi16(kRadix * kRadix)),
+                _mm_mullo_epi16(second, _mm_set1_epi16(kRadix))));
+            alignas(16) std::uint16_t values[8];
+            std::memcpy(values, &keys, sizeof(keys));
+            do {
+#ifdef _MSC_VER
+                unsigned long lane;
+                _BitScanForward(&lane, starts);
+#else
+                const auto lane = __builtin_ctz(starts);
+#endif
+                visit(values[lane]);
+                starts &= starts - 1;
+            } while (starts);
+        }
+        previousValid = valid;
+        previousDigits = digits;
+    }
+    if (pos == text.size()) return;
+    // Two old units complete crossing triples but cannot repeat an emitted one.
+    if (pos) text.remove_prefix(pos - 2);
+#endif
+    VisitGrams(text, visit);
+}
 std::wstring Train(Database& db) {
     std::vector<long long> frequency(kDomain);
     std::vector<bool> seen(kDomain);
@@ -139,15 +195,26 @@ struct Dictionary {
         }
         return true;
     }
-    void Include(Mask& bits, std::wstring_view text) const {
-        VisitGrams(text, [&](int g) {
-            const int slot = hashed ? static_cast<int>((static_cast<uint32_t>(g) * 2654435761u) >> 23) : slots[g];
-            if (slot >= 0) bits[slot >> 3] |= static_cast<unsigned char>(1u << (slot & 7));
-        });
+    template<bool Window> void Include(Mask& bits, std::wstring_view text) const {
+        const auto scan = [&](auto visit) {
+            if constexpr (Window) VisitWindowGrams(text, visit);
+            else VisitGrams(text, visit);
+        };
+        if (hashed) {
+            scan([&bits](int g) {
+                const auto slot = (static_cast<uint32_t>(g) * 2654435761u) >> 23;
+                bits[slot >> 3] |= static_cast<unsigned char>(1u << (slot & 7));
+            });
+        } else {
+            scan([&bits, table = slots.data()](int g) {
+                const int slot = table[g];
+                if (slot >= 0) bits[slot >> 3] |= static_cast<unsigned char>(1u << (slot & 7));
+            });
+        }
     }
     Mask Bits(std::wstring_view text) const {
         Mask bits{};
-        Include(bits, text);
+        Include<false>(bits, text);
         return bits;
     }
 };
@@ -226,8 +293,9 @@ void Summary(sqlite3_context* ctx, int, sqlite3_value** v) noexcept {
             // every crossing gram, even when a boundary is near a surrogate pair.
             const auto from = shared - start >= 2 ? shared - 2 : start;
             const auto to = std::min(end, next + 2);
-            dict.Include(mask, text.substr(from, to - from));
-            overlap = dict.Bits(text.substr(next, end - next));
+            dict.Include<true>(mask, text.substr(from, to - from));
+            overlap = {};
+            dict.Include<true>(overlap, text.substr(next, end - next));
             shared = end;
             for (size_t i = 0; i < mask.size(); ++i) mask[i] |= overlap[i];
             const std::string_view bytes(reinterpret_cast<const char*>(mask.data()), mask.size());

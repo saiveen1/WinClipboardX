@@ -293,6 +293,82 @@ TEST_CASE("body format: overlapping scalar windows match independently summarize
     }
 }
 
+TEST_CASE("body format: eight-lane trigram windows match scalar masks across every lane pattern and tail") {
+    auto db = Database::OpenInMemory();
+    auto query = db->Prepare(L"SELECT wc_p32_summary(?1, ?2)");
+    const std::wstring letters = L"ZzZ09aBxY7", lower = L"zzz09abxy7";
+    const std::wstring separators = L"\u017a[\u4e2d\x10\x19_:\uff5a@/";
+    std::wstring trained = L"D1:abcbcdefgfghuv0v0y";
+    for (size_t i = 0; i < 8; ++i) trained += lower.substr(i, 3);
+    for (unsigned i = 0; i < 32; ++i) trained += std::to_wstring(100 + i) + std::to_wstring(200 + i);
+
+    // Each window after the first scans its middle starting at scalar 61.
+    // Vary both carry lanes and all eight new lanes. Two extra grams keep
+    // every D1 mask distinct even when the tested lanes contain no full gram.
+    std::wstring body(256, L' ');
+    for (unsigned pattern = 0; pattern < 1024; ++pattern) {
+        std::wstring block(256, pattern % 2 ? L' ' : L'\u4e2d');
+        block.replace(0, 2, L"cD");
+        block.replace(14, 4, L"uV0y");  // Both crossings inside the 63-scalar overlap.
+        block.replace(61, 4, L"EFgh");  // Both crossings at the overlap end.
+        for (size_t i = 0; i < 10; ++i)
+            block[61 + 6 + i] = (pattern & (1u << i)) ? letters[i] : separators[i];
+        block.replace(100, 3, std::to_wstring(100 + pattern / 32));
+        block.replace(104, 3, std::to_wstring(200 + pattern % 32));
+        block.replace(254, 2, L"Ab");   // Both crossings at the next block start.
+        block.replace(190 + pattern % 8, 4, L"Zz\U00020000Z");
+        body += block;
+    }
+    for (const std::wstring& dictionary : {trained, std::wstring(L"H1:")}) {
+        const auto summary = [&](const std::wstring& value) {
+            query.Bind(1, value);
+            query.Bind(2, dictionary);
+            REQUIRE(query.Step());
+            std::string result(query.ColumnBlob(0));
+            query.Reset();
+            return result;
+        };
+        const auto compare = [&](const std::wstring& prefix) {
+            // Rebuild each whole window through the short, scalar summary.
+            std::vector<size_t> positions;
+            for (size_t i = 0; i < prefix.size(); ++i) {
+                positions.push_back(i);
+                if (prefix[i] >= 0xd800 && prefix[i] <= 0xdbff) ++i;
+            }
+            std::string expected(65, '\0');
+            std::set<std::string> seen;
+            for (size_t i = 0; i < positions.size(); i += 256) {
+                const auto end = i + 319 < positions.size() ? positions[i + 319] : prefix.size();
+                const auto mask = summary(prefix.substr(positions[i], end - positions[i]));
+                REQUIRE(mask.size() == 64);
+                if (!seen.insert(mask).second) continue;
+                for (size_t j = 0; j < 64; ++j) expected[j] |= mask[j];
+                expected += mask;
+            }
+            auto input = prefix;
+            if (input.size() <= 131072) {
+                input += L'\0';
+                input.resize(131073, L'Z'); // A read past NUL would find a registered trigram.
+            }
+            CHECK(bool(summary(input) == expected));
+        };
+        compare(body);
+        for (const auto pad : {L' ', L'\u4e2d'})
+            CHECK(bool(summary(std::wstring(131073, pad)) == std::string(129, '\0')));
+        for (size_t base : {0u, 256u, 319u}) {
+            for (size_t tail = 0; tail < 18; ++tail) {
+                CAPTURE(base);
+                CAPTURE(tail);
+                // The last two trigrams occur only here, so omitting a tail changes the mask.
+                std::wstring prefix(base + tail, L' ');
+                const auto n = std::min<size_t>(4, prefix.size());
+                prefix.replace(prefix.size() - n, n, L"9aBx", n);
+                compare(prefix);
+            }
+        }
+    }
+}
+
 TEST_CASE("body format: bound masks keep exact matches and distinguish document and block evidence") {
     auto db = Database::OpenInMemory({DatabaseOpenMode::ReadWriteCreate, false});
     db->Execute("PRAGMA encoding='UTF-16le'");
