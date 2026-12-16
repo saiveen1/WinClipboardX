@@ -165,6 +165,21 @@ const std::wstring& MainWindowContentModel::LastError() const noexcept { return 
 void MainWindowContentModel::SetVisible(const bool visible) {
     if (!visible) ClearTextPreview();
     if (visible && !visible_ && (!failedPages_.empty() || failedRestoreHistoryId_)) dirty_ = true;
+    if (visible && !visible_ && async_ && dirty_) {
+        // Drop stale action and preview sources. Keep the virtual count, viewport,
+        // favorite groups and any explicit history selection or return request.
+        const auto dropRows = [](auto& cache) {
+            cache.pages.clear();
+            cache.latest.items.clear();
+            cache.latestIndex = -1;
+        };
+        if (activeTab_ == PopupTab::Favorites) {
+            dropRows(favoritesCache_);
+        } else {
+            dropRows(historyCache_);
+            historyCache_.latest.listIdentity.reset();
+        }
+    }
     if (!visible && visible_ && async_) {
         if (!pendingPages_.empty() || !failedPages_.empty() || failedRestoreHistoryId_) dirty_ = true;
         BeginAsyncGeneration();

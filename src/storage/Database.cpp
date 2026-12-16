@@ -35,6 +35,7 @@ constexpr auto kSqliteRow = 100;
 constexpr auto kSqliteDone = 101;
 constexpr auto kSqliteBusy = 5;
 constexpr auto kSqliteLocked = 6;
+constexpr auto kSqliteNoMem = 7;
 constexpr auto kSqliteOpenReadOnly = 0x00000001;
 constexpr auto kSqliteOpenReadWrite = 0x00000002;
 constexpr auto kSqliteOpenCreate = 0x00000004;
@@ -127,6 +128,7 @@ struct Api {
     int (*blob_bytes)(sqlite3_blob*);
     int (*blob_read)(sqlite3_blob*, void*, int, int);
     const void* (*errmsg16)(sqlite3*){nullptr};
+    int (*errcode)(sqlite3*){nullptr};
     int (*exec)(sqlite3*, const char*, int (*)(void*, int, char**, char**), void*, char**){nullptr};
     int (*prepare16_v2)(sqlite3*, const void*, int, sqlite3_stmt**, const void**){nullptr};
     int (*step)(sqlite3_stmt*){nullptr};
@@ -286,6 +288,7 @@ const Api& LoadApi() {
         loaded.blob_bytes = LoadProc<decltype(loaded.blob_bytes)>(module, "sqlite3_blob_bytes");
         loaded.blob_read = LoadProc<decltype(loaded.blob_read)>(module, "sqlite3_blob_read");
         loaded.errmsg16 = LoadProc<decltype(loaded.errmsg16)>(module, "sqlite3_errmsg16");
+        loaded.errcode = LoadProc<decltype(loaded.errcode)>(module, "sqlite3_errcode");
         loaded.exec = LoadProc<decltype(loaded.exec)>(module, "sqlite3_exec");
         loaded.prepare16_v2 = LoadProc<decltype(loaded.prepare16_v2)>(module, "sqlite3_prepare16_v2");
         loaded.step = LoadProc<decltype(loaded.step)>(module, "sqlite3_step");
@@ -1057,9 +1060,15 @@ std::wstring Database::TryHistoryProjectionPrefix(long long id, int chars, const
 }
 
 std::wstring Database::Statement::ColumnText(const int index) const {
-    const auto* raw = static_cast<const wchar_t*>(GetApi().column_text16(handle_, index));
-    if (raw == nullptr) return {};
-    const auto bytes = GetApi().column_bytes16(handle_, index);
+    const auto& api = GetApi();
+    const auto* raw = static_cast<const wchar_t*>(api.column_text16(handle_, index));
+    if (!raw) {
+        // A column conversion can run out of memory after Step succeeded.
+        // Check before any other SQLite call can replace the error code.
+        if ((api.errcode(databaseHandle_) & 0xff) == kSqliteNoMem) throw std::bad_alloc();
+        return {};
+    }
+    const auto bytes = api.column_bytes16(handle_, index);
     return std::wstring(raw, static_cast<size_t>(bytes) / sizeof(wchar_t));
 }
 
@@ -1068,6 +1077,7 @@ std::string_view Database::Statement::ColumnBlob(const int index) const {
     constexpr int kSqliteBlob = 4;
     if (api.column_type(handle_, index) != kSqliteBlob) throw std::runtime_error("Expected a BLOB column");
     const auto* p = static_cast<const char*>(api.column_blob(handle_, index));
+    if (!p && (api.errcode(databaseHandle_) & 0xff) == kSqliteNoMem) throw std::bad_alloc();
     const int n = api.column_bytes(handle_, index);
     if (!p && n) throw std::bad_alloc();
     return n ? std::string_view(p, static_cast<size_t>(n)) : std::string_view{};

@@ -446,6 +446,288 @@ TEST_CASE("history popup reopen reuses settled rows and repairs stale list state
     window.AttachContentModel(nullptr);
 }
 
+TEST_CASE("history popup reopen with pending changes never renders or executes an obsolete row") {
+    enum class Case { SameId, NewId, Images, Retry, Rehide, Search, Scroll, Visible,
+                      Favorites, Context, Back } mode = Case::SameId;
+    SUBCASE("same ID and length with a different body") {}
+    SUBCASE("another row replaces the selection in a filtered list") { mode = Case::NewId; }
+    SUBCASE("the images tab must drop stale actions too") { mode = Case::Images; }
+    SUBCASE("failure leaves no stale action until F5 succeeds") { mode = Case::Retry; }
+    SUBCASE("rehiding cancels the blocked generation") { mode = Case::Rehide; }
+    SUBCASE("a new search supersedes the blocked generation") { mode = Case::Search; }
+    SUBCASE("a distant viewport can jump while the old anchor reloads") { mode = Case::Scroll; }
+    SUBCASE("an ordinary visible refresh keeps its displayed rows") { mode = Case::Visible; }
+    SUBCASE("filtered favorites retain groups and sort while replacing the same ID") { mode = Case::Favorites; }
+    SUBCASE("timeline refresh preserves the selected neighbor and the original anchor") { mode = Case::Context; }
+    SUBCASE("Back during refresh restores the filtered hit even after another hide") { mode = Case::Back; }
+    const bool favorites = mode == Case::Favorites;
+    const bool context = mode == Case::Context || mode == Case::Back;
+
+    struct Gate {
+        std::mutex mutex;
+        std::condition_variable changed;
+        std::atomic<int> revision{0};
+        int offset = -1;
+        bool released = false;
+        void Open() {
+            { std::lock_guard lock(mutex); released = true; }
+            changed.notify_all();
+        }
+    } gate;
+    struct Loader : PagedLoader {
+        Gate& gate;
+        Case mode;
+        Loader(std::shared_ptr<std::atomic<int>> calls, Gate& gate, Case mode)
+            : PagedLoader(std::move(calls)), gate(gate), mode(mode) {}
+        HistoryPageResult LoadHistoryPage(const ClipboardPageRequest& request) const override {
+            const int revision = gate.revision.load();
+            if (revision == 1) {
+                std::unique_lock lock(gate.mutex);
+                gate.offset = request.offset;
+                gate.changed.notify_all();
+                if (!gate.changed.wait_for(lock, std::chrono::seconds(10), [&] { return gate.released; }))
+                    throw std::runtime_error("Timed out waiting for the UI");
+                if (mode == Case::Retry) throw std::runtime_error("Synthetic refresh failure");
+            }
+            auto page = PagedLoader::LoadHistoryPage(request);
+            for (auto& item : page.items) {
+                if (mode == Case::NewId && revision) item.id += 1000;
+                // One hundred new filtered hits move the original ID 3 to a different page.
+                if (mode == Case::Back && revision == 2) item.id += item.id <= 100 ? 500 : -100;
+                if (mode == Case::Images) {
+                    item.kind = ItemKind::Image; // Empty paths keep the fixture independent of image files.
+                    item.textContent.clear();
+                    item.sourceApp = revision ? L"new" : L"old";
+                } else {
+                    item.textContent.assign(240, revision == 0 ? L'W' : revision == 1 ? L'i' : L'X');
+                }
+            }
+            return page;
+        }
+        FavoritesPageResult LoadFavoritesPage(const ClipboardPageRequest& request) const override {
+            auto rows = LoadHistoryPage(request); // Same gate, IDs and changing bodies.
+            FavoritesPageResult page{request, rows.totalCount, {}, {L"Work", L"Other"}};
+            for (auto& row : rows.items) {
+                FavoriteItem item;
+                item.id = std::to_wstring(row.id);
+                item.title = L"filtered";
+                item.groupName = request.groupFilter;
+                item.textContent = std::move(row.textContent);
+                page.items.push_back(std::move(item));
+            }
+            return page;
+        }
+        std::optional<int> FindHistoryItemIndex(long long id, const ClipboardPageRequest& request,
+                                                bool imagesOnly) const override {
+            if (id != 3 || imagesOnly) return {};
+            if (request.historySortMode == HistorySortMode::LastActivity && request.query.empty()) return 2;
+            if (request.historySortMode == HistorySortMode::ListOrder && request.query == L"filtered") return 102;
+            return {};
+        }
+    };
+    struct Actions : SyntheticLoader {
+        long long pasted = 0;
+        std::wstring savedId;
+        bool PasteHistoryItem(long long id, bool, long long) override { pasted = id; return true; }
+        bool PasteFavoriteItem(const std::wstring& id) override { savedId = id; return true; }
+        bool DeleteFavoriteItem(const std::wstring&) override { ++writes; return false; }
+    } actions;
+    auto calls = std::make_shared<std::atomic<int>>(0);
+    MainWindowContentModel model(actions, ClipboardPageRequest{0, 50});
+    MainWindowPlatformHooks hooks;
+    hooks.applyVisibilityRequest = [](const MainWindowVisibilityRequest&) { return true; };
+    hooks.getForegroundWindow = [] { return HWND{}; };
+    PreviewWindowPlatformHooks previewHooks;
+    previewHooks.applyVisibilityRequest = [](const PreviewWindowVisibilityRequest&) { return true; };
+    PreviewWindow preview({}, previewHooks);
+    MainWindow window({}, hooks);
+    window.SetAutoHideOnFocusLoss(false);
+    REQUIRE(preview.Create(::GetModuleHandleW(nullptr)));
+    REQUIRE(window.Create(::GetModuleHandleW(nullptr)));
+    const auto list = ::FindWindowExW(window.Handle(), nullptr, WC_LISTVIEWW, nullptr);
+    REQUIRE(list);
+    struct Cleanup {
+        Gate& gate;
+        MainWindowContentModel& model;
+        MainWindow& window;
+        ~Cleanup() {
+            gate.Open(); // Also release on a failed REQUIRE before joining the loader.
+            model.StopAsync();
+            window.AttachPreviewWindow(nullptr);
+            window.AttachContentModel(nullptr);
+        }
+    } cleanup{gate, model, window};
+    model.EnableAsync([&] { return std::make_unique<Loader>(calls, gate, mode); }, [] {});
+    model.SetVisible(false);
+    window.AttachContentModel(&model);
+    window.AttachPreviewWindow(&preview);
+    if (mode == Case::Images) window.SwitchTab(PopupTab::Images);
+    if (favorites) {
+        window.SwitchTab(PopupTab::Favorites);
+        model.SetFavoriteGroupFilter(L"Work");
+        model.SetFavoriteSortMode(FavoriteSortMode::RecentlyUsed);
+    }
+    if (mode == Case::NewId || favorites || context) window.SetSearch(L"filtered");
+    MemorySurface surface;
+    const auto settle = [&] {
+        const auto deadline = ::GetTickCount64() + 3000;
+        do {
+            while (model.IsLoading() && ::GetTickCount64() < deadline) {
+                model.DrainAsyncResults();
+                if (model.IsLoading()) ::Sleep(1);
+            }
+            surface.Print(list);
+        } while (model.IsLoading() && ::GetTickCount64() < deadline);
+        REQUIRE_FALSE(model.IsLoading());
+    };
+    int selected = mode == Case::Scroll ? 120 : 2;
+    window.ShowPopup();
+    settle();
+    window.SetSelectedIndex(selected);
+    settle();
+    if (favorites) REQUIRE(bool(window.GetSelectedItemMetadata().value().favoriteId == L"3"));
+    else REQUIRE(window.GetSelectedItemMetadata().value().historyId == selected + 1);
+    if (context) {
+        REQUIRE(window.ShowSelectedHistoryContext(HistorySortMode::LastActivity));
+        settle();
+        REQUIRE(window.GetSelectedItemMetadata().value().contextAnchor);
+        selected = 3; // Move away from the original search hit at index 2.
+        window.SetSelectedIndex(selected);
+        settle();
+    }
+    REQUIRE(preview.IsVisible() == (mode != Case::Images));
+    const int shows = preview.PlatformState().showRequestCount;
+    const int anchor = ListView_GetTopIndex(list) / 50 * 50;
+    if (mode == Case::Scroll) REQUIRE(anchor > 0);
+    if (mode != Case::Visible) window.HidePopup();
+    gate.revision = 1;
+    model.MarkDirty();
+    if (mode != Case::Visible) {
+        REQUIRE_FALSE(model.IsLoading());
+        window.ShowPopup();
+    }
+    {
+        std::unique_lock lock(gate.mutex);
+        REQUIRE(gate.changed.wait_for(lock, std::chrono::seconds(3), [&] { return gate.offset >= 0; }));
+        CHECK(gate.offset == anchor);
+    }
+
+    const auto checkFavoriteFilter = [&] {
+        CHECK(model.Search() == L"filtered");
+        CHECK(model.FavoriteGroupFilter() == L"Work");
+        CHECK(model.FavoriteSortModeSelection() == FavoriteSortMode::RecentlyUsed);
+        CHECK((model.AvailableFavoriteGroups() == std::vector<std::wstring>{L"Work", L"Other"}));
+    };
+    const auto checkUnavailable = [&] {
+        CHECK_FALSE(preview.IsVisible());
+        CHECK(preview.PlatformState().showRequestCount == shows);
+        CHECK_FALSE(window.GetSelectedItemMetadata());
+        CHECK_FALSE(model.ActivePageItemAt(selected));
+        CHECK(model.HistoryPage().items.empty());
+        if (favorites) {
+            CHECK(model.FavoritesPage().items.empty());
+            checkFavoriteFilter();
+        }
+        CHECK_FALSE(::IsWindowVisible(window.Handle()));
+        CHECK_FALSE(::IsWindowVisible(preview.Handle()));
+        CHECK_FALSE(window.RouteKeyDown(VK_RETURN, false, 10));
+        window.ExecutePendingPaste(); // The action spy never touches the system clipboard.
+        REQUIRE((actions.pasted == 0 && actions.savedId.empty()));
+        REQUIRE(window.State().IsVisible());
+        if (favorites) CHECK_FALSE(window.DeleteSelectedFavorite());
+        CHECK_FALSE(window.DeleteSelectedHistoryItem());
+        CHECK_FALSE(window.ToggleFavoriteOnSelectedHistoryItem(11));
+        CHECK(actions.writes == 0);
+    };
+    REQUIRE(model.IsLoading());
+    CHECK(model.RowCount() == 500);
+    CHECK(ListView_GetItemCount(list) == 500);
+    CHECK(window.State().SelectedIndex() == selected);
+    if (mode == Case::Visible) {
+        CHECK(bool(window.GetSelectedItemMetadata().value().textContent == std::wstring(240, L'W')));
+        CHECK(preview.IsVisible());
+    } else {
+        surface.Print(list);
+        RECT row{};
+        REQUIRE(ListView_GetItemRect(list, selected, &row, LVIR_BOUNDS));
+        CHECK(::GetPixel(surface.dc, 25, row.top + 15) == RGB(240, 244, 249));
+        checkUnavailable();
+    }
+    if (mode == Case::Back) {
+        REQUIRE(window.ReturnFromHistoryContext());
+        REQUIRE(model.IsRestoringHistorySelection());
+        selected = 102;
+    }
+    if (mode == Case::Rehide || mode == Case::Back) {
+        window.HidePopup();
+        REQUIRE_FALSE(model.IsLoading());
+        gate.revision = 2;
+        window.ShowPopup();
+        if (mode == Case::Back) CHECK(model.IsRestoringHistorySelection());
+        checkUnavailable();
+    } else if (mode == Case::Search) {
+        gate.revision = 2;
+        window.SetSearch(L"replacement");
+        selected = 0;
+        checkUnavailable();
+    } else if (mode == Case::Scroll) {
+        selected = 330;
+        window.SetSelectedIndex(selected);
+        surface.Print(list);
+        checkUnavailable();
+    }
+    gate.Open();
+    settle();
+    if (mode == Case::Retry) {
+        REQUIRE_FALSE(model.LastError().empty());
+        checkUnavailable();
+        gate.revision = 2;
+        REQUIRE(window.RouteKeyDown(VK_F5));
+        settle();
+    }
+    REQUIRE(model.LastError().empty());
+    REQUIRE(window.State().SelectedIndex() == selected);
+    const auto current = window.GetSelectedItemMetadata();
+    REQUIRE(current);
+    const auto id = mode == Case::Back ? 3 : selected + (mode == Case::NewId ? 1001 : 1);
+    if (favorites) {
+        checkFavoriteFilter();
+        CHECK(bool(current->favoriteId == L"3"));
+        CHECK(current->groupName == L"Work");
+        CHECK(model.FavoritesPage().request.favoriteSortMode == FavoriteSortMode::RecentlyUsed);
+    } else CHECK(current->historyId == id);
+    if (mode == Case::Context) {
+        CHECK(model.InHistoryContext());
+        CHECK(model.Request().historySortMode == HistorySortMode::LastActivity);
+        CHECK_FALSE(current->contextAnchor);
+        CHECK(model.ActivePageItemAt(2).value().contextAnchor);
+    } else if (mode == Case::Back) {
+        CHECK_FALSE(model.InHistoryContext());
+        CHECK_FALSE(model.IsRestoringHistorySelection());
+        CHECK(model.Request().historySortMode == HistorySortMode::ListOrder);
+        CHECK(window.State().Search() == L"filtered");
+    }
+    if (mode == Case::NewId) CHECK(model.Search() == L"filtered");
+    if (mode == Case::Search) CHECK(model.Search() == L"replacement");
+    if (mode == Case::Images) {
+        CHECK(current->kind == ItemKind::Image);
+        CHECK(current->sourceApp == L"new");
+    } else {
+        REQUIRE(preview.IsVisible());
+        const std::wstring expected(240, gate.revision.load() == 1 ? L'i' : L'X');
+        CHECK(bool(preview.Content().Body() == expected));
+        if (mode != Case::Visible) CHECK(preview.PlatformState().showRequestCount == shows + 1);
+    }
+    window.SetDataActionsEnabled(false);
+    CHECK_FALSE(window.RouteKeyDown(VK_RETURN, false, 12));
+    CHECK((actions.pasted == 0 && actions.savedId.empty()));
+    window.SetDataActionsEnabled(true);
+    REQUIRE(window.RouteKeyDown(VK_RETURN, false, 13));
+    window.ExecutePendingPaste();
+    if (favorites) CHECK(actions.savedId == L"3");
+    else CHECK(actions.pasted == id);
+}
+
 TEST_CASE("async history prefetch repaints only when the extra page affects the native viewport") {
     enum class Scenario { Below, Visible, ChangedCount, Error } scenario = Scenario::Below;
     SUBCASE("extra page below the client area") {}
