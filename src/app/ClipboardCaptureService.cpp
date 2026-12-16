@@ -145,33 +145,34 @@ bool GetPngEncoderClsid(CLSID& clsid) {
     return false;
 }
 
+struct ReleaseStream {
+    void operator()(IStream* stream) const noexcept { stream->Release(); }
+};
+using ImageStream = std::unique_ptr<IStream, ReleaseStream>;
+using GlobalBlock = std::unique_ptr<std::remove_pointer_t<HGLOBAL>, decltype(&::GlobalFree)>;
+
+// A successful stream takes ownership. The argument releases the block on failure.
+ImageStream OpenImageStream(GlobalBlock block = {nullptr, &::GlobalFree}) {
+    IStream* raw = nullptr;
+    if (::CreateStreamOnHGlobal(block.get(), TRUE, &raw) != S_OK || !raw) return {};
+    (void)block.release();
+    return ImageStream(raw);
+}
+
 std::optional<ClipboardBinaryBuffer> SaveBitmapToPngBytes(Gdiplus::Bitmap& bitmap) {
     CLSID encoderClsid{};
     if (!GetPngEncoderClsid(encoderClsid)) {
         return std::nullopt;
     }
 
-    IStream* stream = nullptr;
-    if (CreateStreamOnHGlobal(nullptr, TRUE, &stream) != S_OK || stream == nullptr) {
-        return std::nullopt;
-    }
-
-    struct ScopedStream {
-        IStream* stream = nullptr;
-
-        ~ScopedStream() {
-            if (stream != nullptr) {
-                stream->Release();
-            }
-        }
-    } scopedStream{stream};
-
-    if (bitmap.Save(stream, &encoderClsid, nullptr) != Gdiplus::Ok) {
+    auto stream = OpenImageStream();
+    if (!stream) return std::nullopt;
+    if (bitmap.Save(stream.get(), &encoderClsid, nullptr) != Gdiplus::Ok) {
         return std::nullopt;
     }
 
     HGLOBAL global = nullptr;
-    if (GetHGlobalFromStream(stream, &global) != S_OK || global == nullptr) {
+    if (GetHGlobalFromStream(stream.get(), &global) != S_OK || global == nullptr) {
         return std::nullopt;
     }
 
@@ -250,7 +251,7 @@ std::size_t DibColorTableBytes(const BITMAPINFOHEADER& header) {
 // Reserve the file header in the private snapshot. Once the clipboard is
 // closed, the BMP stream can take ownership without copying the pixels.
 struct DibSnapshot {
-    std::unique_ptr<std::remove_pointer_t<HGLOBAL>, decltype(&::GlobalFree)> memory{nullptr, &::GlobalFree};
+    GlobalBlock memory{nullptr, &::GlobalFree};
     BITMAPINFOHEADER header{};
     DWORD size = 0;
 };
@@ -307,21 +308,8 @@ std::optional<ClipboardBinaryBuffer> DefaultEncodeDibToPng(DibSnapshot dib) {
         return std::nullopt;
     }
 
-    IStream* stream = nullptr;
-    if (CreateStreamOnHGlobal(dib.memory.get(), TRUE, &stream) != S_OK || stream == nullptr) {
-        return std::nullopt;
-    }
-
-    (void)dib.memory.release(); // The stream now owns and frees the movable block.
-    struct ScopedStream {
-        IStream* stream = nullptr;
-
-        ~ScopedStream() {
-            if (stream != nullptr) {
-                stream->Release();
-            }
-        }
-    } scopedStream{stream};
+    auto stream = OpenImageStream(std::move(dib.memory));
+    if (!stream) return std::nullopt;
 
     // GlobalAlloc can round the allocation up. Expose exactly the captured bytes.
     ULARGE_INTEGER size{};
@@ -337,7 +325,7 @@ std::optional<ClipboardBinaryBuffer> DefaultEncodeDibToPng(DibSnapshot dib) {
         return std::nullopt;
     }
 
-    std::unique_ptr<Gdiplus::Bitmap> bitmap(Gdiplus::Bitmap::FromStream(stream, FALSE));
+    std::unique_ptr<Gdiplus::Bitmap> bitmap(Gdiplus::Bitmap::FromStream(stream.get(), FALSE));
     if (!bitmap || bitmap->GetLastStatus() != Gdiplus::Ok) {
         return std::nullopt;
     }
@@ -345,46 +333,17 @@ std::optional<ClipboardBinaryBuffer> DefaultEncodeDibToPng(DibSnapshot dib) {
     return SaveBitmapToPngBytes(*bitmap);
 }
 
-std::optional<ClipboardBinaryBuffer> DefaultCreateThumbnailPng(
-    const ClipboardBinaryBuffer& sourcePng,
-    const int maxWidth,
-    const int maxHeight) {
-    if (sourcePng.empty() || maxWidth <= 0 || maxHeight <= 0) {
-        return std::nullopt;
-    }
-
+std::optional<ClipboardBinaryBuffer> RenderThumbnailPng(ImageStream snapshot, int maxWidth, int maxHeight) {
     ScopedGdiplusSession gdiplus;
-    if (!gdiplus) {
-        return std::nullopt;
-    }
-
-    IStream* stream = nullptr;
-    if (CreateStreamOnHGlobal(nullptr, TRUE, &stream) != S_OK || stream == nullptr) {
-        return std::nullopt;
-    }
-
-    struct ScopedStream {
-        IStream* stream = nullptr;
-
-        ~ScopedStream() {
-            if (stream != nullptr) {
-                stream->Release();
-            }
-        }
-    } scopedStream{stream};
-
-    ULONG written = 0;
-    if (stream->Write(sourcePng.data(), static_cast<ULONG>(sourcePng.size()), &written) != S_OK ||
-        written != sourcePng.size()) {
-        return std::nullopt;
-    }
-
+    if (!gdiplus) return std::nullopt;
+    // GDI+ can read lazily. Release the bitmap, its stream, then the session.
+    const auto stream = std::move(snapshot);
     LARGE_INTEGER origin{};
     if (stream->Seek(origin, STREAM_SEEK_SET, nullptr) != S_OK) {
         return std::nullopt;
     }
 
-    std::unique_ptr<Gdiplus::Bitmap> source(Gdiplus::Bitmap::FromStream(stream, FALSE));
+    std::unique_ptr<Gdiplus::Bitmap> source(Gdiplus::Bitmap::FromStream(stream.get(), FALSE));
     if (!source || source->GetLastStatus() != Gdiplus::Ok) {
         return std::nullopt;
     }
@@ -416,6 +375,18 @@ std::optional<ClipboardBinaryBuffer> DefaultCreateThumbnailPng(
     }
 
     return SaveBitmapToPngBytes(thumbnail);
+}
+
+std::optional<ClipboardBinaryBuffer> DefaultCreateThumbnailPng(
+    const ClipboardBinaryBuffer& sourcePng, int maxWidth, int maxHeight) {
+    if (sourcePng.empty() || maxWidth <= 0 || maxHeight <= 0) return std::nullopt;
+
+    auto stream = OpenImageStream();
+    if (!stream) return std::nullopt;
+    ULONG written = 0;
+    if (stream->Write(sourcePng.data(), static_cast<ULONG>(sourcePng.size()), &written) != S_OK ||
+        written != sourcePng.size()) return std::nullopt;
+    return RenderThumbnailPng(std::move(stream), maxWidth, maxHeight);
 }
 
 class ClipboardLease {
@@ -591,6 +562,49 @@ ClipboardCaptureService::ClipboardCaptureService(Database& database, ClipboardCa
 std::optional<ClipboardBinaryBuffer> ClipboardCaptureService::CreateThumbnailPng(
     const ClipboardBinaryBuffer& sourcePng, const int maxWidth, const int maxHeight) {
     return DefaultCreateThumbnailPng(sourcePng, maxWidth, maxHeight);
+}
+
+std::optional<ClipboardBinaryBuffer> ClipboardCaptureService::CreateThumbnailPngFromFile(
+    const std::wstring& path, int maxWidth, int maxHeight, const ClipboardThumbnailCodec& codec) {
+    // Keep cleanup and replacement possible while taking one snapshot of the opened file.
+    const auto raw = ::CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (raw == INVALID_HANDLE_VALUE) return std::nullopt;
+    std::unique_ptr<void, decltype(&::CloseHandle)> file(raw, &::CloseHandle);
+    LARGE_INTEGER size{};
+    if (!::GetFileSizeEx(raw, &size) || size.QuadPart <= 0 || size.QuadPart > 256LL * 1024 * 1024)
+        return std::nullopt;
+    const auto length = static_cast<DWORD>(size.QuadPart);
+    const auto readSnapshot = [&](void* destination) {
+        DWORD read = 0;
+        const bool complete = ::ReadFile(file.get(), destination, length, &read, nullptr) && read == length;
+        file.reset(); // No source handle during decoding or an injected callback.
+        return complete;
+    };
+    if (codec) {
+        ClipboardBinaryBuffer bytes(length);
+        if (!readSnapshot(bytes.data())) return std::nullopt;
+        return codec(bytes, maxWidth, maxHeight);
+    }
+    if (maxWidth <= 0 || maxHeight <= 0) return std::nullopt;
+
+    GlobalBlock block(::GlobalAlloc(GMEM_MOVEABLE, length), &::GlobalFree);
+    if (!block) return std::nullopt;
+    auto stream = OpenImageStream(std::move(block));
+    if (!stream) return std::nullopt;
+    // Size the stream before obtaining its handle. Rounding and SetSize may change the block.
+    ULARGE_INTEGER exact{};
+    exact.QuadPart = length;
+    HGLOBAL memory = nullptr;
+    if (stream->SetSize(exact) != S_OK ||
+        ::GetHGlobalFromStream(stream.get(), &memory) != S_OK || !memory) return std::nullopt;
+    auto* buffer = ::GlobalLock(memory);
+    if (!buffer) return std::nullopt;
+    const bool complete = readSnapshot(buffer);
+    ::SetLastError(NO_ERROR);
+    if (!::GlobalUnlock(memory) && ::GetLastError() != NO_ERROR) return std::nullopt;
+    if (!complete) return std::nullopt;
+    return RenderThumbnailPng(std::move(stream), maxWidth, maxHeight);
 }
 
 bool ClipboardCaptureService::UpdateCaptureSettings(

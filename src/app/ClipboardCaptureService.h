@@ -39,12 +39,12 @@ struct ClipboardReadApiHooks {
     std::function<SIZE_T(HANDLE handle)> clipboardDataSize;
 };
 
+using ClipboardThumbnailCodec = std::function<std::optional<ClipboardBinaryBuffer>(
+    const ClipboardBinaryBuffer& sourcePng, int maxWidth, int maxHeight)>;
+
 struct ClipboardImageCodecApiHooks {
     std::function<std::optional<ClipboardBinaryBuffer>(HANDLE bitmapHandle)> encodeBitmapToPng;
-    std::function<std::optional<ClipboardBinaryBuffer>(
-        const ClipboardBinaryBuffer& sourcePng,
-        int maxWidth,
-        int maxHeight)> createThumbnailPng;
+    ClipboardThumbnailCodec createThumbnailPng;
 };
 
 struct ClipboardCaptureOptions {
@@ -87,6 +87,8 @@ public:
     bool UpdateCaptureSettings(bool replaceRecentDuplicates, unsigned int historyLimit);
     static std::optional<ClipboardBinaryBuffer> CreateThumbnailPng(
         const ClipboardBinaryBuffer& sourcePng, int maxWidth, int maxHeight);
+    static std::optional<ClipboardBinaryBuffer> CreateThumbnailPngFromFile(
+        const std::wstring& path, int maxWidth, int maxHeight, const ClipboardThumbnailCodec& codec = {});
 
 private:
     long long ResolveTimestamp() const;

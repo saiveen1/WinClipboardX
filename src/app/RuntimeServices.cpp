@@ -84,41 +84,18 @@ bool FileHasBytes(const std::filesystem::path& path) {
         std::filesystem::file_size(path, error) > 0 && !error;
 }
 
-ClipboardBinaryBuffer ReadBinaryFile(const std::filesystem::path& path) {
-    // A renderer must not prevent authorized cleanup from deleting an unreferenced source.
-    const auto raw = ::CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (raw == INVALID_HANDLE_VALUE) return {};
-    const std::unique_ptr<void, decltype(&::CloseHandle)> file(raw, ::CloseHandle);
-    LARGE_INTEGER size{};
-    if (!::GetFileSizeEx(raw, &size) || size.QuadPart <= 0 || size.QuadPart > 256LL * 1024 * 1024) return {};
-    ClipboardBinaryBuffer bytes(static_cast<std::size_t>(size.QuadPart));
-    DWORD read = 0;
-    if (!::ReadFile(raw, bytes.data(), static_cast<DWORD>(bytes.size()), &read, nullptr) || read != bytes.size()) return {};
-    return bytes;
-}
-
 ThumbnailRenderer ResolveThumbnailGenerateHandler(const RuntimeServicesOptions& options) {
     if (options.thumbnailGenerateHandler) {
         return options.thumbnailGenerateHandler;
     }
 
-    const auto createThumbnailPng = options.clipboardCapture.clipboardImageCodec.createThumbnailPng
-        ? options.clipboardCapture.clipboardImageCodec.createThumbnailPng
-        : ClipboardCaptureService::CreateThumbnailPng;
-
-    return [createThumbnailPng](const ThumbnailRequest& request) -> std::optional<ClipboardBinaryBuffer> {
-        ClipboardBinaryBuffer fileBytes;
-        const auto* sourcePng = &request.sourcePng;
-        if (sourcePng->empty()) {
-            fileBytes = ReadBinaryFile(request.originalAbsPath);
-            sourcePng = &fileBytes;
+    return [codec = options.clipboardCapture.clipboardImageCodec.createThumbnailPng](const ThumbnailRequest& request) {
+        if (request.sourcePng.empty()) {
+            return ClipboardCaptureService::CreateThumbnailPngFromFile(
+                request.originalAbsPath, request.maxWidth, request.maxHeight, codec);
         }
-        if (sourcePng->empty()) {
-            return std::nullopt;
-        }
-
-        return createThumbnailPng(*sourcePng, request.maxWidth, request.maxHeight);
+        if (codec) return codec(request.sourcePng, request.maxWidth, request.maxHeight);
+        return ClipboardCaptureService::CreateThumbnailPng(request.sourcePng, request.maxWidth, request.maxHeight);
     };
 }
 

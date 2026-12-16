@@ -8,10 +8,14 @@
 #include "storage/StorageWorker.h"
 
 #include <chrono>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <future>
+#include <iterator>
+#include <memory>
 #include <optional>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -36,10 +40,18 @@ const winclipboardx::ClipboardBinaryBuffer kSmallPng{
     0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
 };
 
-void WritePng(const std::filesystem::path& path) {
+void WritePng(const std::filesystem::path& path, const winclipboardx::ClipboardBinaryBuffer& bytes = kSmallPng) {
     std::filesystem::create_directories(path.parent_path());
     std::ofstream output(path, std::ios::binary);
-    output.write(reinterpret_cast<const char*>(kSmallPng.data()), kSmallPng.size());
+    if (!bytes.empty()) output.write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    output.close();
+    REQUIRE(output.good());
+}
+
+winclipboardx::ClipboardBinaryBuffer ReadThumbnail(const std::filesystem::path& path) {
+    std::ifstream input(path, std::ios::binary);
+    REQUIRE(input.good());
+    return {std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
 }
 
 winclipboardx::RuntimeServicesHooks InMemoryRuntimeHooks() {
@@ -186,6 +198,123 @@ TEST_CASE("storage worker bounds queued work without discarding accepted jobs") 
     CHECK(completed == 3);
 }
 
+TEST_CASE("file thumbnail matches the existing memory codec with sharing and read errors") {
+    using namespace winclipboardx;
+    RuntimePerformanceDirectory directory;
+    const auto path = directory.path / L"source \u56fe.png";
+    auto png = kSmallPng;
+    SUBCASE("unaligned file length without scaling") {}
+    SUBCASE("downscale a patterned image") {
+        BITMAPINFOHEADER info{};
+        info.biSize = sizeof(info);
+        info.biWidth = 641;
+        info.biHeight = 359;
+        info.biPlanes = 1;
+        info.biBitCount = 32;
+        info.biSizeImage = info.biWidth * info.biHeight * 4;
+        BITMAPFILEHEADER header{};
+        header.bfType = 0x4d42;
+        header.bfOffBits = sizeof(header) + sizeof(info);
+        header.bfSize = header.bfOffBits + info.biSizeImage;
+        ClipboardBinaryBuffer bmp(header.bfSize);
+        std::memcpy(bmp.data(), &header, sizeof(header));
+        std::memcpy(bmp.data() + sizeof(header), &info, sizeof(info));
+        unsigned value = 73;
+        for (size_t i = header.bfOffBits; i < bmp.size(); ++i) {
+            value = value * 1664525U + 1013904223U;
+            bmp[i] = static_cast<unsigned char>(value >> 24);
+        }
+        auto generated = ClipboardCaptureService::CreateThumbnailPng(bmp, info.biWidth, info.biHeight);
+        REQUIRE(generated);
+        png = std::move(*generated);
+        REQUIRE(png.size() > 256 * 1024);
+    }
+
+    WritePng(path, png);
+    const auto expected = ClipboardCaptureService::CreateThumbnailPng(png, 103, 61);
+    REQUIRE(expected);
+    REQUIRE_FALSE(expected->empty());
+    const auto render = [&] { return ClipboardCaptureService::CreateThumbnailPngFromFile(path.wstring(), 103, 61); };
+    {
+        // Opening the reader requires sharing all three access modes of this existing handle.
+        const auto handle = ::CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE | DELETE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        REQUIRE(handle != INVALID_HANDLE_VALUE);
+        const std::unique_ptr<void, decltype(&::CloseHandle)> owner(handle, &::CloseHandle);
+        CHECK(bool(render() == expected));
+        OVERLAPPED lock{};
+        REQUIRE(::LockFileEx(handle, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &lock));
+        CHECK_FALSE(render());
+        REQUIRE(::UnlockFileEx(handle, 0, 1, 0, &lock));
+        CHECK(bool(render() == expected));
+    }
+    CHECK(std::filesystem::remove(path));
+    CHECK_FALSE(render());
+}
+
+TEST_CASE("file thumbnail rejects bad input and releases the source before calling an injected codec") {
+    using namespace winclipboardx;
+    RuntimePerformanceDirectory directory;
+    const auto path = directory.path / L"input.png";
+    int calls = 0;
+    const ClipboardThumbnailCodec codec = [&](const ClipboardBinaryBuffer& bytes, int width, int height) {
+        ++calls;
+        const auto handle = ::CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, TRUNCATE_EXISTING, 0, nullptr);
+        REQUIRE(handle != INVALID_HANDLE_VALUE);
+        ::CloseHandle(handle);
+        CHECK(bytes == kSmallPng);
+        CHECK((width == 128 && height == 72));
+        return std::optional<ClipboardBinaryBuffer>{ClipboardBinaryBuffer{1, 2, 3}};
+    };
+    const auto custom = [&] { return ClipboardCaptureService::CreateThumbnailPngFromFile(path.wstring(), 128, 72, codec); };
+    CHECK_FALSE(custom());
+    WritePng(path, {});
+    CHECK_FALSE(custom());
+    CHECK_FALSE(ClipboardCaptureService::CreateThumbnailPngFromFile(path.wstring(), 128, 72));
+    std::filesystem::resize_file(path, 256ULL * 1024 * 1024 + 1);
+    CHECK_FALSE(custom());
+    CHECK_FALSE(ClipboardCaptureService::CreateThumbnailPngFromFile(path.wstring(), 128, 72));
+    CHECK(calls == 0);
+    WritePng(path, {0x89, 'P', 'N', 'G'});
+    CHECK_FALSE(ClipboardCaptureService::CreateThumbnailPngFromFile(path.wstring(), 128, 72));
+    WritePng(path);
+    CHECK_FALSE(ClipboardCaptureService::CreateThumbnailPngFromFile(path.wstring(), 0, 72));
+    CHECK_FALSE(ClipboardCaptureService::CreateThumbnailPngFromFile(path.wstring(), 128, -1));
+    const auto result = custom();
+    REQUIRE(result);
+    CHECK((*result == ClipboardBinaryBuffer{1, 2, 3}));
+    CHECK(calls == 1);
+    CHECK(std::filesystem::file_size(path) == 0);
+}
+
+TEST_CASE("runtime thumbnail worker prefers queued bytes and renders file-only requests after failure") {
+    using namespace winclipboardx;
+    RuntimePerformanceDirectory directory;
+    const auto source = directory.path / L"source.png";
+    const auto target = directory.path / L"thumb.png";
+    RuntimeServices runtime(InMemoryRuntimeHooks());
+    RuntimeServicesOptions options;
+    options.databasePath = (directory.path / L"unused.db").wstring();
+    REQUIRE(runtime.Start(options));
+    HistoryRepository(*runtime.DatabaseHandle()).InsertImage(L"source.png", L"thumb.png", L"image:fixture", false, 1);
+    const auto generate = [&](ClipboardBinaryBuffer bytes = {}) {
+        runtime.Thumbnails().QueueGenerate(source.wstring(), target.wstring(), std::move(bytes), 120, 60);
+        runtime.Thumbnails().WaitForIdle();
+    };
+    const auto expected = ClipboardCaptureService::CreateThumbnailPng(kSmallPng, 120, 60);
+    REQUIRE(expected);
+    WritePng(source, {1, 2, 3});
+    generate();
+    CHECK_FALSE(std::filesystem::exists(target));
+    generate(kSmallPng);
+    CHECK(ReadThumbnail(target) == *expected);
+    REQUIRE(std::filesystem::remove(target));
+    WritePng(source);
+    generate();
+    CHECK(ReadThumbnail(target) == *expected);
+    runtime.Stop();
+}
+
 TEST_CASE("runtime default codec repairs missing legacy and original-path thumbnails in background") {
     RuntimePerformanceDirectory directory;
     const auto databasePath = directory.path / L"clipboard.db";
@@ -207,10 +336,13 @@ TEST_CASE("runtime default codec repairs missing legacy and original-path thumbn
     winclipboardx::HistoryRepository repaired(*runtime.DatabaseHandle());
     const auto page = repaired.ListPage(0, 10, L"");
     REQUIRE(page.size() == 3);
+    const auto expected = winclipboardx::ClipboardCaptureService::CreateThumbnailPng(kSmallPng,
+        options.clipboardCapture.imageThumbnailMaxWidth, options.clipboardCapture.imageThumbnailMaxHeight);
+    REQUIRE(expected);
     for (const auto& item : page) {
         CHECK_FALSE(item.thumbRelPath.empty());
         CHECK(item.thumbRelPath != item.imageRelPath);
-        CHECK(std::filesystem::file_size(directory.path / item.thumbRelPath) > 0);
+        CHECK(ReadThumbnail(directory.path / item.thumbRelPath) == *expected);
         CHECK(std::filesystem::file_size(directory.path / item.imageRelPath) == kSmallPng.size());
     }
     winclipboardx::FavoritesRepository repairedFavorites(*runtime.DatabaseHandle());
