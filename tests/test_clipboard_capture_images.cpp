@@ -9,10 +9,15 @@
 #include <fstream>
 #include <algorithm>
 #include <cstring>
+#include <memory>
 #include <optional>
 #include <string>
 #include <system_error>
+#include <type_traits>
 #include <vector>
+
+#include <propidl.h>
+#include <gdiplus.h>
 
 namespace {
 
@@ -424,6 +429,95 @@ TEST_CASE("clipboard capture service ingests CF_DIB clipboard payloads when CF_B
     CHECK(ReadBinaryFile(tempDir.Path() / page[0].imageRelPath).empty() == false);
 
     ::GlobalFree(dibHandle);
+}
+
+TEST_CASE("clipboard capture service preserves padded DIB pixels after releasing the source") {
+    using namespace winclipboardx;
+    ScopedTempDir tempDir(L"capture-images-dib-stream");
+    auto db = Database::OpenInMemory();
+    bool topDown = false, truncated = false, accept = true;
+    SUBCASE("bottom-up CF_DIB") {}
+    SUBCASE("top-down CF_DIBV5") { topDown = true; }
+    SUBCASE("color table extends beyond the snapshot") { truncated = true; }
+    SUBCASE("superseded snapshot") { accept = false; }
+
+    // Three BGR pixels per row, followed by three nonzero padding bytes.
+    const BYTE pixels[2][12] = {{1, 2, 3, 11, 12, 13, 21, 22, 23, 255, 255, 255},
+                                {4, 5, 6, 14, 15, 16, 24, 25, 26, 255, 255, 255}};
+    BITMAPV5HEADER header{};
+    header.bV5Size = topDown ? sizeof(header) : sizeof(BITMAPINFOHEADER);
+    header.bV5Width = 3;
+    header.bV5Height = topDown ? -2 : 2;
+    header.bV5Planes = 1;
+    header.bV5BitCount = 24;
+    header.bV5Compression = BI_RGB;
+    header.bV5SizeImage = sizeof(pixels);
+    header.bV5ClrUsed = truncated ? 256 : 0;
+    header.bV5CSType = 0x73524742; // LCS_sRGB without the multi-character literal in MinGW headers.
+    header.bV5Intent = LCS_GM_IMAGES;
+    std::unique_ptr<std::remove_pointer_t<HGLOBAL>, decltype(&::GlobalFree)> source(
+        ::GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, header.bV5Size + sizeof(pixels)), &::GlobalFree);
+    REQUIRE(source);
+    auto* data = static_cast<BYTE*>(::GlobalLock(source.get()));
+    REQUIRE(data != nullptr);
+    std::memcpy(data, &header, header.bV5Size);
+    std::memcpy(data + header.bV5Size, pixels, sizeof(pixels));
+    ::GlobalUnlock(source.get());
+
+    const UINT format = topDown ? CF_DIBV5 : CF_DIB;
+    ClipboardCaptureOptions options;
+    options.imageStoreRoot = tempDir.Path().wstring();
+    options.clipboardReadApi.openClipboard = [](HWND) { return true; };
+    options.clipboardReadApi.isFormatAvailable = [format](UINT f) { return f == format; };
+    options.clipboardReadApi.getClipboardData = [&](UINT f) { return f == format ? source.get() : nullptr; };
+    options.clipboardReadApi.closeClipboard = [&] {
+        CHECK((::GlobalFlags(source.get()) & GMEM_LOCKCOUNT) == 0);
+        source.reset();
+        return true;
+    };
+    BinaryBuffer queued;
+    options.queueThumbnailGeneration = [&](const auto&, const auto&, const BinaryBuffer& png, int, int) {
+        CHECK_FALSE(source);
+        queued = png;
+    };
+    ClipboardCaptureService capture(*db, options);
+    const auto result = capture.CaptureCurrent([&] { CHECK(source); return accept; });
+    CHECK_FALSE(source);
+    HistoryRepository history(*db);
+    if (!accept || truncated) {
+        CHECK_FALSE(result.Changed());
+        CHECK(queued.empty());
+        CHECK(std::filesystem::is_empty(tempDir.Path()));
+        CHECK(history.ListPage(0, 0, L"").totalCount == 0);
+        return;
+    }
+    REQUIRE(result.inserted);
+    const auto item = history.GetById(result.historyId);
+    REQUIRE(item);
+    const auto path = tempDir.Path() / item->imageRelPath;
+    const BYTE signature[] = {0x89, 'P', 'N', 'G', 13, 10, 26, 10};
+    REQUIRE(queued.size() >= sizeof(signature));
+    CHECK(std::memcmp(queued.data(), signature, sizeof(signature)) == 0);
+    REQUIRE(ReadBinaryFile(path) == queued);
+    CHECK(item->dedupKey == L"image:" + HexFingerprint(queued));
+
+    struct Session {
+        ULONG_PTR token = 0;
+        ~Session() { if (token) Gdiplus::GdiplusShutdown(token); }
+    } session;
+    Gdiplus::GdiplusStartupInput input;
+    REQUIRE(Gdiplus::GdiplusStartup(&session.token, &input, nullptr) == Gdiplus::Ok);
+    Gdiplus::Bitmap png(path.c_str());
+    REQUIRE(png.GetLastStatus() == Gdiplus::Ok);
+    REQUIRE((png.GetWidth() == 3 && png.GetHeight() == 2));
+    for (int y = 0; y < 2; ++y) {
+        for (int x = 0; x < 3; ++x) {
+            Gdiplus::Color pixel;
+            REQUIRE(png.GetPixel(x, y, &pixel) == Gdiplus::Ok);
+            const auto* bgr = &pixels[topDown ? y : 1 - y][3 * x];
+            CHECK(pixel.GetValue() == Gdiplus::Color(255, bgr[2], bgr[1], bgr[0]).GetValue());
+        }
+    }
 }
 
 TEST_CASE("image recapture never removes the new owner of a reused history ID") {

@@ -8,7 +8,9 @@
 #include <cwchar>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <memory>
+#include <type_traits>
 #include <utility>
 
 #include <propidl.h>
@@ -245,30 +247,60 @@ std::size_t DibColorTableBytes(const BITMAPINFOHEADER& header) {
     return tableBytes;
 }
 
-std::optional<ClipboardBinaryBuffer> DefaultEncodeDibToPng(const ClipboardBinaryBuffer& dibBytes) {
-    if (dibBytes.size() < sizeof(BITMAPINFOHEADER)) {
-        return std::nullopt;
+// Reserve the file header in the private snapshot. Once the clipboard is
+// closed, the BMP stream can take ownership without copying the pixels.
+struct DibSnapshot {
+    std::unique_ptr<std::remove_pointer_t<HGLOBAL>, decltype(&::GlobalFree)> memory{nullptr, &::GlobalFree};
+    BITMAPINFOHEADER header{};
+    DWORD size = 0;
+};
+
+std::optional<DibSnapshot> ReadClipboardDib(HANDLE source) {
+    const auto bytes = source ? ::GlobalSize(source) : 0;
+    if (!bytes) return std::nullopt;
+
+    // Unavailable handles permit format fallback. A present but invalid DIB
+    // still takes precedence and is rejected after the snapshot is confirmed.
+    if (bytes < sizeof(BITMAPINFOHEADER) ||
+        bytes > (std::numeric_limits<DWORD>::max)() - sizeof(BITMAPFILEHEADER)) {
+        return DibSnapshot{};
     }
 
-    BITMAPINFOHEADER header{};
-    std::memcpy(&header, dibBytes.data(), sizeof(header));
-    if (header.biSize < sizeof(BITMAPINFOHEADER) || dibBytes.size() < static_cast<std::size_t>(header.biSize)) {
+    DibSnapshot result;
+    result.size = static_cast<DWORD>(sizeof(BITMAPFILEHEADER) + bytes);
+    result.memory.reset(::GlobalAlloc(GMEM_MOVEABLE, result.size));
+    if (!result.memory) return DibSnapshot{};
+    auto* buffer = static_cast<BYTE*>(::GlobalLock(result.memory.get()));
+    if (!buffer) return DibSnapshot{};
+    const auto* data = ::GlobalLock(source);
+    if (data) {
+        std::memcpy(buffer + sizeof(BITMAPFILEHEADER), data, bytes);
+        (void)::GlobalUnlock(source);
+        // The 14-byte BMP header leaves the DIB unaligned.
+        std::memcpy(&result.header, buffer + sizeof(BITMAPFILEHEADER), sizeof(result.header));
+    }
+    (void)::GlobalUnlock(result.memory.get());
+    if (!data) return std::nullopt;
+    return result;
+}
+
+std::optional<ClipboardBinaryBuffer> DefaultEncodeDibToPng(DibSnapshot dib) {
+    if (!dib.memory) return std::nullopt;
+    const auto dibBytes = dib.size - sizeof(BITMAPFILEHEADER);
+    const auto& header = dib.header;
+    if (header.biSize < sizeof(BITMAPINFOHEADER) || dibBytes < static_cast<std::size_t>(header.biSize)) {
         return std::nullopt;
     }
 
     const auto pixelDataOffset = static_cast<std::size_t>(header.biSize) + DibColorTableBytes(header);
-    if (dibBytes.size() < pixelDataOffset) {
+    if (dibBytes < pixelDataOffset) {
         return std::nullopt;
     }
 
     BITMAPFILEHEADER fileHeader{};
     fileHeader.bfType = 0x4D42;
     fileHeader.bfOffBits = static_cast<DWORD>(sizeof(BITMAPFILEHEADER) + pixelDataOffset);
-    fileHeader.bfSize = static_cast<DWORD>(sizeof(BITMAPFILEHEADER) + dibBytes.size());
-
-    ClipboardBinaryBuffer bmpBytes(sizeof(BITMAPFILEHEADER) + dibBytes.size());
-    std::memcpy(bmpBytes.data(), &fileHeader, sizeof(fileHeader));
-    std::memcpy(bmpBytes.data() + sizeof(BITMAPFILEHEADER), dibBytes.data(), dibBytes.size());
+    fileHeader.bfSize = dib.size;
 
     ScopedGdiplusSession gdiplus;
     if (!gdiplus) {
@@ -276,10 +308,11 @@ std::optional<ClipboardBinaryBuffer> DefaultEncodeDibToPng(const ClipboardBinary
     }
 
     IStream* stream = nullptr;
-    if (CreateStreamOnHGlobal(nullptr, TRUE, &stream) != S_OK || stream == nullptr) {
+    if (CreateStreamOnHGlobal(dib.memory.get(), TRUE, &stream) != S_OK || stream == nullptr) {
         return std::nullopt;
     }
 
+    (void)dib.memory.release(); // The stream now owns and frees the movable block.
     struct ScopedStream {
         IStream* stream = nullptr;
 
@@ -290,9 +323,12 @@ std::optional<ClipboardBinaryBuffer> DefaultEncodeDibToPng(const ClipboardBinary
         }
     } scopedStream{stream};
 
+    // GlobalAlloc can round the allocation up. Expose exactly the captured bytes.
+    ULARGE_INTEGER size{};
+    size.QuadPart = fileHeader.bfSize;
     ULONG written = 0;
-    if (stream->Write(bmpBytes.data(), static_cast<ULONG>(bmpBytes.size()), &written) != S_OK ||
-        written != bmpBytes.size()) {
+    if (stream->SetSize(size) != S_OK ||
+        stream->Write(&fileHeader, sizeof(fileHeader), &written) != S_OK || written != sizeof(fileHeader)) {
         return std::nullopt;
     }
 
@@ -417,13 +453,13 @@ std::optional<ClipboardImageContent> ReadClipboardImage(const ClipboardCaptureOp
         encodedImage = ReadClipboardHandleBytes(getClipboardData(pngFormat));
     }
 
-    std::optional<ClipboardBinaryBuffer> dibImage;
+    std::optional<DibSnapshot> dibImage;
     if ((!encodedImage.has_value() || encodedImage->empty()) && isFormatAvailable(CF_DIBV5)) {
-        dibImage = ReadClipboardHandleBytes(getClipboardData(CF_DIBV5));
+        dibImage = ReadClipboardDib(getClipboardData(CF_DIBV5));
     }
     if ((!encodedImage.has_value() || encodedImage->empty()) &&
-        (!dibImage.has_value() || dibImage->empty()) && isFormatAvailable(CF_DIB)) {
-        dibImage = ReadClipboardHandleBytes(getClipboardData(CF_DIB));
+        !dibImage && isFormatAvailable(CF_DIB)) {
+        dibImage = ReadClipboardDib(getClipboardData(CF_DIB));
     }
 
     struct OwnedBitmap {
@@ -431,7 +467,7 @@ std::optional<ClipboardImageContent> ReadClipboardImage(const ClipboardCaptureOp
         ~OwnedBitmap() { if (handle != nullptr) { ::DeleteObject(handle); } }
     } bitmapCopy;
     if ((!encodedImage.has_value() || encodedImage->empty()) &&
-        (!dibImage.has_value() || dibImage->empty()) && isFormatAvailable(kClipboardImageFormat)) {
+        !dibImage && isFormatAvailable(kClipboardImageFormat)) {
         const auto bitmapHandle = getClipboardData(kClipboardImageFormat);
         if (bitmapHandle != nullptr) {
             if (options.clipboardImageCodec.encodeBitmapToPng) {
@@ -448,8 +484,8 @@ std::optional<ClipboardImageContent> ReadClipboardImage(const ClipboardCaptureOp
     // bitmap above are ours, so encoding and disk I/O no longer block other apps.
     if (acceptSnapshot && !acceptSnapshot()) return std::nullopt;
     clipboard.Close();
-    if (dibImage.has_value() && !dibImage->empty()) {
-        encodedImage = DefaultEncodeDibToPng(*dibImage);
+    if (dibImage) {
+        encodedImage = DefaultEncodeDibToPng(std::move(*dibImage));
     } else if (bitmapCopy.handle != nullptr) {
         encodedImage = DefaultEncodeBitmapToPng(bitmapCopy.handle);
     }
