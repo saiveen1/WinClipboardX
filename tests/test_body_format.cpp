@@ -239,6 +239,107 @@ TEST_CASE("body format: packing only returns complete beneficial frames") {
     }
 }
 
+TEST_CASE("body format: unpack returns exact TEXT across the ownership boundary and leading BOMs") {
+    auto db = Database::OpenInMemory({DatabaseOpenMode::ReadWriteCreate, false});
+    db->Execute("PRAGMA encoding='UTF-16le'");
+    REQUIRE(scalar(*db, L"SELECT encoding='UTF-16le' FROM pragma_encoding") == 1);
+    auto read = db->Prepare(L"SELECT wc_unpack(?1), typeof(wc_unpack(?1))");
+    const auto check = [&](const std::wstring& body) {
+        read.BindBlob(1, checkedFrame(body));
+        REQUIRE(read.Step());
+        CHECK(read.ColumnText(1) == L"text");
+        const auto result = read.ColumnText(0);
+        CHECK(result.size() == body.size());
+        CHECK(bool(result == body));
+        read.Reset();
+    };
+    check(L"");
+    check(std::wstring(1, L'\0'));
+    for (size_t units : {131071u, 131072u, 131073u}) {
+        CAPTURE(units);
+        for (wchar_t first : {L'x', L'\0', wchar_t(0xfeff), wchar_t(0xfffe)}) {
+            CAPTURE(static_cast<unsigned>(first));
+            std::wstring body(units, L'a');
+            body.front() = first;
+            body[1] = L'\0';
+            body[2] = 0xfeff;
+            body[3] = 0xfffe;
+            body[4] = 0xffff;
+            body.replace(units - 3, 2, L"\U00010400");
+            body.back() = L'\0';
+            check(body);
+        }
+    }
+}
+
+TEST_CASE("body format: unpack results survive independent cursors, reset and encoding changes") {
+    const auto first = sample(131073);
+    auto second = sample(1024 * 1024 + 1);
+    second[19] = L'\0';
+    second.back() = L'Z';
+    const auto a = checkedFrame(first), b = checkedFrame(second);
+    struct Encoding { const char* pragma; const wchar_t* name; };
+    for (const auto& encoding : {Encoding{"PRAGMA encoding='UTF-16le'", L"UTF-16le"},
+                                 Encoding{"PRAGMA encoding='UTF-8'", L"UTF-8"},
+                                 Encoding{"PRAGMA encoding='UTF-16be'", L"UTF-16be"}}) {
+        CAPTURE(encoding.pragma);
+        auto db = Database::OpenInMemory({DatabaseOpenMode::ReadWriteCreate, false});
+        db->Execute(encoding.pragma);
+        {
+            auto actual = db->Prepare(L"PRAGMA encoding");
+            REQUIRE((actual.Step() && actual.ColumnText(0) == encoding.name));
+        }
+        auto held = db->Prepare(L"SELECT wc_unpack(?1)");
+        held.BindBlob(1, a);
+        REQUIRE(held.Step());
+        {
+            auto other = db->Prepare(L"SELECT wc_unpack(?1)");
+            other.BindBlob(1, b);
+            REQUIRE(other.Step());
+            other.Reset(); // Discard the row without requesting a terminated column.
+            other.BindBlob(1, a);
+            REQUIRE(other.Step());
+            CHECK(bool(other.ColumnText(0) == first));
+            REQUIRE_FALSE(other.Step());
+            other.Reset();
+            other.BindBlob(1, b);
+            REQUIRE(other.Step()); // Finalize with an unread result.
+        }
+        CHECK(bool(held.ColumnText(0) == first));
+        held.Reset();
+        held.BindBlob(1, b);
+        REQUIRE(held.Step());
+        CHECK(bool(held.ColumnText(0) == second));
+    }
+}
+
+TEST_CASE("body format: unpack rejects bad input and invalid large frames before delivery") {
+    auto db = Database::OpenInMemory();
+    const auto reject = [&](std::string_view frame) {
+        auto read = db->Prepare(L"SELECT wc_unpack(?1)");
+        read.BindBlob(1, frame);
+        CHECK_THROWS_AS(read.Step(), std::runtime_error);
+    };
+    CHECK_THROWS_AS(db->Prepare(L"SELECT wc_unpack(NULL)").Step(), std::runtime_error);
+    CHECK_THROWS_AS(db->Prepare(L"SELECT wc_unpack('text')").Step(), std::runtime_error);
+    reject("");
+    std::wstring body(131073, L'a');
+    body[1] = L'\0';
+    auto frame = checkedFrame(body);
+    reject(frame + frame);
+    reject(frame.substr(0, frame.size() - 1));
+    auto partial = db->Prepare(L"SELECT wc_unpack(?1),wc_unpack(?2)");
+    partial.BindBlob(1, frame);
+    frame.back() ^= 1;
+    partial.BindBlob(2, frame);
+    CHECK_THROWS_AS(partial.Step(), std::runtime_error); // Discard the first result on a later error.
+    reject(frame);
+    for (wchar_t invalid : {wchar_t(0xd800), wchar_t(0xdfff)}) {
+        body.back() = invalid;
+        reject(checkedFrame(body)); // Valid checksum, malformed after NUL.
+    }
+}
+
 TEST_CASE("body format: overlapping scalar windows match independently summarized ranges") {
     auto db = Database::OpenInMemory();
     std::wstring body;

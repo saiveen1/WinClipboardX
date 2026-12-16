@@ -164,9 +164,6 @@ std::wstring Unpack(Frame frame, size_t n) {
     DecodeInto(frame, out.data(), n);
     return out;
 }
-std::wstring Unpack(Frame frame) {
-    return Unpack(frame, RawSize(frame));
-}
 template<class Visit> bool DecodeChunks(Frame frame, size_t expected, wchar_t* scratch, size_t capacity, Visit visit) {
     using Stream = std::remove_pointer_t<decltype(Z(createDStream)())>;
     auto deleter = Z(freeDStream);
@@ -451,16 +448,43 @@ Frame Blob(sqlite3_value* value) {
     Require(p && n > 0, "Missing body frame");
     return {p, static_cast<size_t>(n)};
 }
+bool NeedsBomEscape(std::wstring_view text) {
+    return !text.empty() && (text.front() == 0xfeff || text.front() == 0xfffe);
+}
 void ReturnText(sqlite3_context* ctx, std::wstring_view text) {
     // sqlite3_result_text16 interprets a leading BOM. Escape a literal BOM or swapped BOM as data.
     std::wstring escaped;
-    if (!text.empty() && (text.front() == 0xfeff || text.front() == 0xfffe)) {
+    if (NeedsBomEscape(text)) {
         escaped.reserve(text.size() + 1);
         escaped += static_cast<wchar_t>(0xfeff);
         escaped += text;
         text = escaped;
     }
     Sql().result_text16(ctx, text.data(), static_cast<int>(2 * text.size()), reinterpret_cast<Destroy>(-1));
+}
+extern "C" {
+static void __cdecl FreeUnpackedText(void* data) noexcept {
+    delete[] static_cast<wchar_t*>(data);
+}
+}
+void ReturnUnpackedText(sqlite3_context* ctx, Frame frame) {
+    const auto bytes = RawSize(frame);
+    if (bytes <= 256 * 1024) {
+        ReturnText(ctx, Unpack(frame, bytes));
+        return;
+    }
+    const auto units = bytes / sizeof(wchar_t);
+    std::unique_ptr<wchar_t[]> output(new wchar_t[units + 1]);
+    const auto text = DecodeInto(frame, output.get(), bytes);
+    Require(text.data() == output.get() && text.size() == units, "Invalid unpacked body range");
+    output[units] = L'\0';
+    if (NeedsBomEscape(text)) {
+        ReturnText(ctx, text);
+        return;
+    }
+    // Pass only the allocation base and the explicit byte count (embedded NULs).
+    // SQLite may call the destructor before returning, including on error.
+    Sql().result_text16(ctx, output.release(), static_cast<int>(bytes), FreeUnpackedText);
 }
 std::wstring_view BodyMatchWindow(std::wstring_view body, std::wstring_view literal, std::wstring_view* firstHit = nullptr) {
     const auto* first = body.data();
@@ -619,7 +643,7 @@ template<Op op> void Evaluate(sqlite3_context* ctx, int, sqlite3_value** argv) n
             // Text() obtains value_text16 before value_bytes16, so NUL is data, not a terminator.
             api.result_int(ctx, static_cast<int>(Text(argv[0]).size() * sizeof(wchar_t)));
         } else if constexpr (op == Op::Unpack) {
-            ReturnText(ctx, Unpack(Blob(argv[0])));
+            ReturnUnpackedText(ctx, Blob(argv[0]));
         } else if constexpr (op == Op::MatchWindow) {
             const auto frame = Blob(argv[0]);
             const auto bytes = RawSize(frame);
