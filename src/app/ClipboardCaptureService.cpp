@@ -637,7 +637,7 @@ ClipboardCaptureResult ClipboardCaptureService::IngestText(const std::wstring& t
             result.updatedExisting = true;
             result.replacedRecentDuplicate = true;
         } else {
-            result.historyId = history_.InsertText(content, false, timestamp);
+            result.historyId = history_.InsertCapturedText(content, timestamp);
             result.inserted = result.historyId > 0;
         }
         if (result.inserted && options_.historyLimit > 0U) {

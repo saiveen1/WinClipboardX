@@ -16,7 +16,7 @@ Native Windows views captured during a UI test with sample clipboard entries.
 
 ## Run and use
 
-**WinClipboardX 0.5.0** improves search, history paging, long-text previews and index generation. The portable build is a single `WinClipboardX.exe` with no installer or companion DLL.
+**WinClipboardX 0.5.0** improves search, history paging, long-text previews and index generation. Reopening unchanged history reuses the visible list when its layout still fits. Capturing screenshots and pasting PNGs use fewer full-image copies. On compatible format 7 stores, the app can compress a new long text before writing it to reduce temporary disk usage. The portable build is a single `WinClipboardX.exe` with no installer or companion DLL.
 
 **Upgrading from 0.4.1?** Stores already on format 7 need no migration or index rebuild. Before running 0.5.0, use the old version to export a private backup and close all instances. The first writable open upgrades earlier formats to format 7. Replacing the EXE alone will not roll back a migration. See the [upgrade and rollback instructions](resources/UPGRADE.txt).
 

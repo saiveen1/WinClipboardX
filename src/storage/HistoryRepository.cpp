@@ -4,6 +4,7 @@
 #include "core/ContentFingerprint.h"
 #include "core/HistoryPrimeHandoff.h"
 #include "storage/BodyCodec.h"
+#include "storage/Schema.h"
 #include "storage/SearchCandidates.h"
 #include "storage/HistoryProjection.h"
 #include "storage/SearchMatchWindow.h"
@@ -214,10 +215,69 @@ long long HistoryRepository::InsertText(
 }
 
 long long HistoryRepository::InsertText(const FingerprintedText& text, const bool pinned, const long long timestamp) {
+    return InsertTextRow(text, pinned, timestamp, false);
+}
+
+long long HistoryRepository::InsertCapturedText(const FingerprintedText& text, const long long timestamp) {
+    // A normal insert writes the raw row, adds a frame, then removes the raw
+    // body. For side frames the final row never needs either full payload.
+    // A leading BOM can be interpreted differently on overflow-page reads.
+    // Leave it, as well as extreme inputs near SQLite row limits, on the normal path.
+    if (text.body.size() <= 131072 || text.body.size() > 32u * 1024 * 1024 ||
+        text.body.front() == 0xfeff || text.body.front() == 0xfffe || !CanInsertPackedHistory(db_))
+        return InsertText(text, false, timestamp);
+
+    // Let SQLite project the bound value into the store encoding first.
+    // Keep the exact codec and dictionary used by the ordinary triggers.
+    auto pack = db_.Prepare(
+        L"SELECT frame,coalesce(wc_p32_summary(?2,(SELECT spec FROM main.history_body_dictionary "
+        L"WHERE singleton=1)),X'') FROM (SELECT wc_pack_legacy(?2) AS frame "
+        L"WHERE wc_utf16_bytes(?2)>262144 LIMIT 1 OFFSET 0) WHERE length(frame)>0");
+    Database::BindHistoryInsertBody(pack, text.body);
+    if (!pack.Step()) {
+        pack.Reset();
+        return InsertText(text, false, timestamp);
+    }
+
+    const auto summary = pack.ColumnBlob(1);
+    if (!summary.empty() && (summary.size() < 65 || summary[64] != 0 || (summary.size() - 65) % 64))
+        throw std::runtime_error("Invalid history summary");
+
+    // The caller rolls back on any failure after the metadata insert.
+    const auto id = InsertTextRow(text, false, timestamp, true);
+    {
+        auto frame = db_.Prepare(L"INSERT INTO main.history_bodies(doc,frame) VALUES(?1,?2)");
+        frame.Bind(1, id);
+        frame.BindBlob(2, pack.ColumnBlob(0));
+        if (frame.ExecuteChanges() != 1) throw std::runtime_error("History frame was not inserted");
+    }
+    // A missing or unusable dictionary supplies no evidence. A 65-byte
+    // summary is distinct: write a real document mask and an empty block BLOB.
+    if (!summary.empty()) {
+        auto screen = db_.Prepare(L"INSERT INTO main.history_body_screen(doc,bits,blocks) VALUES(?1,?2,?3)");
+        screen.Bind(1, id);
+        screen.BindBlob(2, summary.substr(0, 64));
+        screen.BindBlob(3, summary.substr(65));
+        if (screen.ExecuteChanges() != 1) throw std::runtime_error("History screen was not inserted");
+    }
+    pack.Reset();
+
+    // Only set text_z. An UPDATE OF text_content would clear the side tables.
+    auto mark = db_.Prepare(L"UPDATE main.history_items SET text_z=X'' "
+                            L"WHERE id=?1 AND text_content IS NULL AND text_z IS NULL");
+    mark.Bind(1, id);
+    if (mark.ExecuteChanges() != 1 || db_.LastInsertRowId() != id)
+        throw std::runtime_error("History frame marker was not set");
+    return id;
+}
+
+long long HistoryRepository::InsertTextRow(const FingerprintedText& text, const bool pinned,
+                                            const long long timestamp, const bool packed) {
     auto write = db_.TakeHistoryStatement(Database::HistorySql::InsertText);
     auto& insert = write.statement;
     insert.Bind(1, std::wstring(ToStorageValue(ItemKind::Text)));
-    Database::BindHistoryInsertBody(insert, text.body);
+    if (packed) insert.Bind(2, nullptr);
+    else Database::BindHistoryInsertBody(insert, text.body);
     insert.Bind(3, nullptr);
     insert.Bind(4, nullptr);
     insert.Bind(5, nullptr);
@@ -230,7 +290,9 @@ long long HistoryRepository::InsertText(const FingerprintedText& text, const boo
     insert.Bind(12, timestamp);
     insert.Bind(13, nullptr);
     insert.Bind(14, nullptr);
-    insert.Execute();
+    if (packed) {
+        if (insert.ExecuteChanges() != 1) throw std::runtime_error("History metadata was not inserted");
+    } else insert.Execute();
     const auto id = db_.LastInsertRowId();
     db_.ReturnHistoryStatement(std::move(write));
     return id;

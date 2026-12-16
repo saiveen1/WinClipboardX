@@ -105,6 +105,11 @@ public:
     std::shared_ptr<const std::wstring> LoadSharedPreviewText(long long id, HistoryPreviewReadTimings* timings = nullptr) const;
 
 private:
+    friend class ClipboardCaptureService;
+    // Only the capture service owns the surrounding write transaction.
+    long long InsertCapturedText(const FingerprintedText& text, long long timestamp);
+    long long InsertTextRow(const FingerprintedText& text, bool pinned, long long timestamp, bool packed);
+
     struct CountCache {
         DatabaseChangeToken token;
         std::wstring query;
