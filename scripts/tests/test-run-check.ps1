@@ -104,6 +104,18 @@ try {
         if (!$problem.Contains($detail)) { throw "Invalid options were not rejected before launch: $problem" }
     }
 
+    Assert-NoLaunch Compare @{} 'Compare requires -Baseline.'
+    Assert-NoLaunch Replay @{} 'Replay requires -Manifest.'
+    Assert-NoLaunch Methods @{Manifest='manifest.json'} '-Manifest requires Replay.'
+    Assert-NoLaunch Test @{Method='build.gcc-lto'} 'Option Method requires Compare.'
+    Assert-NoLaunch Compare @{Query='build'} '-Query requires Methods.'
+    Assert-NoLaunch Replay @{Experiment='P123'} 'Option Experiment requires Compare.'
+    Assert-NoLaunch Compare @{Baseline='HEAD';SkipBuild=$true} '-SkipBuild requires a performance check'
+    Assert-NoLaunch Methods @{Filter='*'} '-Filter and -SourceFile require Regression.'
+    Assert-NoLaunch Replay @{Manifest='manifest.json';Pairs=1} 'Option Pairs requires Compare.'
+    Assert-NoLaunch Test @{Candidate='INDEX'} 'Option Candidate requires Compare.'
+    Assert-NoLaunch Test @{FirstArm='B'} 'Option FirstArm requires Compare.'
+
     function Assert-BadWorkerRequest([hashtable]$request, [string]$detail) {
         $id = [guid]::NewGuid()
         $run = Join-Path $testRoot "out/checks/$id"

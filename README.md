@@ -94,6 +94,8 @@ If CI failed before publishing, fix the workflow on `main` and run `gh workflow 
 
 ## Verify a change
 
+Check past experiments with `pwsh -NoProfile -File ./scripts/run-check.ps1 Methods -Query "LTO"`. The [performance guide](benchmarks/README.md) explains how to look up rejected approaches, recompute archived results offline and compare two Git revisions in alternating order. Run `pwsh -NoProfile -File ./scripts/run-check.ps1 Replay -Manifest ./benchmarks/replays/P220.json` for the search comparison, including the process that exceeded the first-page budget.
+
 | Purpose | Command (from the repository root) |
 | --- | --- |
 | Default functional check on an existing active store, read-only | `pwsh -NoProfile -File ./scripts/run-check.ps1 Test` |

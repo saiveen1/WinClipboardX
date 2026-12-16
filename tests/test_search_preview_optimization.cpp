@@ -1,6 +1,7 @@
 #include <doctest/doctest.h>
 
 #include "ReferenceSearchPreview.h"
+#include "storage/BodyCodec.h"
 #include "storage/Database.h"
 #include "storage/SearchPreview.h"
 
@@ -119,6 +120,51 @@ TEST_CASE("packed preview windows agree with full-field SQLite across encodings 
         check(tail + L"\ufeff" + emoji + L"NeEdLe", L"needle");
         check(std::wstring(L"abc\0", 4) + pad + L"NeEdLe" + tail, L"needle");
         check(tail + pad, L"needle"); // The note is still the fallback on a miss.
+    }
+}
+
+TEST_CASE("packed preview equality matches SQLite BINARY for both bytes across streamed UTF-16 boundaries") {
+    constexpr size_t block = 128 * 1024 / sizeof(wchar_t);
+    std::wstring body(2 * block + 1, L'a'); // One code unit in the last output block.
+    body.front() = 0xfeff;
+    body[3] = L'\0';
+    body.replace(block - 1, 2, L"\U0001f642");
+    auto db = Database::OpenInMemory();
+    auto pack = db->Prepare(L"SELECT wc_pack(?1)");
+    pack.Bind(1, body);
+    REQUIRE(pack.Step());
+    const auto frame = pack.ColumnBlob(0);
+    REQUIRE(frame.size() > 18);
+    const auto preview = DecodeBodyPreview(frame, {});
+    REQUIRE(bool(preview == body));
+
+    auto binary = db->Prepare(L"SELECT wc_unpack(?1) = ?2 COLLATE BINARY");
+    const auto check = [&](const std::wstring& literal, bool match) {
+        binary.BindBlob(1, frame);
+        binary.Bind(2, literal);
+        REQUIRE(binary.Step());
+        REQUIRE((binary.ColumnInt(0) != 0) == match);
+        binary.Reset();
+
+        auto remaining = frame.substr(18);
+        const auto refill = [&] {
+            const auto slice = remaining.substr(0, 17);
+            remaining.remove_prefix(slice.size());
+            return slice;
+        };
+        CHECK(BodyFrameEquals(frame.substr(0, 18), literal, {}, refill) == match);
+        CHECK(remaining.empty());
+    };
+    check(preview, true);
+    for (size_t pos : {block - 1, block, block + 1, 2 * block - 1, 2 * block}) {
+        // Flip one byte at a time without changing the surrogate class.
+        for (int mask : {0x01, 0x100}) {
+            CAPTURE(pos);
+            CAPTURE(mask);
+            auto changed = preview;
+            changed[pos] ^= mask;
+            check(changed, false);
+        }
     }
 }
 

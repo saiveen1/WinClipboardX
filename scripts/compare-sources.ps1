@@ -1,0 +1,192 @@
+#requires -Version 7.0
+# Materialize tracked inputs only. Each arm has a disposable incremental Ninja
+# build. A change to the file set, build rules or toolchain gets a fresh slot.
+function Get-BenchmarkDigest([byte[]]$Bytes) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { return ([BitConverter]::ToString($sha.ComputeHash($Bytes))).Replace('-', '').ToLowerInvariant() }
+    finally { $sha.Dispose() }
+}
+
+function Get-BenchmarkSource($Root, [string]$Revision) {
+    $staged = $Revision -ceq 'INDEX'
+    $rev = if ($staged) { 'HEAD' } else { $Revision }
+    $commit = git -C $Root rev-parse --verify --end-of-options "$rev^{commit}"
+    if ($LASTEXITCODE -or $commit -cnotmatch '^[0-9a-f]{40}$') { throw 'Cannot resolve the specified Git revision.' }
+    $tree = if ($staged) { git -C $Root write-tree } else { git -C $Root rev-parse "$commit^{tree}" }
+    if ($LASTEXITCODE -or $tree -cnotmatch '^[0-9a-f]{40}$') { throw 'Cannot snapshot the specified Git tree.' }
+    [ordered]@{ commit=$commit; tree=$tree; staged=$staged }
+}
+
+function Resolve-ComparisonInput([string]$Directory, [string]$Relative) {
+    if ([IO.Path]::IsPathRooted($Relative) -or $Relative -match '[:]|(^|[/\\])\.\.?($|[/\\])') {
+        throw 'Input outside comparison directory.'
+    }
+    $path = [IO.Path]::GetFullPath($Directory)
+    foreach ($part in @('') + ($Relative -split '[/\\]')) {
+        if ($part) { $path = [IO.Path]::Combine($path, $part) }
+        try {
+            if ([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint) {
+                throw 'Unexpected link in comparison inputs.'
+            }
+        } catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] { continue }
+    }
+    $path
+}
+
+function Set-BenchmarkInput($Directory, $Relative, [byte[]]$Bytes) {
+    $path = Resolve-ComparisonInput $Directory $Relative
+    if ([IO.File]::Exists($path) -and (Get-BenchmarkDigest ([IO.File]::ReadAllBytes($path))) -ceq (Get-BenchmarkDigest $Bytes)) {
+        return
+    }
+    $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($path))
+    [IO.File]::WriteAllBytes($path, $Bytes)
+}
+
+function Get-ComparisonDependencyHash([string]$Path) {
+    $hash = [Security.Cryptography.SHA256]::Create()
+    try {
+        $names = [IO.Directory]::GetFiles($Path, '*', 'AllDirectories')
+        [array]::Sort($names, [StringComparer]::Ordinal)
+        $entries = foreach ($file in $names) {
+            $stream = [IO.File]::OpenRead($file)
+            try { $digest = $hash.ComputeHash($stream) } finally { $stream.Dispose() }
+            [IO.Path]::GetRelativePath($Path, $file) + '=' + [BitConverter]::ToString($digest)
+        }
+        if (!$entries) { throw 'Empty build dependency.' }
+        Get-BenchmarkDigest ([Text.Encoding]::UTF8.GetBytes(($entries -join '|')))
+    } finally { $hash.Dispose() }
+}
+
+function Get-ComparisonBuildInfo([string]$Directory, [string]$Workload, $Environment, $Dependencies) {
+    $preset = if ($Workload -eq 'Ingest') { 'debug' } else { 'release' }
+    $cache = [IO.File]::ReadAllLines((Join-Path $Directory "out/build/local/$preset/CMakeCache.txt"))
+    $info = [ordered]@{}
+    foreach ($name in 'BUILD_TYPE','CXX_FLAGS','CXX_FLAGS_RELEASE','CXX_COMPILER','MAKE_PROGRAM','COMMAND') {
+        $line = @($cache -cmatch "^CMAKE_${name}:[A-Z_]+=")
+        if ($line.Count -ne 1) { throw "Missing CMake $name." }
+        $value = ($line[0] -split '=', 2)[1]
+        $tool = @{CXX_COMPILER='compiler_sha256'; MAKE_PROGRAM='ninja_sha256'; COMMAND='cmake_sha256'}[$name]
+        if ($tool) {
+            if ((Get-FileHash -LiteralPath $value).Hash -ine $Environment[$tool]) {
+                throw "Worker used a different $name."
+            }
+        } else { $info[$name] = $value }
+    }
+    if ($info.BUILD_TYPE -cne 'Release') { throw 'Worker did not compile a Release build.' }
+    foreach ($dep in @($Dependencies.psbase.Keys)) {
+        $line = @($cache -cmatch "^FETCHCONTENT_SOURCE_DIR_$($dep.ToUpperInvariant()):[A-Z_]+=")
+        if ($line.Count -ne 1) { throw 'Missing dependency configuration.' }
+        $override = ($line[0] -split '=', 2)[1]
+        if ($Dependencies[$dep] -ceq 'FetchContent') {
+            if ($override) { throw 'Unexpected cached dependency override.' }
+            $path = Resolve-ComparisonInput $Directory "out/build/local/$preset/_deps/$dep-src"
+            $Dependencies[$dep] = Get-ComparisonDependencyHash $path
+        } elseif ($override -cne "W:/out/deps/$dep" -and
+                  $override -cne "W:/out/deps/$dep-$($Dependencies[$dep].Substring(0,16))") {
+            throw 'Unexpected dependency path in build cache.'
+        }
+    }
+    $info
+}
+
+function Initialize-ComparisonBuild($Root, $Cache, $Source, $Arm, $Workload, $Toolchain, $Directory) {
+    $utf8 = [Text.UTF8Encoding]::new($false)
+    $tree = $Source.tree
+    # Preserve the actual staged inputs for a rejected candidate, even after
+    # the index changes. Never reuse a zip supplied by an earlier comparison.
+    $archive = Join-Path $Directory "$Arm.zip"
+    # Only the fixed set of runner scripts below is ever invoked. Changes to
+    # unrelated script names or protocol tests must not evict the native build.
+    git -C $Root archive --format=zip "--output=$archive" $tree -- CMakeLists.txt CMakePresets.json LICENSE resources src tests tools
+    if ($LASTEXITCODE) { throw 'Could not export the selected source.' }
+    $Source.archive_sha256 = (Get-FileHash -LiteralPath $archive).Hash.ToLowerInvariant()
+    $inputs = @{}
+    $zip = [IO.Compression.ZipFile]::OpenRead($archive)
+    try {
+        foreach ($entry in $zip.Entries) {
+            if (!$entry.Name) { continue }
+            $data = [IO.MemoryStream]::new()
+            $stream = $entry.Open()
+            try { $stream.CopyTo($data); $inputs[$entry.FullName] = $data.ToArray() }
+            finally { $stream.Dispose(); $data.Dispose() }
+        }
+    } finally { $zip.Dispose() }
+
+    # Keep the instrument and the runner identical even on pre-framework refs.
+    $harness = @('scripts/run-check.ps1','scripts/ensure-build-env.ps1','scripts/build-profile.ps1',
+                 'scripts/measure-performance.ps1','scripts/performance-report-validation.ps1',
+                 'scripts/test-debug.ps1','tools/performance_probe.cpp')
+    if ($Workload -eq 'Capture') { $harness += 'tools/performance_workloads.h' }
+    if ($Workload -eq 'Ingest') { $harness += 'tools/ingest_benchmark.cpp' }
+    foreach ($file in $harness) { $inputs[$file] = [IO.File]::ReadAllBytes((Join-Path $Root $file)) }
+
+    $rules = $utf8.GetString($inputs['CMakeLists.txt'])
+    $presets = $utf8.GetString($inputs['CMakePresets.json']) | ConvertFrom-Json -AsHashtable
+    $preset = if ($Workload -eq 'Ingest') { 'debug' } else { 'release' }
+    $config = @($presets.configurePresets | Where-Object name -eq $preset)
+    if ($config.Count -ne 1) { throw 'Missing project build preset.' }
+    $options = $config[0].cacheVariables
+    if ($Workload -eq 'Capture') {
+        $rules += [Environment]::NewLine + 'target_compile_definitions(performance_probe PRIVATE WINCLIPBOARDX_CAPTURE_WORKLOAD=1)'
+    } elseif ($Workload -eq 'Ingest') {
+        # Regression retains its isolated test main and its usual directory.
+        $options.CMAKE_BUILD_TYPE = 'Release'
+        $options.WINCLIPBOARDX_GROUP_RELEASE_SOURCES = 'ON'
+        $rules += [Environment]::NewLine + 'set_property(TARGET winclipboardx_tests PROPERTY SOURCES tests/test_main.cpp tools/ingest_benchmark.cpp resources/app.rc)'
+    }
+    if ($options.CMAKE_BUILD_TYPE -cne 'Release') { throw 'Comparison requires a Release build.' }
+    $inputs['CMakeLists.txt'] = $utf8.GetBytes($rules + [Environment]::NewLine)
+    $identities = foreach ($file in $harness) {
+        Set-BenchmarkInput (Join-Path $Directory 'harness') $file $inputs[$file]
+        $file + '=' + (Get-BenchmarkDigest $inputs[$file])
+    }
+    $Source.harness_sha256 = Get-BenchmarkDigest ($utf8.GetBytes(($identities -join '|')))
+    $key = @($Arm, $Workload, $Toolchain, (Get-BenchmarkDigest $inputs['CMakeLists.txt']),
+             (Get-BenchmarkDigest $inputs['CMakePresets.json']), (($inputs.Keys | Sort-Object -CaseSensitive) -join '|')) -join '|'
+    $slot = (Get-BenchmarkDigest ($utf8.GetBytes($key))).Substring(0,16)
+    $dir = Resolve-ComparisonInput $Cache "$Arm-$slot"
+    $null = [IO.Directory]::CreateDirectory($dir)
+    $null = Resolve-ComparisonInput $dir "out/build/local/$preset"
+    foreach ($sub in 'src','tests','tools','scripts','resources') {
+        $child = Resolve-ComparisonInput $dir $sub
+        if (![IO.Directory]::Exists($child)) { continue }
+        foreach ($file in [IO.Directory]::EnumerateFiles($child, '*', 'AllDirectories')) {
+            $relative = [IO.Path]::GetRelativePath($dir, $file).Replace('\','/')
+            if (!$inputs.ContainsKey($relative)) { throw 'Untracked input in the comparison build cache.' }
+        }
+    }
+
+    # Prefer the already configured project sources. FetchContent retains its
+    # usual behavior when a dependency has not been downloaded here yet.
+    $deps = if ($Workload -eq 'Ingest') { 'nlohmann_json','wcx_zstd','doctest' } else { 'nlohmann_json','wcx_zstd' }
+    $Source.dependencies = [ordered]@{}
+    foreach ($dep in $deps) {
+        $from = Join-Path $Root "out/build/local/$preset/_deps/$dep-src"
+        $to = Resolve-ComparisonInput $dir "out/deps/$dep"
+        if ([IO.Directory]::Exists($from) -and $rules.StartsWith([IO.File]::ReadAllText((Join-Path $Root 'CMakeLists.txt')))) {
+            $expected = Get-ComparisonDependencyHash $from
+            $verified = [IO.Directory]::Exists($to) -and (Get-ComparisonDependencyHash $to) -ceq $expected
+            if (!$verified -and [IO.Directory]::Exists($to)) {
+                $to = Resolve-ComparisonInput $dir "out/deps/$dep-$($expected.Substring(0,16))"
+            }
+            if (![IO.Directory]::Exists($to)) {
+                $null = [IO.Directory]::CreateDirectory((Split-Path -Parent $to))
+                $copy = "$to-$([guid]::NewGuid().ToString('N'))"
+                Copy-Item -LiteralPath $from -Destination $copy -Recurse
+                [IO.Directory]::Move($copy,$to)
+            }
+            if (!$verified -and (Get-ComparisonDependencyHash $to) -cne $expected) { throw 'Cached dependency differs from the project.' }
+            $Source.dependencies[$dep] = $expected
+            $options['FETCHCONTENT_SOURCE_DIR_' + $dep.ToUpperInvariant()] = 'W:/out/deps/' + [IO.Path]::GetFileName($to)
+        } else {
+            $Source.dependencies[$dep] = 'FetchContent'
+            $options['FETCHCONTENT_SOURCE_DIR_' + $dep.ToUpperInvariant()] = ''
+        }
+    }
+    $inputs['CMakePresets.json'] = $utf8.GetBytes(($presets | ConvertTo-Json -Depth 12))
+    $Source.build_key = "$Arm-$slot"
+    $Source.preset_sha256 = Get-BenchmarkDigest $inputs['CMakePresets.json']
+    $Source.cmake_sha256 = Get-BenchmarkDigest $inputs['CMakeLists.txt']
+    foreach ($name in $inputs.Keys) { Set-BenchmarkInput $dir $name $inputs[$name] }
+    return $dir
+}

@@ -636,12 +636,14 @@ bool BodyFrameEquals(std::string_view frame, std::wstring_view expected,
 
     bool equal = bytes / sizeof(wchar_t) == expected.size();
     VisitBodyChunks(packed, bytes, check, [&](std::wstring_view part) {
-        if (equal) {
-            equal = part == expected.substr(0, part.size());
-            if (equal) expected.remove_prefix(part.size());
-        }
+        if (!equal || part.empty()) return;
+        // Both views are native UTF-16. Only equality matters, so compare the
+        // entire byte span, including NULs, without ordering wide characters.
+        equal = part.size() <= expected.size() &&
+                std::memcmp(part.data(), expected.data(), part.size() * sizeof(wchar_t)) == 0;
+        if (equal) expected.remove_prefix(part.size());
     });
-    return equal;
+    return equal && expected.empty();
 }
 
 std::wstring DecodeBodyPreview(std::string_view frame, const std::function<bool()>& cancelled,

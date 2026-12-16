@@ -1,7 +1,16 @@
 #requires -Version 7.0
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory, Position=0, ParameterSetName='Run')][ValidateSet('Test','ReleaseTest','Regression','Performance','PageDiagnostic','ReportProtocol','LauncherProtocol','QueuedSearch','TypedPrefix','FreshPage','FreshPrefix','SelectionPreview','SupersededPreview','PrefixFirst','PrefixIds','SpaceTrial','SpaceRead','ReferenceCreate','ReferenceVerify','ReferenceMeasure','PortableRelease')][string]$Check,
+    [Parameter(Mandatory, Position=0, ParameterSetName='Run')][ValidateSet('Test','ReleaseTest','Regression','Performance','PageDiagnostic','ReportProtocol','LauncherProtocol','QueuedSearch','TypedPrefix','FreshPage','FreshPrefix','SelectionPreview','SupersededPreview','PrefixFirst','PrefixIds','SpaceTrial','SpaceRead','ReferenceCreate','ReferenceVerify','ReferenceMeasure','PortableRelease','Compare','Replay','ComparisonProtocol','Methods')][string]$Check,
+    [Parameter(ParameterSetName='Run')][ValidateNotNullOrEmpty()][string]$Baseline,
+    [Parameter(ParameterSetName='Run')][ValidateNotNullOrEmpty()][string]$Candidate = 'HEAD',
+    [Parameter(ParameterSetName='Run')][ValidateSet('Search','Capture','Ingest')][string]$Workload = 'Search',
+    [Parameter(ParameterSetName='Run')][ValidateRange(1,64)][int]$Pairs = 4,
+    [Parameter(ParameterSetName='Run')][ValidateSet('A','B', IgnoreCase=$false)][string]$FirstArm = 'A',
+    [Parameter(ParameterSetName='Run')][ValidateNotNullOrEmpty()][string]$Manifest,
+    [Parameter(ParameterSetName='Run')][ValidatePattern('^P[1-9][0-9]*$', Options='None')][string]$Experiment,
+    [Parameter(ParameterSetName='Run')][ValidateNotNullOrEmpty()][string]$Method,
+    [Parameter(ParameterSetName='Run')][ValidateNotNullOrEmpty()][string]$Query,
     [Parameter(ParameterSetName='Run')][switch]$SkipBuild,
     [Parameter(ParameterSetName='Run')][switch]$EnforceBudgets,
     [Parameter(ParameterSetName='Run')][ValidateSet('0','128','256','512')][string]$MappingMiB,
@@ -25,6 +34,32 @@ function Assert-CheckOptions {
 $mappingSpecified = $PSBoundParameters.ContainsKey('MappingMiB')
 $root = Split-Path -Parent $PSScriptRoot
 $worker = $PSBoundParameters.ContainsKey('WorkerId')
+if (!$worker) {
+    foreach ($name in 'Baseline','Candidate','Workload','Pairs','Experiment','Method','FirstArm') {
+        if ($PSBoundParameters.ContainsKey($name) -and $Check -ne 'Compare') { throw "Option $name requires Compare." }
+    }
+    if ($Manifest -and $Check -ne 'Replay') { throw '-Manifest requires Replay.' }
+    if ($Query -and $Check -ne 'Methods') { throw '-Query requires Methods.' }
+    if ($Check -eq 'Methods') {
+        Assert-CheckOptions
+        . (Join-Path $PSScriptRoot 'compare-methods.ps1')
+        Show-ComparisonMethods $Query
+        return
+    }
+    # Each build and measurement uses its own regular WMI worker.
+    # Replaying saved samples performs no build and opens no database.
+    if ($Check -in 'Compare','Replay') {
+        Assert-CheckOptions
+        if ($Check -eq 'Replay') {
+            if (!$Manifest) { throw 'Replay requires -Manifest.' }
+            & (Join-Path $PSScriptRoot 'compare-performance.ps1') -Manifest $Manifest
+        } else {
+            if (!$Baseline) { throw 'Compare requires -Baseline.' }
+            & (Join-Path $PSScriptRoot 'compare-performance.ps1') -Baseline $Baseline -Candidate $Candidate -Workload $Workload -Pairs $Pairs -FirstArm $FirstArm -Experiment $Experiment -Method $Method
+        }
+        return
+    }
+}
 $id = if ($worker) { $WorkerId } else { [guid]::NewGuid() }
 $run = Join-Path $root "out/checks/$id"
 $log = Join-Path $run 'run.log'
@@ -39,7 +74,7 @@ if ($worker) {
     try {
         $writer.WriteLine("[worker] started pid=$PID")
         $request = Get-Content -LiteralPath $requestFile -Raw | ConvertFrom-Json
-        if ($request.check -notin 'Test','ReleaseTest','Regression','Performance','PageDiagnostic','ReportProtocol','LauncherProtocol','QueuedSearch','TypedPrefix','FreshPage','FreshPrefix','SelectionPreview','SupersededPreview','PrefixFirst','PrefixIds','SpaceTrial','SpaceRead','ReferenceCreate','ReferenceVerify','ReferenceMeasure','PortableRelease' -or
+        if ($request.check -notin 'Test','ReleaseTest','Regression','Performance','PageDiagnostic','ReportProtocol','LauncherProtocol','QueuedSearch','TypedPrefix','FreshPage','FreshPrefix','SelectionPreview','SupersededPreview','PrefixFirst','PrefixIds','SpaceTrial','SpaceRead','ReferenceCreate','ReferenceVerify','ReferenceMeasure','PortableRelease','ComparisonProtocol' -or
             $request.skipBuild -isnot [bool] -or $request.enforceBudgets -isnot [bool] -or
             $request.filter -isnot [string] -or $request.sourceFile -isnot [string]) {
             throw 'Invalid check request.'
@@ -63,7 +98,11 @@ if ($worker) {
         $livePassed = $false
         $regressionPassed = $false
         $protocolPassed = $false
-        $protocolMarker = if ($Check -eq 'LauncherProtocol') { '[launcher protocol] PASS' } else { '[report protocol] PASS' }
+        $protocolMarker = switch ($Check) {
+            'LauncherProtocol' { '[launcher protocol] PASS' }
+            'ComparisonProtocol' { '[comparison protocol] PASS' }
+            default { '[report protocol] PASS' }
+        }
         $refMarkers = @{ReferenceCreate='reference_created=1';ReferenceVerify='reference_verified=1';ReferenceMeasure='reference_measure_verified=1'}
         $referencePassed = $false
         $portablePassed = $false
@@ -96,6 +135,7 @@ if ($worker) {
                 if ($SourceFile) { $selection.SourceFile = $SourceFile }
                 & (Join-Path $PSScriptRoot 'test-debug.ps1') @selection
             }
+            elseif ($Check -eq 'ComparisonProtocol') { & (Join-Path $PSScriptRoot 'tests/test-comparison.ps1') }
             elseif ($Check -eq 'ReportProtocol') { & (Join-Path $PSScriptRoot 'tests/test-performance-report.ps1') }
             elseif ($Check -eq 'SpaceRead') { & (Join-Path $PSScriptRoot 'measure-performance.ps1') -SpaceRead }
             elseif ($refMarkers.ContainsKey($Check)) {
@@ -137,7 +177,7 @@ if ($worker) {
         if ($Check -eq 'PortableRelease' -and -not $portablePassed) { throw 'Missing portable release report marker.' }
         if ($Check -in 'Test','ReleaseTest' -and -not $livePassed) { throw 'Missing live read-only PASS marker.' }
         if ($Check -eq 'Regression' -and ($livePassed -or -not $regressionPassed)) { throw 'Missing exclusive, nonempty fixture PASS marker.' }
-        if ($Check -in 'ReportProtocol','LauncherProtocol' -and -not $protocolPassed) { throw "Missing $Check PASS marker." }
+        if ($Check -in 'ReportProtocol','LauncherProtocol','ComparisonProtocol' -and -not $protocolPassed) { throw "Missing $Check PASS marker." }
         if ($requiresReport -and (-not $report -or -not [IO.File]::Exists($report.FullName))) {
             throw 'Missing validated performance report from this run.'
         }

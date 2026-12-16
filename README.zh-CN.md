@@ -94,6 +94,8 @@ git push origin refs/tags/v0.5.0
 
 ## 验证改动
 
+运行 `pwsh -NoProfile -File ./scripts/run-check.ps1 Methods -Query "LTO"` 可查已试过的方法。[性能复盘指南](benchmarks/README.zh-CN.md)介绍如何查找撤回原因、离线重算历史样本，以及交替实测两个 Git 版本。运行 `pwsh -NoProfile -File ./scripts/run-check.ps1 Replay -Manifest ./benchmarks/replays/P220.json` 可复盘搜索对照，包括首屏超预算的进程，无需打开数据库。
+
 | 目的 | 命令（在仓库根目录运行） |
 | --- | --- |
 | 以只读方式在当前使用的数据库上做默认功能检查 | `pwsh -NoProfile -File ./scripts/run-check.ps1 Test` |

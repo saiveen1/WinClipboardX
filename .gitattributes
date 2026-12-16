@@ -5,3 +5,6 @@
 *.sln text eol=crlf
 *.vcxproj text eol=crlf
 *.rc text eol=crlf
+/benchmarks/replays/*.json text eol=lf
+/benchmarks/replays/*.sha256 text eol=lf
+/benchmarks/methods/*.jsonl text eol=lf

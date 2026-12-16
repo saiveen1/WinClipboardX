@@ -2,9 +2,11 @@
 
 #include "LegacySchemaFixture.h"
 #include "ReferenceSearchPreview.h"
+#include "storage/BodyScreen.h"
 #include "storage/Database.h"
 #include "storage/HistoryRepository.h"
 #include "storage/FavoritesRepository.h"
+#include "storage/Schema.h"
 
 #include <stdexcept>
 #include <string>
@@ -364,6 +366,62 @@ TEST_CASE("packed inline excerpts survive adjacent prefetch within the ordinary 
     CHECK(timing.sparse.reusedInlineExcerpts == 14);
     REQUIRE(history.ListPage(85, 1, L"amber", {}, 512).size() == 1);
     CHECK(timing.sparse.sharedInlineRows == 1);
+}
+
+TEST_CASE("history priming merges bounded FTS hits with screened bodies and paths") {
+    auto db = Database::OpenInMemory({DatabaseOpenMode::ReadWriteCreate, false});
+    db->Execute("PRAGMA encoding='UTF-16le'");
+    EnsureSchema(*db);
+    db->Execute("DELETE FROM history_body_dictionary");
+    SUBCASE("one-bit document mask") {
+        db->Execute("INSERT INTO history_body_dictionary VALUES(1,'D1:con')");
+        const auto mask = ReadBodyScreenMask(*db, L"conn");
+        REQUIRE_FALSE(mask.bytes.empty());
+        REQUIRE_FALSE(mask.checkBlocks);
+    }
+    SUBCASE("block mask fallback") {
+        db->Execute("INSERT INTO history_body_dictionary VALUES(1,'D1:cononn')");
+        REQUIRE(ReadBodyScreenMask(*db, L"conn").checkBlocks);
+    }
+    db->Execute("INSERT INTO history_items(id,item_kind,text_content,search_terms,image_rel_path,thumb_rel_path,"
+        "dedup_key,order_rank,created_at,updated_at) VALUES "
+        "(1,'text','other','connection',NULL,NULL,'a',1,1,1),"
+        "(2,'text','ConNect'||hex(zeroblob(70000)),'',NULL,NULL,'b',2,2,2),"
+        "(3,'text','xConnector','',NULL,NULL,'c',3,3,3),"
+        "(4,'text','con-onn'||hex(zeroblob(1024)),'',NULL,NULL,'d',4,4,4),"
+        "(5,'image',NULL,'connection',NULL,NULL,'e',5,5,5),"
+        "(6,'image',NULL,'',NULL,'conn.png','f',6,6,6),"
+        "(7,'text','connection'||hex(zeroblob(1024)),'connector','connect',NULL,'g',7,7,7),"
+        "(8,'text','other'||hex(zeroblob(1024)),'','connection.png',NULL,'h',8,8,8),"
+        "(9,'text','conn','',NULL,NULL,'i',9,9,9);"
+        "DELETE FROM history_body_screen WHERE doc=3");
+
+    HistoryPageTimings timing;
+    HistoryRepository history(*db, &timing);
+    const auto prime = [&] { return history.ListPage(0, 0, L"CoNn", {}, 512, HistorySortMode::ListOrder, 50); };
+    const auto hint = prime();
+    CHECK(hint.empty());
+    CHECK(hint.totalCount == 7);
+    CHECK(timing.asciiBodyPrefilter);
+    CHECK(timing.primedFrame);
+    const auto checkIds = [&](const std::wstring& word, const std::vector<long long>& expected) {
+        const auto page = history.ListPage(0, 50, word, {}, 512);
+        CHECK(page.totalCount == static_cast<int>(expected.size()));
+        REQUIRE(page.size() == expected.size());
+        for (size_t i = 0; i < expected.size(); ++i) CHECK(page[i].id == expected[i]);
+    };
+    checkIds(L"conn", {9, 8, 7, 6, 3, 2, 1});
+    CHECK(timing.countPath == HistoryPageTimings::CountPath::ExactCache);
+    checkIds(L"connect", {8, 7, 3, 2, 1});
+    CHECK(timing.countPath == HistoryPageTimings::CountPath::Narrow);
+
+    // Neither a screened-in FTS hit nor a screened-out path hit needs decoding.
+    db->Execute("UPDATE history_items SET text_z=X'01' WHERE id IN (7,8)");
+    CHECK(prime().totalCount == 7);
+    CHECK(timing.countPath == HistoryPageTimings::CountPath::Full);
+    // The two trigrams in row 4 pass the screen, so the exact check must still run.
+    db->Execute("UPDATE history_items SET text_z=X'01' WHERE id=4");
+    CHECK_THROWS_AS(prime(), std::runtime_error);
 }
 
 TEST_CASE("history priming inspects only the requested first page and publishes no rows") {

@@ -33,6 +33,9 @@
 #include "prefix_first_page_experiment.h"
 #include "ui/MainWindow.h"
 #include "ui/PreviewWindow.h"
+#ifdef WINCLIPBOARDX_CAPTURE_WORKLOAD
+#include "performance_workloads.h"
+#endif
 
 namespace {
 using namespace winclipboardx;
@@ -551,6 +554,9 @@ Json MeasureFreshPage(const std::wstring& path, const std::wstring& term, std::o
                       {"read_bytes", after.ReadTransferCount - before.ReadTransferCount},
                       {"repository", RepositoryPhases(phases, returned)}};
             if (previewMiss) result["preview_miss"] = MeasureUncachedPreview(*db, repository, page);
+#ifdef WINCLIPBOARDX_CAPTURE_WORKLOAD
+            result["capture"] = MeasureCaptureWorkload(*db, repository);
+#endif
         } catch (...) {
             if (timedOut) throw std::runtime_error("Real fresh page exceeded the 10-second SQLite deadline");
             throw;
@@ -561,7 +567,11 @@ Json MeasureFreshPage(const std::wstring& path, const std::wstring& term, std::o
         samples.push_back(std::move(result));
         std::cerr << "phase=fresh_page completed=" << sample << '/' << kSamples << std::endl;
     }
-    return {{"mode", "fresh_page"}, {"requested_mapping_mib", mappingMiB ? Json(*mappingMiB) : Json(nullptr)},
+    return {{"mode", "fresh_page"},
+#ifdef WINCLIPBOARDX_CAPTURE_WORKLOAD
+            {"diagnostic", "capture-v1"},
+#endif
+            {"requested_mapping_mib", mappingMiB ? Json(*mappingMiB) : Json(nullptr)},
             {"samples", std::move(samples)}};
 }
 
