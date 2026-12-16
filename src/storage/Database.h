@@ -138,12 +138,13 @@ public:
 
 private:
     friend class HistoryRepository;
-    enum class HistorySql { InsertText, RefreshCapturedText, FingerprintCandidates };
+    enum class HistorySql { InsertText, RefreshCapturedText, FingerprintCandidates, SetBodyFrame };
     struct PendingHistoryStatement {
         const HistorySql kind;
         Statement statement;
     };
     PendingHistoryStatement TakeHistoryStatement(HistorySql kind);
+    static constexpr size_t kMinPackedCaptureUnits = 128u * 1024 / sizeof(wchar_t);
     // The source must outlive the checked-out insert and stay unchanged until its bindings are cleared.
     static void BindHistoryInsertBody(Statement& insert, const std::wstring& body);
     static void BindHistoryInsertBody(Statement&, const std::wstring&&) = delete;
@@ -168,7 +169,7 @@ private:
     std::shared_ptr<DatabaseCancellation> cancellation_ = std::make_shared<DatabaseCancellation>();
     std::shared_ptr<InspectionFiles> inspection_;
     std::mutex historyStatementMutex_;
-    std::array<std::optional<Statement>, 3> idleHistoryStatements_{};
+    std::array<std::optional<Statement>, 4> idleHistoryStatements_{};
 };
 
 }  // namespace winclipboardx

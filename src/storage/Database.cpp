@@ -662,6 +662,12 @@ Database::PendingHistoryStatement Database::TakeHistoryStatement(HistorySql kind
     case HistorySql::RefreshCapturedText:
         return {kind, Prepare(
             L"UPDATE history_items SET order_rank = ?, updated_at = ? WHERE id = ? AND item_kind = 'text'")};
+    case HistorySql::SetBodyFrame:
+        // Updating text_z also compiles the nested body triggers, even when
+        // text_content is already NULL and the trigger does no work.
+        return {kind, Prepare(
+            L"UPDATE main.history_items SET text_z=?2 "
+            L"WHERE id=?1 AND text_content IS NULL AND text_z IS NULL")};
     case HistorySql::FingerprintCandidates:
         return {kind, Prepare(
             L"SELECT id, text_z IS NULL, CASE WHEN text_z IS NULL THEN text_content = ?2 COLLATE BINARY ELSE text_z END "
@@ -672,8 +678,8 @@ Database::PendingHistoryStatement Database::TakeHistoryStatement(HistorySql kind
 
 void Database::BindHistoryInsertBody(Statement& insert, const std::wstring& body) {
     // The regular binder handles the local BOM escape buffer and size errors.
-    // Only borrow bodies above the 256 KiB side-frame threshold.
-    if (body.size() <= 256 * 1024 / sizeof(wchar_t) || body.front() == 0xfeff || body.front() == 0xfffe ||
+    // Borrow the same size range that benefits from prepacking.
+    if (body.size() < kMinPackedCaptureUnits || body.front() == 0xfeff || body.front() == 0xfffe ||
         body.size() > static_cast<size_t>(std::numeric_limits<int>::max()) / sizeof(wchar_t)) {
         insert.Bind(2, body);
         return;

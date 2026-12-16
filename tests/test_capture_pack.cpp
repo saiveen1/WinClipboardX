@@ -40,7 +40,7 @@ void CheckOnlyBody(Database& db, long long id, const std::wstring& expected) {
     db.Execute("INSERT INTO history_fts(history_fts,rank) VALUES('integrity-check',1)");
 }
 
-TEST_CASE("capture pack: compare side frames and FTS with repository inserts in three encodings") {
+TEST_CASE("capture pack: compare inline and side frames and FTS with repository inserts in three encodings") {
     for (const auto encoding : {"UTF-8", "UTF-16le", "UTF-16be"}) {
         INFO(encoding);
         auto db = Database::OpenInMemory({DatabaseOpenMode::ReadWriteCreate, false});
@@ -64,7 +64,7 @@ TEST_CASE("capture pack: compare side frames and FTS with repository inserts in 
                     "VALUES(4294967311,'text','x','seed',1,1,1)");
         ClipboardCaptureService capture(*db);
         HistoryRepository history(*db);
-        enum class Expect { Native, Side, Raw };
+        enum class Expect { Native, Inline, Side, Raw };
         const auto compare = [&](const std::wstring& body, Expect expect = Expect::Native) {
             const auto result = capture.IngestText(body, 20);
             REQUIRE(result.inserted);
@@ -83,7 +83,8 @@ TEST_CASE("capture pack: compare side frames and FTS with repository inserts in 
                 L"a.text_content IS NULL AND a.text_z=X'' AND length(f.frame)>0, m.blocks IS X'', "
                 L"(SELECT count(*) FROM history_fts WHERE history_fts MATCH 'packtoken AND tailtoken' "
                 L"AND rowid IN (?1,?2)), hex(substr(m.bits,1,1)), "
-                L"a.text_z IS NULL AND f.doc IS NULL, CAST(a.text_content AS BLOB) "
+                L"a.text_z IS NULL AND f.doc IS NULL, CAST(a.text_content AS BLOB), "
+                L"a.text_content IS NULL AND length(a.text_z)>0 AND f.doc IS NULL AND m.blocks IS NULL "
                 L"FROM history_items a JOIN history_items b ON b.id=?2 "
                 L"LEFT JOIN history_bodies f ON f.doc=a.id LEFT JOIN history_bodies g ON g.doc=b.id "
                 L"JOIN history_body_screen m ON m.doc=a.id JOIN history_body_screen n ON n.doc=b.id WHERE a.id=?1");
@@ -95,6 +96,7 @@ TEST_CASE("capture pack: compare side frames and FTS with repository inserts in 
                 CHECK(row.ColumnInt(col) == 1);
             }
             if (expect == Expect::Side) REQUIRE(row.ColumnInt(8) == 1);
+            if (expect == Expect::Inline) REQUIRE(row.ColumnInt(14) == 1);
             CHECK(row.ColumnInt(9) == (body.front() == 0));
             CHECK(row.ColumnInt(10) == 2); // FTS indexes the suffix even when the mask stops at NUL.
             if (name == "UTF-16be") CHECK(row.ColumnText(11) == (body.front() == 0 ? L"00" : L"01"));
@@ -112,6 +114,13 @@ TEST_CASE("capture pack: compare side frames and FTS with repository inserts in 
             CHECK(bool(history.ReadPreviewText(result.historyId) == history.ReadPreviewText(ref)));
             if (expect != Expect::Native) CHECK(bool(*preview == body));
         };
+        for (size_t units : {65535u, 65536u, 65537u, 131071u, 131072u, 131073u}) {
+            CAPTURE(units);
+            auto input = LongBody(L"packtoken", units);
+            input.replace(units / 2 - 1, 2, L"\U0001f642");
+            input[units / 2 + 2] = L'\0';
+            compare(input, units > 131072 ? Expect::Side : Expect::Inline);
+        }
         auto body = LongBody(L"packtoken");
         body.replace(65535, 2, L"\U0001f642");
         body[131072] = L'\0';
@@ -154,52 +163,59 @@ TEST_CASE("capture pack: compare side frames and FTS with repository inserts in 
             REQUIRE(strict.ColumnInt(0) == 1); // Valid input, no size benefit.
             REQUIRE_FALSE(strict.Step());
             compare(body, Expect::Raw);
+            body = body.substr(0, 65526) + L" tailtoken";
+            body[32768] = 0;
+            compare(body, Expect::Raw);
         }
         db->Execute("INSERT INTO history_fts(history_fts,rank) VALUES('integrity-check',1)");
     }
 }
 
 TEST_CASE("capture pack: one fewer update with a valid dictionary and safe fallback without it") {
-    auto db = Database::OpenInMemory();
-    bool valid = true;
-    SUBCASE("default H1") {}
-    SUBCASE("valid D1") {
-        db->Execute("DELETE FROM history_body_dictionary; INSERT INTO history_body_dictionary VALUES(1,'D1:acktok')");
-    }
-    SUBCASE("absent dictionary") {
-        db->Execute("DELETE FROM history_body_dictionary");
-        valid = false;
-    }
-    SUBCASE("duplicate D1 trigram") {
-        db->Execute("DELETE FROM history_body_dictionary; INSERT INTO history_body_dictionary VALUES(1,'D1:ackack')");
-        valid = false;
-    }
-    ClipboardCaptureService capture(*db);
-    HistoryRepository history(*db);
-    const auto body = LongBody(L"packtoken");
-    // Both operations insert the same terms and commit on this fresh connection.
-    // Compare their deltas without assuming a fixed number of FTS writes.
-    const auto changes = [&] { return Scalar(*db, L"SELECT total_changes()"); };
-    const auto before = changes();
-    const auto result = capture.IngestText(body, 10);
-    REQUIRE(result.inserted);
-    const auto middle = changes();
-    db->Execute("BEGIN IMMEDIATE");
-    const auto ref = history.InsertText(body, L"", false, 10);
-    db->Execute("COMMIT");
-    const auto regular = changes() - middle;
-    const auto captured = middle - before;
-    CAPTURE(regular);
-    CAPTURE(captured);
-    // A missing dictionary omits only the screen, not the frame.
-    CHECK(regular - captured == 1);
-    CHECK(Scalar(*db, L"SELECT count(*) FROM history_body_screen") == (valid ? 2 : 0));
-    CHECK(Scalar(*db, L"SELECT count(*) FROM history_items h JOIN history_bodies b ON b.doc=h.id "
-                      L"WHERE h.text_content IS NULL AND h.text_z=X'' AND length(b.frame)>0") == 2);
-    CHECK(bool(history.ReadPreviewText(result.historyId) == body));
-    CHECK(bool(history.ReadPreviewText(ref) == body));
-    // Interior substring: no FTS prefix can hide a false negative in the mask.
-    CHECK(history.ListPage(0, 2, L"acktok", {}, 64).totalCount == 2);
+    bool side = true;
+    SUBCASE("inline frame") { side = false; }
+    SUBCASE("side frame") {}
+    const auto check = [&](const char* replace, bool valid) {
+        INFO((replace ? replace : "default dictionary"));
+        auto db = Database::OpenInMemory();
+        if (replace) db->Execute(replace);
+        ClipboardCaptureService capture(*db);
+        HistoryRepository history(*db);
+        const auto body = LongBody(L"packtoken", side ? 262154 : 65536);
+        // Both operations insert the same terms and commit on this fresh connection.
+        // Compare their deltas without assuming a fixed number of FTS writes.
+        const auto changes = [&] { return Scalar(*db, L"SELECT total_changes()"); };
+        const auto before = changes();
+        const auto result = capture.IngestText(body, 10);
+        REQUIRE(result.inserted);
+        const auto middle = changes();
+        db->Execute("BEGIN IMMEDIATE");
+        const auto ref = history.InsertText(body, L"", false, 10);
+        db->Execute("COMMIT");
+        const auto regular = changes() - middle;
+        const auto captured = middle - before;
+        CAPTURE(regular);
+        CAPTURE(captured);
+        // A missing dictionary omits only the screen, not the frame.
+        CHECK(regular - captured == 1);
+        CHECK(Scalar(*db, L"SELECT count(*) FROM history_body_screen") == (valid ? 2 : 0));
+        if (side) {
+            CHECK(Scalar(*db, L"SELECT count(*) FROM history_items h JOIN history_bodies b ON b.doc=h.id "
+                              L"WHERE h.text_content IS NULL AND h.text_z=X'' AND length(b.frame)>0") == 2);
+        } else {
+            CHECK(Scalar(*db, L"SELECT count(*) FROM history_bodies") == 0);
+            CHECK(Scalar(*db, L"SELECT count(*) FROM history_items WHERE text_content IS NULL AND length(text_z)>0") == 2);
+            CHECK(Scalar(*db, L"SELECT count(*) FROM history_body_screen WHERE blocks IS NOT NULL") == 0);
+        }
+        CHECK(bool(history.ReadPreviewText(result.historyId) == body));
+        CHECK(bool(history.ReadPreviewText(ref) == body));
+        // Interior substring: no FTS prefix can hide a false negative in the mask.
+        CHECK(history.ListPage(0, 2, L"acktok", {}, 64).totalCount == 2);
+    };
+    check(nullptr, true);
+    check("DELETE FROM history_body_dictionary; INSERT INTO history_body_dictionary VALUES(1,'D1:acktok')", true);
+    check("DELETE FROM history_body_dictionary", false);
+    check("DELETE FROM history_body_dictionary; INSERT INTO history_body_dictionary VALUES(1,'D1:ackack')", false);
 }
 
 TEST_CASE("capture pack: recognize an upgraded column order and optional duplicate origins") {
@@ -299,6 +315,11 @@ TEST_CASE("capture pack: deferred trim failure rolls back the frame and duplicat
     // deferred constraint lets that delete finish before COMMIT fails.
     db->Execute("CREATE TABLE hold(doc INTEGER REFERENCES history_items(id) DEFERRABLE INITIALLY DEFERRED);"
                 "INSERT INTO hold SELECT id FROM history_items");
+    // Exercise both bindings of the same frame UPDATE across rolled-back captures.
+    REQUIRE_THROWS_WITH(capture.IngestText(LongBody(L"packtoken", 65536), 19),
+                        "Failed to execute SQLite SQL: FOREIGN KEY constraint failed");
+    REQUIRE(db->IsAutocommit());
+    CheckOnlyBody(*db, first.historyId, old);
     REQUIRE_THROWS_WITH(capture.IngestText(body, 20), "Failed to execute SQLite SQL: FOREIGN KEY constraint failed");
     REQUIRE(db->IsAutocommit());
     CheckOnlyBody(*db, first.historyId, old);
