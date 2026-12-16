@@ -19,6 +19,7 @@ CMakeUserPresets.json
 /docs/
 /AGENTS.local.md
 /private/
+/benchmarks/methods/local.jsonl
 .env
 .env.*
 *.db

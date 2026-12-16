@@ -431,6 +431,98 @@ TEST_CASE("preview text reads match full records for history and favorites") {
     check(4LL, std::nullopt); check(L"4", std::nullopt);
 }
 
+TEST_CASE("favorite preview matches full records for packed bodies and legacy raw columns") {
+    using namespace winclipboardx;
+    struct Encoding { const char* pragma; const wchar_t* name; };
+    for (const auto enc : {Encoding{"PRAGMA encoding='UTF-8'", L"UTF-8"},
+                           Encoding{"PRAGMA encoding='UTF-16le'", L"UTF-16le"},
+                           Encoding{"PRAGMA encoding='UTF-16be'", L"UTF-16be"}}) {
+        CAPTURE(enc.pragma);
+        ScopedTempDir temp;
+        const auto path = (temp.Path() / L"favorite-preview.db").wstring();
+        auto writer = Database::OpenFile(path, {DatabaseOpenMode::ReadWriteCreate, false});
+        writer->Execute(enc.pragma);
+        test::CreateLegacyV5Fixture(*writer);
+        REQUIRE(ReadPragmaText(*writer, L"encoding") == enc.name);
+        std::wstring body(150000, L'x');
+        body.replace(65535, 2, L"\U0001f642");
+        body[131072] = L'\0';
+        body += L"\u4e2dtail";
+        {
+            auto insert = writer->Prepare(
+                L"INSERT INTO favorites(id,title,item_kind,text_content,order_rank,created_at,updated_at) VALUES"
+                L"('long','title','text',?1,0,0,0),('bom','title','text',?2,0,0,0),"
+                L"('short','title','legacy','short',0,0,0),('null','title','text',NULL,0,0,0),"
+                L"('image','title','image',NULL,0,0,0)");
+            insert.Bind(1, body);
+            insert.Bind(2, L"\ufeff" + body);
+            insert.Execute();
+        }
+        const auto compare = [&] {
+            const auto loader = CreateBackgroundPageLoader(path);
+            for (const std::wstring id : {L"long", L"bom", L"short", L"null", L"image", L"missing"}) {
+                // The base implementation still reads the full record through wc_unpack.
+                const auto expected = loader->ClipboardPageLoader::LoadPreviewText(id);
+                CHECK(bool(loader->LoadPreviewText(id) == expected));
+            }
+            CHECK(bool(loader->LoadPreviewText(L"long") == body));
+            CHECK(bool(loader->LoadPreviewText(L"null") == std::wstring{}));
+            CHECK_FALSE(loader->LoadPreviewText(L"image").has_value());
+            CHECK_FALSE(loader->LoadPreviewText(L"missing").has_value());
+        };
+        compare(); // v5 has no text_z column.
+        test::MigrateV5FixtureToV6(*writer);
+        compare();
+        // A raw BLOB containing a perfectly valid frame must stay on ColumnText.
+        writer->Execute("UPDATE favorites SET text_content=(SELECT text_z FROM favorites WHERE id='long') "
+                        "WHERE id='short'");
+        {
+            auto raw = writer->Prepare(L"SELECT typeof(text_content)='blob' AND text_z IS NULL FROM favorites WHERE id='short'");
+            REQUIRE(raw.Step());
+            REQUIRE(raw.ColumnInt(0) == 1);
+        }
+        compare();
+    }
+}
+
+TEST_CASE("favorite preview pins one snapshot and discards cancelled, deleted and corrupt bodies") {
+    using namespace winclipboardx;
+    ScopedTempDir temp;
+    const auto path = (temp.Path() / L"favorite-wal.db").wstring();
+    auto writer = Database::OpenFile(path);
+    REQUIRE(ReadPragmaText(*writer, L"journal_mode") == L"wal");
+    const std::wstring id = L"selected";
+    const std::wstring original(150000, L'a');
+    auto changed = original;
+    changed.back() = L'b';
+    FavoritesRepository favorites(*writer);
+    favorites.InsertText(id, L"title", L"", original, L"", 1);
+    const auto reader = CreateBackgroundPageLoader(path);
+    REQUIRE(bool(reader->LoadPreviewText(id) == original));
+    bool committed = false;
+    reader->SetCancellationCheck([&] {
+        if (!committed) committed = favorites.UpdateTitleAndNote(id, L"title", L"", changed);
+        return false;
+    });
+    const auto pinned = reader->LoadPreviewText(id);
+    reader->SetCancellationCheck({});
+    REQUIRE(committed);
+    CHECK(bool(pinned == original));
+    for (const int cancelAt : {1, 3}) {
+        int polls = 0;
+        reader->SetCancellationCheck([&] { return ++polls >= cancelAt; });
+        CHECK_THROWS_AS(reader->LoadPreviewText(id), std::runtime_error);
+        reader->SetCancellationCheck({});
+        CHECK(bool(reader->LoadPreviewText(id) == changed));
+    }
+    writer->Execute("UPDATE favorites SET text_z=X'01' WHERE id='selected' AND text_content IS NULL");
+    CHECK_THROWS_AS(reader->LoadPreviewText(id), std::runtime_error);
+    writer->Execute("UPDATE favorites SET item_kind='image' WHERE id='selected'");
+    CHECK_THROWS_AS(reader->LoadPreviewText(id), std::runtime_error);
+    REQUIRE(favorites.DeleteById(id));
+    CHECK_FALSE(reader->LoadPreviewText(id).has_value());
+}
+
 TEST_CASE("history preview reuses only a live full body from the same committed snapshot") {
     using namespace winclipboardx;
     ScopedTempDir temp;

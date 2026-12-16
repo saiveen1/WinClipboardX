@@ -1,18 +1,15 @@
 #include "app/BackgroundPageLoader.h"
+#include "storage/BodyCodec.h"
 #include "storage/Database.h"
 #include "storage/HistoryRepository.h"
 #include "storage/FavoritesRepository.h"
 #include "storage/HistoryBodySql.h"
 #include "storage/SearchCandidates.h"
 
+#include <stdexcept>
+
 namespace winclipboardx {
 namespace {
-std::optional<std::wstring> ReadPreviewText(Database::Statement& statement) {
-    if (!statement.Step() || ItemKindFromStorage(statement.ColumnText(0)) != ItemKind::Text)
-        return std::nullopt;
-    return statement.ColumnText(1);
-}
-
 class BackgroundPageLoader final : public ClipboardPageLoader {
 public:
     explicit BackgroundPageLoader(std::unique_ptr<Database> database, HistoryPageTimings* timings = nullptr)
@@ -48,12 +45,27 @@ public:
         return history_.LoadSharedPreviewText(id);
     }
     std::optional<std::wstring> LoadPreviewText(const std::wstring& favoriteId) const override {
-        const auto snapshot = PinPageSnapshot(*database_);
-        auto statement = database_->Prepare(
-            L"SELECT item_kind, " + ProjectBodySql(HasPackedBodies(*database_), BodyStore::Favorite, 0) +
-            L" FROM favorites WHERE id = ?");
-        statement.Bind(1, favoriteId);
-        return ReadPreviewText(statement);
+        auto& db = *database_;
+        const auto snapshot = PinPageSnapshot(db);
+        const auto check = [&] {
+            if (db.IsCancellationRequested()) throw std::runtime_error("Favorite preview read cancelled");
+        };
+        check();
+        // Share the paste decoder without loading the ID, paths or display fields.
+        const bool packed = HasPackedBodies(db);
+        auto row = db.Prepare(L"SELECT item_kind, " + StoredBodySql(packed, BodyStore::Favorite) +
+            (packed ? L", text_z IS NULL" : L"") + L" FROM favorites WHERE id = ?");
+        row.Bind(1, favoriteId);
+        if (!row.Step()) return std::nullopt;
+        const bool text = ItemKindFromStorage(row.ColumnText(0)) == ItemKind::Text;
+        const bool frame = packed && !row.ColumnInt(2);
+        if (!text && !frame) return std::nullopt;
+        // The old SELECT also rejected corrupt frames on anomalous image rows.
+        check();
+        auto body = frame ? DecodeStoredBody(db, row.ColumnBlob(1)) : row.ColumnText(1);
+        check();
+        if (!text) return std::nullopt;
+        return body;
     }
     bool PasteHistoryItem(long long, bool, long long) override { return false; }
     FavoriteToggleResult ToggleFavoriteFromHistory(long long, long long) override { return {}; }

@@ -15,7 +15,7 @@ pwsh -NoProfile -File ./scripts/run-check.ps1 Methods -Query "P182B"
 
 The [method files](methods/P181-P221.jsonl) contain one JSON object per decision. One approach can have multiple experiments. One numbered experiment can include lettered variants or a group of alternatives. Counts include measurements and failures, so they are not counts of independent speedups. Outcomes are `kept`, `rejected`, `mixed`, `inconclusive` and `measurement`. A historical decision records what was justified at the time. Later entries can supersede it.
 
-Before coding, check the earlier evidence. If repeating a method, state the changed conditions and the result that could change the decision. Use the same `area.method-name` in `Compare -Method` to print prior entries before building. Append a new row under `benchmarks/methods/` even for a failed build, lost comparison or discarded implementation. Include the ID, stable method key, outcome, English idea, Chinese translation, decisive evidence and a condition for revisiting or a constraint to preserve. Never copy private notes, record identities or data paths into the catalog. Keep the decision independently of discarded code. With a method key, the preflight also suggests up to three names in the same area with at least two matching words. Review these as hints.
+Before coding, check the earlier evidence. If repeating a method, state the changed conditions and the result that could change the decision. Use the same `area.method-name` in `Compare -Method` to print prior entries before building. Append each decision to the ignored `benchmarks/methods/local.jsonl`, including failed builds, inconclusive comparisons and discarded implementations. `Methods` searches this file alongside the tracked history. Leave the tracked files unchanged. Include the ID, stable method key, outcome, English idea, Chinese translation, decisive evidence and a condition for revisiting or a constraint to preserve. Never copy private notes, record identities or data paths into the catalog. Keep the decision independently of discarded code. With a method key, the preflight also suggests up to three names in the same area with at least two matching words. Review these as hints.
 
 ## Recalculate a result offline
 
@@ -46,7 +46,7 @@ pwsh -NoProfile -File ./scripts/run-check.ps1 Compare -Baseline c21ccbb -Candida
 pwsh -NoProfile -File ./scripts/run-check.ps1 Compare -Baseline 60853f8 -Candidate HEAD -Workload Pack -Pairs 4
 ```
 
-For a new experiment, add `-Method capture.memory-ingest -Experiment P999` with the actual key and an unused number. A completed comparison writes the sanitized sample file and checksum under `out/comparisons/<run>/`. Keep both there. Commit the method row and decisive figures, including failed or inconclusive attempts. No per-run files or abandoned implementations belong in routine commits.
+For a new experiment, add `-Method capture.memory-ingest -Experiment P999` with the actual key and an unused number. A completed comparison writes the sanitized sample file and checksum under `out/comparisons/<run>/`. Keep both there. Keep the method row, per-run files and discarded implementations local. You can summarize the evidence in the corresponding code commit message.
 
 Use `-FirstArm B` to start the timed pairs with BA, then AB, keeping the same version labels and warm-ups. Verify identical binary hashes before combining repeat measurements. A staged tree ID describes the source at measurement time. The numeric replay does not require that tree to be retained in Git.
 

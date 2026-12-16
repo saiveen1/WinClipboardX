@@ -15,7 +15,7 @@ pwsh -NoProfile -File ./scripts/run-check.ps1 Methods -Query "P182B"
 
 [方法记录](methods/P181-P221.jsonl)每行一个 JSON 对象。一个方法可以测多轮，一个主编号也可以包含多个字母子项或对照方案。记录数包括诊断和失败次数，不能当成独立提速次数。`kept` 表示当时采用，`rejected` 表示撤回，`mixed` 表示存在取舍，`inconclusive` 表示证据不足，`measurement` 表示测量或验证。保留当时的判断，用新记录补充后来改变结论的证据。
 
-写代码前先看已有证据。重试时说明条件变了什么、测到什么结果会改变原决定。用原有的 `area.method-name` 运行 `Compare -Method`，构建前会列出同一方法的所有既往记录。即使编译失败、对照变慢或决定撤回实现，也在 `benchmarks/methods/` 追加一行。写清编号、稳定方法名、结论、英文思路和中文译文、关键证据、值得重试的条件或必须保留的约束。不要写入私人笔记、记录标识或数据路径。已撤回的代码无需随记录保留。 指定方法名时，预检还会列出同一领域内至少有两个单词相同的最多三个方法名，供人工核对。
+写代码前先看已有证据。重试时说明条件变了什么、测到什么结果会改变原决定。用原有的 `area.method-name` 运行 `Compare -Method`，构建前会列出同一方法的所有既往记录。新增记录写入 Git 忽略的 `benchmarks/methods/local.jsonl`，包括编译失败、对照变慢或撤回的方案。`Methods` 会同时检索本地记录和已提交的历史文件。已有历史文件保持不变。写清编号、稳定方法名、结论、英文思路和中文译文、关键证据、值得重试的条件或必须保留的约束。不要写入私人笔记、记录标识或数据路径。已撤回的代码无需随记录保留。 指定方法名时，预检还会列出同一领域内至少有两个单词相同的最多三个方法名，供人工核对。
 
 ## 离线重算历史结果
 
@@ -46,7 +46,7 @@ pwsh -NoProfile -File ./scripts/run-check.ps1 Compare -Baseline c21ccbb -Candida
 pwsh -NoProfile -File ./scripts/run-check.ps1 Compare -Baseline 60853f8 -Candidate HEAD -Workload Pack -Pairs 4
 ```
 
-新实验可加 `-Method capture.memory-ingest -Experiment P999`，将示例方法和编号改成实际的方法名与未使用的编号。成功后，脱敏样本和校验文件只留在 `out/comparisons/<本次运行>/`。日常提交只带方法记录和关键数字，包括失败或证据不足的情况。无需提交逐轮文件或已放弃的代码。
+新实验可加 `-Method capture.memory-ingest -Experiment P999`，将示例方法和编号改成实际的方法名与未使用的编号。成功后，脱敏样本和校验文件只留在 `out/comparisons/<本次运行>/`。方法记录、逐轮文件和已放弃的代码仅保留在本地。对应的代码提交说明可以简述验证结果。
 
 使用 `-FirstArm B` 可让正式测量从 BA 开始，再跑 AB，版本标识和预热顺序不变。合并重复测量前核对二进制哈希是否一致。暂存树编号用于标明当时的源码状态，重算数值无须在 Git 中长期保留那份代码。
 
