@@ -17,6 +17,10 @@
 #include <gdiplus.h>
 #include <objidl.h>
 
+#if defined(__SSE2__) || defined(_M_X64)
+#include <emmintrin.h>
+#endif
+
 namespace winclipboardx {
 namespace {
 
@@ -510,6 +514,28 @@ std::optional<ClipboardImageContent> ReadClipboardImage(const ClipboardCaptureOp
     };
 }
 
+const wchar_t* FindClipboardTerminator(const wchar_t* text, std::size_t units) {
+#if defined(__SSE2__) || defined(_M_X64)
+    if (sizeof(wchar_t) == 2 && units >= 128) {
+        const auto zeros = [](const wchar_t* p) {
+            __m128i lo, hi;
+            std::memcpy(&lo, p, sizeof(lo));
+            std::memcpy(&hi, p + 8, sizeof(hi));
+            // Signed saturation preserves zero exactly, including for units with the high bit set.
+            return _mm_cmpeq_epi8(_mm_packs_epi16(lo, hi), _mm_setzero_si128());
+        };
+        do {
+            // Combining the two halves loses their order. Resolve only the first matching block.
+            if (_mm_movemask_epi8(_mm_or_si128(zeros(text), zeros(text + 16))))
+                return std::wmemchr(text, L'\0', 32);
+            text += 32;
+            units -= 32;
+        } while (units >= 32);
+    }
+#endif
+    return units ? std::wmemchr(text, L'\0', units) : nullptr;
+}
+
 std::optional<std::wstring> ReadClipboardText(const ClipboardReadApiHooks& hooks) {
 
     const auto isFormatAvailable =
@@ -547,7 +573,7 @@ std::optional<std::wstring> ReadClipboardText(const ClipboardReadApiHooks& hooks
         }
     } clipboardUnlocker{dataHandle, unlockClipboardData};
 
-    const auto* end = std::wmemchr(text, L'\0', capacity);
+    const auto* end = FindClipboardTerminator(text, capacity);
     if (!end) return std::nullopt;
     return std::wstring(text, end);
 }

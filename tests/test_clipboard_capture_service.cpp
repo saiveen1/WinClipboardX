@@ -5,6 +5,7 @@
 #include "storage/Database.h"
 #include "storage/HistoryRepository.h"
 
+#include <algorithm>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -239,6 +240,79 @@ TEST_CASE("native clipboard text capture respects the supplied byte extent and r
     CHECK(clipboard.openCalls == clipboard.closeCalls);
     CHECK(clipboard.lockCalls == clipboard.unlockCalls);
     CHECK(history.ListPage(0, 0, L"").totalCount == 1);
+}
+
+TEST_CASE("native clipboard text capture finds the first complete NUL up to an inaccessible page") {
+    using namespace winclipboardx;
+    SYSTEM_INFO info{};
+    ::GetSystemInfo(&info);
+    const std::size_t page = info.dwPageSize;
+    REQUIRE(page >= 256 * sizeof(wchar_t));
+    const auto release = [](void* p) { ::VirtualFree(p, 0, MEM_RELEASE); };
+    std::unique_ptr<void, decltype(release)> pages(
+        ::VirtualAlloc(nullptr, 2 * page, MEM_RESERVE, PAGE_NOACCESS), release);
+    REQUIRE(pages.get() != nullptr);
+    REQUIRE(::VirtualAlloc(pages.get(), page, MEM_COMMIT, PAGE_READWRITE) == pages.get());
+    auto* const limit = static_cast<wchar_t*>(pages.get()) + page / sizeof(wchar_t);
+
+    auto db = Database::OpenInMemory();
+    HistoryRepository history(*db);
+    int inserted = 0;
+    const auto check = [&](std::size_t count, std::size_t first, bool partial = false) {
+        INFO("units=" << count << " first=" << first << " partial=" << partial);
+        auto* text = limit - count;
+        constexpr wchar_t pattern[] = {L'A', 0x0100, 0x8000, 0x0080, 0xff00, 0x4e00, 0x7fff, 0x00ff};
+        for (std::size_t i = 0; i < count; ++i) text[i] = pattern[i % 8];
+        text[31] = 0xd83d;
+        text[32] = 0xde42;
+        if (first < count) {
+            text[first] = 0;
+            const auto nextHalf = (first / 16 + 1) * 16;
+            if (nextHalf < count) text[nextHalf] = 0;
+        }
+        const auto extent = count * sizeof(wchar_t) - (partial ? 1 : 0);
+        const bool valid = first > 0 && first < extent / sizeof(wchar_t);
+        const std::wstring expected(text, valid ? first : 0);
+        FakeClipboardReadApi clipboard;
+        ClipboardCaptureOptions options;
+        options.replaceRecentDuplicates = false;
+        options.clipboardReadApi = clipboard.MakeHooks();
+        auto& hooks = options.clipboardReadApi;
+        hooks.clipboardDataSize = [&](HANDLE) { return extent; };
+        hooks.lockClipboardData = [&](HANDLE) { ++clipboard.lockCalls; return text; };
+        hooks.unlockClipboardData = [&](HANDLE) {
+            ++clipboard.unlockCalls;
+            std::fill_n(text, count, L'!'); // The capture must already own the unmodified copy.
+        };
+        ClipboardCaptureService capture(*db, options);
+        int accepted = 0;
+        const auto result = capture.CaptureCurrent([&] {
+            CHECK((clipboard.unlockCalls == 1 && clipboard.closeCalls == 0));
+            ++accepted;
+            return true;
+        });
+        CHECK((clipboard.openCalls == 1 && clipboard.closeCalls == 1));
+        CHECK((clipboard.lockCalls == 1 && clipboard.unlockCalls == 1));
+        CHECK(accepted == static_cast<int>(valid));
+        REQUIRE(result.Changed() == valid);
+        if (valid) {
+            REQUIRE(result.inserted);
+            ++inserted;
+            const auto saved = history.GetById(result.historyId);
+            REQUIRE(saved.has_value());
+            CHECK(bool(saved->textContent == expected));
+        }
+    };
+    check(127, 126);
+    check(128, 0);
+    check(129, 128, true); // The final NUL has only one byte inside the reported extent.
+    for (std::size_t lane = 0; lane < 32; ++lane) {
+        // Vary the starting alignment and every possible tail length at the page boundary.
+        check(128 + lane, 64 + lane);
+        check(128 + lane, 127 + lane);
+        check(128 + lane, 128 + lane);
+    }
+    CHECK(history.ListPage(0, 0, L"").totalCount == inserted);
 }
 
 TEST_CASE("failed retention changes can be retried without losing the requested trim") {
