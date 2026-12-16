@@ -642,10 +642,117 @@ TEST_CASE("px1593 image paste prepares available formats before opening with its
     CHECK(platform.clipboardBytesByFormat.at(pngFormat) == pngBytes);
     const auto preferredDropEffectFormat = ::RegisterClipboardFormatW(L"Preferred DropEffect");
     REQUIRE(preferredDropEffectFormat != 0);
-    CHECK(std::find(platform.clipboardFormats.begin(), platform.clipboardFormats.end(), preferredDropEffectFormat) !=
-          platform.clipboardFormats.end());
+    const std::vector<UINT> order{CF_HDROP, preferredDropEffectFormat, CF_DIB, pngFormat, CF_BITMAP};
+    CHECK(platform.clipboardFormats == order);
     CHECK(platform.sendInputCalls == 1);
     CHECK(notifications == 1);
+}
+
+TEST_CASE("image paste reads PNG into movable memory and discards incomplete reads before opening") {
+    using namespace winclipboardx;
+    ScopedTempDir tempDir(L"paste-png-direct");
+    const auto path = tempDir.Path() / L"image.png";
+    const auto png = ::RegisterClipboardFormatW(L"PNG");
+    const auto effect = ::RegisterClipboardFormatW(L"Preferred DropEffect");
+    REQUIRE((png && effect));
+    enum class Case { Complete, Missing, Empty, Short, Alloc, Lock, Unlock, ShortUnlock, Open, Reject };
+    auto test = Case::Complete;
+    SUBCASE("complete binary payload") {}
+    SUBCASE("missing file") { test = Case::Missing; }
+    SUBCASE("empty file") { test = Case::Empty; }
+    SUBCASE("file shrinks after sizing") { test = Case::Short; }
+    SUBCASE("PNG allocation fails") { test = Case::Alloc; }
+    SUBCASE("PNG lock fails") { test = Case::Lock; }
+    SUBCASE("PNG unlock fails") { test = Case::Unlock; }
+    SUBCASE("unlock fails after a short read") { test = Case::ShortUnlock; }
+    SUBCASE("clipboard remains busy") { test = Case::Open; }
+    SUBCASE("only PNG publication fails") { test = Case::Reject; }
+
+    std::vector<unsigned char> payload(256 * 1024 + 19);
+    for (size_t i = 0; i < payload.size(); ++i) payload[i] = static_cast<unsigned char>(i * 157 + i / 251);
+    if (test != Case::Missing) {
+        std::ofstream file(path, std::ios::binary);
+        if (test != Case::Empty)
+            file.write(reinterpret_cast<const char*>(payload.data()), static_cast<std::streamsize>(payload.size()));
+        file.close();
+        REQUIRE(file.good());
+    }
+    auto db = Database::OpenInMemory();
+    HistoryRepository history(*db);
+    ClipboardWatcher watcher;
+    FakePastePlatform platform;
+    platform.loadedBitmapHandle = reinterpret_cast<HBITMAP>(INVALID_HANDLE_VALUE); // Skip optional GDI conversion.
+    platform.clipboardText = L"previous";
+    platform.openClipboardResult = test != Case::Open;
+    auto hooks = platform.MakeHooks();
+    HGLOBAL block = nullptr;
+    bool attempted = false;
+    hooks.clipboardWrite.globalAlloc = [&, alloc = hooks.clipboardWrite.globalAlloc](UINT flags, SIZE_T bytes) {
+        if (bytes != payload.size()) return alloc(flags, bytes);
+        CHECK_FALSE(attempted);
+        attempted = true;
+        CHECK((flags & GMEM_MOVEABLE) != 0);
+        if (test == Case::Short || test == Case::ShortUnlock) {
+            // Keep sharing with the still-open reader and leave a genuine partial payload.
+            const auto writer = ::CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                              nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            REQUIRE(writer != INVALID_HANDLE_VALUE);
+            const bool shortened = ::SetFilePointer(writer, 17, nullptr, FILE_BEGIN) == 17 && ::SetEndOfFile(writer);
+            ::CloseHandle(writer);
+            REQUIRE(shortened);
+        }
+        platform.failGlobalAlloc = test == Case::Alloc;
+        platform.failGlobalLock = test == Case::Lock;
+        platform.failGlobalUnlock = test == Case::Unlock || test == Case::ShortUnlock;
+        block = alloc(flags, bytes);
+        return block;
+    };
+    hooks.clipboardWrite.setClipboardData = [&, set = hooks.clipboardWrite.setClipboardData](UINT format, HGLOBAL h) {
+        platform.setClipboardDataResult = !(test == Case::Reject && format == png);
+        return set(format, h);
+    };
+    FavoriteItem item;
+    item.kind = ItemKind::Image;
+    item.imageRelPath = path.wstring();
+    PasteService service(history, watcher, platform.ownerWindow, hooks);
+    const bool prepared = test != Case::Alloc && test != Case::Lock && test != Case::Unlock && test != Case::ShortUnlock;
+    const bool pasted = prepared && test != Case::Open;
+    CHECK(service.PasteFavoriteItem(item) == pasted);
+    CHECK(attempted == (test != Case::Missing && test != Case::Empty));
+    CHECK(platform.openClipboardCalls == (prepared ? 1 : 0));
+    CHECK(platform.emptyClipboardCalls == (pasted ? 1 : 0));
+    CHECK(platform.closeClipboardCalls == (pasted ? 1 : 0));
+    CHECK(platform.sendInputCalls == (pasted ? 1 : 0));
+    CHECK(platform.deleteBitmapCalls == (pasted ? 0 : 1));
+    if (!pasted) {
+        CHECK(platform.clipboardText == L"previous");
+        CHECK(platform.clipboardFormats.empty());
+        CHECK(platform.allocatedBlocks.empty());
+        CHECK(platform.globalFreeCalls == static_cast<int>(platform.allocatedHandles.size()));
+        if (test == Case::ShortUnlock) CHECK(platform.lastUnlockedHandle == block);
+        return;
+    }
+    const bool publish = test == Case::Complete || test == Case::Reject;
+    std::vector<UINT> order{CF_HDROP, effect};
+    if (publish) order.push_back(png);
+    order.push_back(CF_BITMAP);
+    REQUIRE(platform.clipboardFormats == order);
+    if (publish) CHECK(platform.clipboardHandles[2] == block);
+    if (test == Case::Complete) {
+        REQUIRE(platform.clipboardBytesByFormat.count(png) == 1);
+        CHECK(bool(platform.clipboardBytesByFormat.at(png) == payload));
+        CHECK(platform.FindBlock(block) != nullptr);
+        CHECK(platform.globalFreeCalls == 0);
+    } else {
+        CHECK(platform.clipboardBytesByFormat.count(png) == 0);
+        CHECK(platform.FindBlock(block) == nullptr);
+        CHECK(platform.globalFreeCalls == (block ? 1 : 0));
+        if (test == Case::Short) {
+            CHECK(platform.lastUnlockedHandle == block);
+            CHECK(std::find(platform.calls.begin(), platform.calls.end(), "free") <
+                  std::find(platform.calls.begin(), platform.calls.end(), "open"));
+        }
+    }
 }
 
 TEST_CASE("image paste CF_DIB publishes bottom-up pixels and distinguishes conversion from memory failures") {

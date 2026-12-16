@@ -179,28 +179,6 @@ UINT PreferredDropEffectFormat() {
     return format;
 }
 
-std::vector<unsigned char> ReadBinaryFile(const std::wstring& path) {
-    std::ifstream stream(std::filesystem::path(path), std::ios::binary);
-    if (!stream) {
-        return {};
-    }
-
-    stream.seekg(0, std::ios::end);
-    const auto size = stream.tellg();
-    if (size <= 0) {
-        return {};
-    }
-
-    stream.seekg(0, std::ios::beg);
-    std::vector<unsigned char> bytes(static_cast<size_t>(size));
-    stream.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-    if (!stream) {
-        return {};
-    }
-
-    return bytes;
-}
-
 std::vector<unsigned char> CreateFileDropBytes(const std::wstring& path) {
     if (path.empty()) {
         return {};
@@ -258,6 +236,25 @@ bool PrepareClipboardMemory(
     ScopedGlobalFree& memory, const void* data, size_t size, const PasteService::ClipboardWriteApiHooks& hooks) {
     return FillClipboardMemory(memory, size, GMEM_MOVEABLE, hooks,
         [&](unsigned char* buffer) { std::memcpy(buffer, data, size); });
+}
+
+bool PrepareOptionalPng(
+    ScopedGlobalFree& png, const std::wstring& path, const PasteService::ClipboardWriteApiHooks& hooks) {
+    std::ifstream stream(std::filesystem::path(path), std::ios::binary | std::ios::ate);
+    if (!stream) return true;
+    const std::streamoff size = stream.tellg();
+    if (size <= 0 || !stream.seekg(0, std::ios::beg)) return true;
+
+    // A short read drops only PNG. Still unlock the block and fail preparation on any memory error.
+    ScopedGlobalFree candidate{hooks.globalFree};
+    bool complete = false;
+    const auto fill = [&](unsigned char* buffer) {
+        stream.read(reinterpret_cast<char*>(buffer), static_cast<std::streamsize>(size));
+        complete = stream && stream.gcount() == size;
+    };
+    if (!FillClipboardMemory(candidate, static_cast<size_t>(size), GMEM_MOVEABLE, hooks, fill)) return false;
+    if (complete) png.handle = std::exchange(candidate.handle, nullptr);
+    return true;
 }
 
 bool PrepareOptionalDib(
@@ -466,7 +463,7 @@ bool PasteService::TryWriteImageToClipboard(const HistoryItem& item) const {
         if (!prepare(fileDrop, CreateFileDropBytes(imagePath)) ||
             (dropEffectFormat != 0 && !prepare(dropEffect, CreatePreferredDropEffectBytes())) ||
             !PrepareOptionalDib(dib, bitmap, hooks) ||
-            (pngFormat != 0 && !prepare(png, ReadBinaryFile(imagePath)))) {
+            (pngFormat != 0 && !PrepareOptionalPng(png, imagePath, hooks))) {
             return false;
         }
 
