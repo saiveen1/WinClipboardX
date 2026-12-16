@@ -8,8 +8,8 @@ function Write-IngestRequest([string]$Filter = 'performance replay isolated inge
         ConvertTo-Json -Compress | Set-Content -LiteralPath $requestFile
 }
 
-function Write-IngestLog([int]$WorkerPid = 4242, [switch]$Duplicate, [string[]]$Summaries = $doctest, [switch]$File) {
-    $marker = if ($File) { '[ingest-file-samples] ' } else { '[ingest-samples] ' }
+function Write-IngestLog([int]$WorkerPid = 4242, [switch]$Duplicate, [string[]]$Summaries = $doctest, [switch]$File, [switch]$Pack) {
+    $marker = if ($File) { '[ingest-file-samples] ' } elseif ($Pack) { '[pack-samples] ' } else { '[ingest-samples] ' }
     $line = $marker + (ConvertTo-Json -InputObject $samples -Compress)
     @(
         "[worker] started pid=$WorkerPid"
@@ -142,6 +142,21 @@ try {
     Add-Content -LiteralPath $log -Value '[ingest-samples] {}'
     Assert-ReceiptRejected 'mixed memory and file evidence'
     Write-IngestLog -File
+    $options.Workload = 'Pack'
+    Write-IngestRequest -Filter 'performance replay isolated pack'
+    Assert-ReceiptRejected 'file results presented as packing'
+    $samples = @{units=8388608; bytes=9000000; frame=20000; pack_ms=@(1..7); pack_mcycles=@(2..8)
+                 peak_working_set_bytes=@(8192); peak_commit_bytes=@(16384)}
+    Write-IngestLog -Pack
+    $packed = Read-ComparisonReceipt @options
+    if ($packed.metrics.Count -ne 4 -or ($packed.cohort -join ',') -cne '8388608,9000000,20000') {
+        throw 'Unexpected packing receipt.'
+    }
+    $samples.frame = '20000'
+    Write-IngestLog -Pack
+    Assert-ReceiptRejected 'quoted packing size'
+    $samples.frame = 20000
+    Write-IngestLog -Pack
     [IO.File]::WriteAllText($binary, 'changed inert test file')
     Assert-ReceiptRejected 'binary digest mismatch'
 } finally {

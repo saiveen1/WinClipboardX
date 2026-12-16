@@ -29,6 +29,7 @@ function ConvertTo-ComparisonHtml($Record, $Summary) {
         key_message_blocking='处理一次按键'; message_dispatch_blocking='派发一条窗口消息'; scheduled_key_delay='按键计划时间至实际发送'
         combined_ms='指纹计算与精确查重合计'; hash_ms='计算文本指纹'; lookup_ms='精确查重'
         terms_ms='生成有序索引词'; screen_ms='生成检索位图（已绑定）'
+        pack_ms='校验并压缩正文'; pack_mcycles='压缩线程'
         peak_working_set_bytes='进程峰值工作集'; peak_commit_bytes='进程峰值提交量'
     }
     foreach ($n in 128,8192,262144,2097152) {
@@ -64,6 +65,7 @@ function ConvertTo-ComparisonHtml($Record, $Summary) {
             $scope = "活动库只读 · 每次合计 $([int]$group[1]) 篇长文本，共 $([long]$group[2]) 个 UTF-16 单元 · 进程峰值取首个样本"
         }
         Ingest { $title = '文本写入'; $scope = '隔离内存数据库 · 四组生成文本，长度以 UTF-16 单元计 · 每组各测 7 次' }
+        Pack { $title = '长文本压缩'; $scope = "隔离内存库 · $([int]$group[0]) 个 UTF-16 单元 · 每进程 7 次，峰值取自第一次完成压缩、独立校验之前" }
         IngestFile { $title = '文件库文本写入'; $scope = "一次性文件库 · WAL · synchronous=$([int]$group[4]) · 每批 4 × 128 或 2 × 8192 个 UTF-16 单元，分别测 7 次 · 关闭后只读重开验证" }
     }
     $rows = foreach ($col in $columns) {

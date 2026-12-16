@@ -11,8 +11,11 @@
 #include <filesystem>
 #include <chrono>
 #include <memory>
+#include <optional>
 #include <set>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 #include <vector>
 #include <zstd.h>
 
@@ -54,6 +57,129 @@ std::string checkedFrame(std::wstring_view body) {
     frame.resize(used);
     return frame;
 }
+
+void checkUtf8Body(std::string_view bytes, std::optional<std::wstring_view> original, bool noncharacter = false) {
+    auto db = Database::OpenInMemory({DatabaseOpenMode::ReadWriteCreate, false});
+    db->Execute("PRAGMA encoding='UTF-8'; CREATE TABLE bodies(body TEXT, frame BLOB)");
+    REQUIRE(scalar(*db, L"SELECT encoding='UTF-8' FROM pragma_encoding") == 1);
+    // Bind bytes directly so neither the client nor a UTF-16 parameter can repair malformed input.
+    auto insert = db->Prepare(L"INSERT INTO bodies(body) VALUES(CAST(? AS TEXT))");
+    insert.BindBlob(1, bytes);
+    insert.Execute();
+    db->Execute("UPDATE bodies SET frame=wc_pack_legacy(body)");
+    auto row = db->Prepare(L"SELECT typeof(body)='text', CAST(body AS BLOB), body, frame IS NULL, "
+                           L"CASE WHEN frame IS NULL THEN body ELSE wc_unpack(frame) END FROM bodies");
+    REQUIRE(row.Step());
+    REQUIRE(row.ColumnInt(0) == 1);
+    REQUIRE(bool(row.ColumnBlob(1) == bytes));
+    const auto native = row.ColumnText(2);
+    CHECK(bool(row.ColumnText(4) == native));
+
+    auto strict = db->Prepare(L"SELECT wc_pack(body) FROM bodies");
+    // Some SQLite versions replace valid noncharacters in their UTF-16 projection.
+    if (!original || (noncharacter && native != *original)) {
+        CHECK(row.ColumnInt(3) == 1);
+        CHECK_THROWS_AS(strict.Step(), std::runtime_error);
+        return;
+    }
+    REQUIRE(bool(native == *original));
+    REQUIRE(row.ColumnInt(3) == 0);
+    REQUIRE(strict.Step());
+    const auto frame = strict.ColumnBlob(0);
+    CHECK(BodyFrameEquals(frame, *original, {}));
+    CHECK(bool(frame == checkedFrame(*original)));
+    auto unpack = db->Prepare(L"SELECT wc_unpack(?)");
+    unpack.BindBlob(1, frame);
+    REQUIRE(unpack.Step());
+    const auto restored = unpack.ColumnText(0);
+    CHECK(restored.size() == original->size());
+    CHECK(bool(restored == *original));
+}
+}
+
+TEST_CASE("body format: UTF-8 packing preserves complete letters at byte boundaries, BOM and NUL") {
+    struct Letter { std::string_view bytes; std::wstring_view text; };
+    const Letter letters[]{
+        {"\xc3\xa9", L"\u00e9"}, {"\xe6\xbc\xa2", L"\u6f22"}, {"\xf0\x90\x90\x80", L"\U00010400"}
+    };
+    for (size_t boundary : {4096u, 8192u, 16384u, 131072u, 131072u + 4096u}) {
+        for (const auto& letter : letters) {
+            // Start at the boundary, split at each continuation byte, or end at the boundary.
+            for (size_t before = 0; before <= letter.bytes.size(); ++before) {
+                INFO("boundary=" << boundary << ", width=" << letter.bytes.size() << ", before=" << before);
+                std::string bytes("\xef\xbb\xbf\0", 4);
+                std::wstring original(L"\ufeff\0", 2);
+                const size_t pad = boundary - before - bytes.size();
+                bytes.append(pad, 'x').append(letter.bytes);
+                original.append(pad, L'x').append(letter.text);
+                // Exercise the same splits during conversion of a long value,
+                // even when the letter occurs in its first few kilobytes.
+                bytes.append(131073, 'y');
+                original.append(131073, L'y');
+                checkUtf8Body(bytes, original);
+            }
+        }
+    }
+}
+
+TEST_CASE("body format: UTF-8 packing tracks byte and UTF-16 offsets across repeated mixed chunks") {
+    for (const size_t units : {131071u, 131072u, 131073u}) {
+        CAPTURE(units);
+        std::string ascii(units, 'x');
+        std::wstring wide(units, L'x');
+        ascii[units - 1] = '\0';
+        wide[units - 1] = L'\0';
+        checkUtf8Body(ascii, wide);
+    }
+    std::string bytes;
+    std::wstring original;
+    for (size_t i = 0; i < 32769; ++i) {
+        bytes += "\xc3\xa9\xe6\xbc\xa2\xf0\x90\x90\x80";
+        original += L"\u00e9\u6f22\U00010400";
+    }
+    bytes.append("\0end", 4);
+    original.append(L"\0end", 4);
+    checkUtf8Body(bytes, original);
+}
+
+TEST_CASE("body format: UTF-8 packing rejects malformed bytes and legacy SQL preserves them") {
+    std::string head(128 * 1024 + 4096 - 1, 'x');
+    head[17] = '\0';
+    size_t index = 0;
+    for (const auto bad : {"\x80", "\xc0\x80", "\xe0\x80\xaf", "\xed\xa0\x80", "\xed\xbf\xbf",
+                           "\xf4\x90\x80\x80", "\xe2\x28\xa1", "\xc3", "\xe6\xbc", "\xf0\x90\x90"}) {
+        CAPTURE(index);
+        checkUtf8Body(head + bad, std::nullopt);
+        ++index;
+    }
+}
+
+TEST_CASE("body format: UTF-8 packing requires lossless SQLite projection of noncharacters") {
+    const std::string head(131072, 'x');
+    const std::wstring wide(head.size(), L'x');
+    checkUtf8Body(head + "\xef\xb7\x90", wide + wchar_t(0xfdd0), true);
+    checkUtf8Body(head + "\xef\xbf\xbe", wide + wchar_t(0xfffe), true);
+    checkUtf8Body(head + "\xef\xbf\xbf", wide + wchar_t(0xffff), true);
+}
+
+TEST_CASE("body format: packing only returns complete beneficial frames") {
+    auto db = Database::OpenInMemory();
+    auto pack = db->Prepare(L"SELECT wc_pack(?1), wc_pack(?1) IS NULL");
+    for (const auto& body : {std::wstring{}, std::wstring(1, L'a'), sample(262145),
+                            std::wstring(3, L'\0'), sample(16384)}) {
+        CAPTURE(body.size());
+        pack.Bind(1, body);
+        REQUIRE(pack.Step());
+        if (body.size() < 4) {
+            CHECK(pack.ColumnInt(1) == 1);
+        } else {
+            REQUIRE(pack.ColumnInt(1) == 0);
+            const auto frame = pack.ColumnBlob(0);
+            REQUIRE(bool(frame == checkedFrame(body)));
+            CHECK(BodyFrameEquals(frame, body, {}));
+        }
+        pack.Reset();
+    }
 }
 
 TEST_CASE("body format: overlapping scalar windows match independently summarized ranges") {

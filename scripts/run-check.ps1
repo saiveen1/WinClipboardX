@@ -4,7 +4,7 @@ param(
     [Parameter(Mandatory, Position=0, ParameterSetName='Run')][ValidateSet('Test','ReleaseTest','Regression','Performance','PageDiagnostic','ReportProtocol','LauncherProtocol','QueuedSearch','TypedPrefix','FreshPage','FreshPrefix','SelectionPreview','SupersededPreview','PrefixFirst','PrefixIds','SpaceTrial','SpaceRead','ReferenceCreate','ReferenceVerify','ReferenceMeasure','PortableRelease','Compare','Replay','ComparisonProtocol','Methods')][string]$Check,
     [Parameter(ParameterSetName='Run')][ValidateNotNullOrEmpty()][string]$Baseline,
     [Parameter(ParameterSetName='Run')][ValidateNotNullOrEmpty()][string]$Candidate = 'HEAD',
-    [Parameter(ParameterSetName='Run')][ValidateSet('Search','Capture','Ingest','IngestFile')][string]$Workload = 'Search',
+    [Parameter(ParameterSetName='Run')][ValidateSet('Search','Capture','Ingest','IngestFile','Pack')][string]$Workload = 'Search',
     [Parameter(ParameterSetName='Run')][ValidateRange(1,64)][int]$Pairs = 4,
     [Parameter(ParameterSetName='Run')][ValidateSet('A','B', IgnoreCase=$false)][string]$FirstArm = 'A',
     [Parameter(ParameterSetName='Run')][ValidateNotNullOrEmpty()][string]$Manifest,

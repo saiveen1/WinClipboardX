@@ -2,6 +2,7 @@
 
 #include "app/ClipboardCaptureService.h"
 #include "core/SearchNormalizer.h"
+#include "storage/BodyCodec.h"
 #include "storage/Database.h"
 #include "storage/HistoryRepository.h"
 
@@ -200,3 +201,84 @@ TEST_CASE("performance replay isolated ingest") {
     std::printf("[ingest-samples] {%s}\n", json.str().c_str());
 #endif
 }
+
+#ifndef WINCLIPBOARDX_FILE_INGEST
+TEST_CASE("performance replay isolated pack") {
+    using namespace winclipboardx;
+    using Clock = std::chrono::steady_clock;
+    constexpr int units = 8 * 1024 * 1024;
+    std::wstring original;
+    original.reserve(units);
+    for (unsigned i = 0; original.size() < units; ++i) {
+        const auto line = L"if (row_" + std::to_wstring(i % 257) + L".ready) total += items[" +
+                          std::to_wstring(i) + L"].value * " + std::to_wstring(i % 31) + L";\r\n";
+        original.append(line, 0, units - original.size());
+    }
+    // The first four-byte scalar straddles a 16 KiB UTF-8 cut. Every fourth pair
+    // straddles a 128 KiB UTF-16 output boundary during frame verification.
+    for (int cut = 16 * 1024; cut < units; cut += 16 * 1024) {
+        original.replace(cut - 1, 2, L"\U0001f642");
+        original[cut + 1] = L'\u00e9';
+        original[cut + 2] = L'\u4e2d';
+    }
+    original[units / 2 + 3] = L'\0';
+    REQUIRE(original.size() == units);
+    const auto encode = [&](char* out, int capacity) {
+        return ::WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, original.data(), units, out, capacity, nullptr, nullptr);
+    };
+    const int bytes = encode(nullptr, 0);
+    REQUIRE(bytes > units);
+    std::string utf8(static_cast<std::size_t>(bytes), '\0');
+    REQUIRE(encode(utf8.data(), bytes) == bytes);
+
+    auto db = Database::OpenInMemory({DatabaseOpenMode::ReadWriteCreate, false});
+    db->Execute("PRAGMA encoding='UTF-8'");
+    {
+        auto encoding = db->Prepare(L"PRAGMA encoding");
+        REQUIRE((encoding.Step() && encoding.ColumnText(0) == L"UTF-8"));
+    }
+    PROCESS_MEMORY_COUNTERS peak{};
+    peak.cb = sizeof(peak);
+    std::array<double, 7> ms{}, cycles{};
+    std::size_t frameBytes = 0;
+    const auto thread = ::GetCurrentThread();
+    for (std::size_t rep = 0; rep < ms.size(); ++rep) {
+        auto pack = db->Prepare(L"SELECT wc_pack(CAST(?1 AS TEXT))");
+        pack.BindBlob(1, utf8);
+        ULONG64 before = 0, after = 0;
+        const auto counted = ::QueryThreadCycleTime(thread, &before);
+        const auto start = Clock::now();
+        const bool row = pack.Step();
+        const auto end = Clock::now();
+        const auto finished = ::QueryThreadCycleTime(thread, &after);
+        if (rep == 0) {
+            REQUIRE(::GetProcessMemoryInfo(::GetCurrentProcess(), &peak, sizeof(peak)) != FALSE);
+            REQUIRE((peak.PeakWorkingSetSize > 0 && peak.PeakPagefileUsage > 0));
+        }
+        REQUIRE((row && counted && finished && after >= before));
+        ms[rep] = std::chrono::duration<double, std::milli>(end - start).count();
+        cycles[rep] = static_cast<double>(after - before) / 1'000'000.0;
+        const auto frame = pack.ColumnBlob(0);
+        if (rep == 0) frameBytes = frame.size();
+        REQUIRE((!frame.empty() && frame.size() == frameBytes));
+        REQUIRE((frameBytes < utf8.size() && frameBytes < original.size() * sizeof(wchar_t)));
+        REQUIRE(BodyFrameEquals(frame, original, {}));
+        REQUIRE_FALSE(pack.Step());
+    }
+
+    std::ostringstream json;
+    json.imbue(std::locale::classic());
+    json << std::fixed << std::setprecision(6)
+         << "{\"units\":" << units << ",\"bytes\":" << bytes << ",\"frame\":" << frameBytes;
+    const auto append = [&](const char* key, const auto& values) {
+        json << ",\"" << key << "\":[" << values.front();
+        for (std::size_t i = 1; i < values.size(); ++i) json << ',' << values[i];
+        json << ']';
+    };
+    append("pack_ms", ms);
+    append("pack_mcycles", cycles);
+    json << ",\"peak_working_set_bytes\":[" << peak.PeakWorkingSetSize
+         << "],\"peak_commit_bytes\":[" << peak.PeakPagefileUsage << "]}";
+    std::printf("[pack-samples] %s\n", json.str().c_str());
+}
+#endif

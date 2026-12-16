@@ -25,7 +25,7 @@ function ConvertTo-MethodCatalogHtml($Rows, $Pages = @{}) {
         $link = ''
         if ($Pages.Contains($row.id)) {
             $file = $Pages[$row.id]
-            if ($file -isnot [string] -or $file -cnotmatch '\A(Search|Capture|Ingest|IngestFile)-[a-fA-F0-9]{16}\.html\z') {
+            if ($file -isnot [string] -or $file -cnotmatch '\A(Search|Capture|Ingest|IngestFile|Pack)-[a-fA-F0-9]{16}\.html\z') {
                 throw 'Expected a validated local replay file name.'
             }
             $link = "<dt>数值复盘</dt><dd><a href='replayed/$(Encode-MethodText $file)'>打开逐轮样本与统计对照</a></dd>"

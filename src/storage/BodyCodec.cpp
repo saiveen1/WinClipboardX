@@ -341,16 +341,45 @@ auto CopyValue(sqlite3_value* value) {
     if (!copy) throw std::bad_alloc();
     return copy;
 }
+void CheckUtf8Projection(const char* p, int n, std::wstring_view remaining) {
+    // The strict sizing pass validated the whole input. A byte produces at most
+    // one UTF-16 unit, so a 16 KiB input slice fits in 32 KiB of uninitialized scratch.
+    constexpr int sliceBytes = 16 * 1024;
+    std::unique_ptr<wchar_t[]> scratch(new wchar_t[sliceBytes]);
+    while (n > 0) {
+        int count = std::min(n, sliceBytes);
+        // If the next slice would start on a continuation byte, defer that whole scalar.
+        if (count < n) {
+            while (count > 0 && (static_cast<unsigned char>(p[count]) & 0xc0) == 0x80) --count;
+        }
+        Require(count > 0, "Invalid UTF-8 body");
+        const int written = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, p, count, scratch.get(), sliceBytes);
+        Require(written > 0 && written <= count && static_cast<size_t>(written) <= remaining.size(), "Invalid UTF-8 body");
+        RequireText(std::memcmp(scratch.get(), remaining.data(), written * sizeof(wchar_t)) == 0,
+                    "Lossy SQLite UTF-8 body conversion");
+        remaining.remove_prefix(static_cast<size_t>(written));
+        p += count;
+        n -= count;
+    }
+    Require(remaining.empty(), "Invalid UTF-8 body");
+}
 std::vector<unsigned char> PackUtf8(sqlite3_value* value, const char* p, int n) {
     if (!n) return {};
     const int units = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, p, n, nullptr, 0);
     if (!units && GetLastError() != ERROR_NO_UNICODE_TRANSLATION) throw std::runtime_error("UTF-8 conversion failed");
     RequireText(units > 0 && static_cast<size_t>(units) <= kMaxBytes / 2, "Invalid or oversized UTF-8 body");
+    // Some SQLite transcoders normalize noncharacters. Convert a copy so the
+    // original trigger argument stays intact if we must fall back to raw TEXT.
+    if (units > 128 * 1024) { // Above 256 KiB of UTF-16, avoid a second full-sized copy.
+        auto projection = CopyValue(value);
+        const auto wide = Text(projection.get());
+        RequireText(wide.size() == static_cast<size_t>(units), "Lossy SQLite UTF-8 body conversion");
+        CheckUtf8Projection(p, n, wide);
+        return Pack(wide, static_cast<size_t>(n));
+    }
     std::wstring text(static_cast<size_t>(units), L'\0');
     Require(MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, p, n, text.data(), units) == units, "Invalid UTF-8 body");
-    // Some valid Unicode noncharacters are normalized by older SQLite transcoders.
-    // The native UTF-16 projection must agree too; don't change the logical body.
-    auto projection = CopyValue(value); // Don't normalize a trigger argument when falling back to raw TEXT.
+    auto projection = CopyValue(value);
     RequireText(Text(projection.get()) == std::wstring_view(text), "Lossy SQLite UTF-8 body conversion");
     return Pack(text, static_cast<size_t>(n));
 }

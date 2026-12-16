@@ -6,6 +6,7 @@
 function Get-ComparisonScope([string]$Workload) {
     switch -CaseSensitive ($Workload) {
         'Ingest' { 'isolated-memory' }
+        'Pack' { 'isolated-memory' }
         'IngestFile' { 'isolated-file-wal' }
         'Capture' { 'active-read-only' }
         'Search' { 'active-read-only' }
@@ -101,6 +102,11 @@ function Get-ComparisonSummary($Record) {
         'Capture' {
             $cohortSize = if ($archive -and $expected.Length -eq 5) { 5 } else { 7 }
             foreach ($key in 'hash_ms','lookup_ms','combined_ms','terms_ms','screen_ms') { $sizes[$key] = 7 }
+            $sizes.peak_working_set_bytes = $sizes.peak_commit_bytes = 1
+        }
+        'Pack' {
+            $cohortSize = 3
+            $sizes.pack_ms = $sizes.pack_mcycles = 7
             $sizes.peak_working_set_bytes = $sizes.peak_commit_bytes = 1
         }
         { $_ -cin 'Ingest','IngestFile' } {
@@ -204,6 +210,11 @@ function Get-ComparisonSummary($Record) {
                 throw 'Search budget flag disagrees with the raw samples.'
             }
             if (!$ok -and $i -lt $Record.runs.Length) { ++$misses[$run.arm] }
+        } elseif ($Record.workload -ceq 'Pack') {
+            if ($cohort[0] -ne 8388608 -or $cohort[1] -lt $cohort[0] -or $cohort[1] -gt 3 * $cohort[0] -or
+                !$cohort[2] -or $cohort[2] -ge $cohort[1] -or $cohort[2] -ge 2 * $cohort[0]) {
+                throw 'Invalid UTF-8 packing cohort.'
+            }
         } elseif ($Record.workload -eq 'Capture') {
             if ($cohort[1] -ne 2 -or !$cohort[2] -or !$cohort[3] -or !$cohort[4]) { throw 'Invalid capture inputs.' }
             if ($cohort.Length -eq 7 -and !$cohort[5]) { throw 'Missing capture database size.' }

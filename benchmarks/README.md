@@ -43,6 +43,7 @@ pwsh -NoProfile -File ./scripts/run-check.ps1 Compare -Baseline 54cc5b2 -Candida
 pwsh -NoProfile -File ./scripts/run-check.ps1 Compare -Baseline 54cc5b2 -Candidate 21196ac -Workload Capture -Pairs 4
 pwsh -NoProfile -File ./scripts/run-check.ps1 Compare -Baseline 54cc5b2 -Candidate 21196ac -Workload Ingest -Pairs 4
 pwsh -NoProfile -File ./scripts/run-check.ps1 Compare -Baseline c21ccbb -Candidate HEAD -Workload IngestFile -Pairs 4
+pwsh -NoProfile -File ./scripts/run-check.ps1 Compare -Baseline 60853f8 -Candidate HEAD -Workload Pack -Pairs 4
 ```
 
 For a new experiment, add `-Method capture.memory-ingest -Experiment P999` with the actual key and an unused number. A completed comparison writes the sanitized sample file and checksum under `out/comparisons/<run>/`. Keep both there. Commit the method row and decisive figures, including failed or inconclusive attempts. No per-run files or abandoned implementations belong in routine commits.
@@ -56,6 +57,7 @@ After appending a method row, rerun `Methods`. It links validated local samples 
 - Both live modes require the current active store and fail closed. Input counts and aggregate lengths provide comparability checks, not an immutable database snapshot. Unrelated machine load or changes to the store may alter new timings. Never copy an active store for a benchmark.
 - **Ingest** runs an explicit Release fixture using the isolated test main in the debug-named build directory. It verifies 64 × 128, 8 × 8,192, 1 × 262,144 and 1 × 2,097,152 UTF-16 units per group, with seven fresh memory databases per group. Each timing covers a whole group. It measures no OS clipboard or disk writes and contributes no live coverage. New runs record the process memory peaks once after the first large insert and repeat, before independently verifying that body.
 - **IngestFile** uses the same generated data for 4 × 128 and 2 × 8,192 units per sample. Seven trials per group each get their own temporary WAL database inside the private fixture profile. The normal transaction commits are timed, and the SQLite synchronous level must agree across workers. The file is reopened read-only to verify contents after closing. Setup, verification and teardown are outside the timed operations. Durability, volume speed and background I/O can dominate these results. The active store and system clipboard are never written. New runs also report the writing thread’s CPU cycles in millions. They cannot be converted directly to elapsed milliseconds.
+- **Pack** isolates the SQLite `wc_pack` call on generated UTF-8 representing 8,388,608 UTF-16 units. Each of seven samples starts after binding and ends when the statement returns. The thread cycle counter accompanies elapsed time. Process peaks are sampled once before independently checking the first frame. Every frame must match the full input. This measures compression, separate from lookup, indexing and commit time.
 
 ## Read the evidence
 

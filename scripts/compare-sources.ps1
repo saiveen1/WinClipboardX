@@ -58,7 +58,7 @@ function Get-ComparisonDependencyHash([string]$Path) {
 }
 
 function Get-ComparisonBuildInfo([string]$Directory, [string]$Workload, $Environment, $Dependencies) {
-    $preset = if ($Workload -in 'Ingest','IngestFile') { 'debug' } else { 'release' }
+    $preset = if ($Workload -in 'Ingest','IngestFile','Pack') { 'debug' } else { 'release' }
     $cache = [IO.File]::ReadAllLines((Join-Path $Directory "out/build/local/$preset/CMakeCache.txt"))
     $info = [ordered]@{}
     foreach ($name in 'BUILD_TYPE','CXX_FLAGS','CXX_FLAGS_RELEASE','CXX_COMPILER','MAKE_PROGRAM','COMMAND') {
@@ -116,7 +116,7 @@ function Initialize-ComparisonBuild($Root, $Cache, $Source, $Arm, $Workload, $To
                  'scripts/measure-performance.ps1','scripts/performance-report-validation.ps1',
                  'scripts/test-debug.ps1','tools/performance_probe.cpp')
     if ($Workload -eq 'Capture') { $harness += 'tools/performance_workloads.h' }
-    $ingest = $Workload -in 'Ingest','IngestFile'
+    $ingest = $Workload -in 'Ingest','IngestFile','Pack'
     if ($ingest) { $harness += 'tools/ingest_benchmark.cpp' }
     foreach ($file in $harness) { $inputs[$file] = [IO.File]::ReadAllBytes((Join-Path $Root $file)) }
 
@@ -146,7 +146,9 @@ function Initialize-ComparisonBuild($Root, $Cache, $Source, $Arm, $Workload, $To
         $file + '=' + (Get-BenchmarkDigest $inputs[$file])
     }
     $Source.harness_sha256 = Get-BenchmarkDigest ($utf8.GetBytes(($identities -join '|')))
-    $key = @($Arm, $Workload, $Toolchain, (Get-BenchmarkDigest $inputs['CMakeLists.txt']),
+    # Pack and Ingest select different tests from the same isolated binary.
+    $target = if ($Workload -ceq 'Pack') { 'Ingest' } else { $Workload }
+    $key = @($Arm, $target, $Toolchain, (Get-BenchmarkDigest $inputs['CMakeLists.txt']),
              (Get-BenchmarkDigest $inputs['CMakePresets.json']), (($inputs.Keys | Sort-Object -CaseSensitive) -join '|')) -join '|'
     $slot = (Get-BenchmarkDigest ($utf8.GetBytes($key))).Substring(0,16)
     $dir = Resolve-ComparisonInput $Cache "$Arm-$slot"

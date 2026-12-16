@@ -7,7 +7,7 @@ param(
     [Parameter(ParameterSetName='Compare')][string]$Experiment,
     [Parameter(ParameterSetName='Compare')][string]$Method,
     [Parameter(ParameterSetName='Compare')][ValidateSet('A','B', IgnoreCase=$false)][string]$FirstArm = 'A',
-    [Parameter(ParameterSetName='Compare')][ValidateSet('Search','Capture','Ingest','IngestFile')][string]$Workload = 'Search',
+    [Parameter(ParameterSetName='Compare')][ValidateSet('Search','Capture','Ingest','IngestFile','Pack')][string]$Workload = 'Search',
     [Parameter(ParameterSetName='Compare')][ValidateRange(1,64)][int]$Pairs = 4
 )
 $ErrorActionPreference = 'Stop'
@@ -33,8 +33,8 @@ $directory = Join-Path $root ('out/comparisons/' + [guid]::NewGuid().ToString('N
 $null = [IO.Directory]::CreateDirectory($cache)
 $null = [IO.Directory]::CreateDirectory($directory)
 $path = Join-Path $directory 'manifest.json'
-$Workload = @{Search='Search'; Capture='Capture'; Ingest='Ingest'; IngestFile='IngestFile'}[$Workload]
-$check = @{Search='Performance'; Capture='FreshPage'; Ingest='Regression'; IngestFile='Regression'}[$Workload]
+$Workload = @{Search='Search'; Capture='Capture'; Ingest='Ingest'; IngestFile='IngestFile'; Pack='Pack'}[$Workload]
+$check = @{Search='Performance'; Capture='FreshPage'; Ingest='Regression'; IngestFile='Regression'; Pack='Regression'}[$Workload]
 $record = [ordered]@{
     format='WinClipboardX.compare.1'; status='running'; workload=$Workload
     scope=(Get-ComparisonScope $Workload)
@@ -55,7 +55,7 @@ function Invoke-ComparisonRun([string]$Arm, [switch]$Warm) {
     $entry = Join-Path $dir 'scripts/run-check.ps1'
     $options = @()
     if ($check -eq 'Regression') {
-        $options = @('-Filter',(Get-IngestFilter $Workload))
+        $options = @('-Filter',(Get-ComparisonFixtureFilter $Workload))
         $binary = 'debug/winclipboardx_tests.exe'
     } else {
         if (!$Warm) { $options = @('-SkipBuild') }

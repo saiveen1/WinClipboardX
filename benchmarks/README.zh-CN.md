@@ -43,6 +43,7 @@ pwsh -NoProfile -File ./scripts/run-check.ps1 Compare -Baseline 54cc5b2 -Candida
 pwsh -NoProfile -File ./scripts/run-check.ps1 Compare -Baseline 54cc5b2 -Candidate 21196ac -Workload Capture -Pairs 4
 pwsh -NoProfile -File ./scripts/run-check.ps1 Compare -Baseline 54cc5b2 -Candidate 21196ac -Workload Ingest -Pairs 4
 pwsh -NoProfile -File ./scripts/run-check.ps1 Compare -Baseline c21ccbb -Candidate HEAD -Workload IngestFile -Pairs 4
+pwsh -NoProfile -File ./scripts/run-check.ps1 Compare -Baseline 60853f8 -Candidate HEAD -Workload Pack -Pairs 4
 ```
 
 新实验可加 `-Method capture.memory-ingest -Experiment P999`，将示例方法和编号改成实际的方法名与未使用的编号。成功后，脱敏样本和校验文件只留在 `out/comparisons/<本次运行>/`。日常提交只带方法记录和关键数字，包括失败或证据不足的情况。无需提交逐轮文件或已放弃的代码。
@@ -56,6 +57,7 @@ pwsh -NoProfile -File ./scripts/run-check.ps1 Compare -Baseline c21ccbb -Candida
 - 两种真实库模式都要求已有活动库，无法安全打开时直接失败。分组计数和汇总长度只能用于判断可比性，无法保证数据库内容完全没有变化。后续重新测量会受机器负载和库内容变化影响。不要为跑分复制活动库。
 - **Ingest** 用隔离测试入口在名称为 debug 的构建目录内实际编译 Release。四组生成文本分别是 64 × 128、8 × 8,192、1 × 262,144 和 1 × 2,097,152 个 UTF-16 单元。每组使用七个独立内存库，每个样本统计整组耗时。不测系统剪贴板或磁盘写入，不能算真实库覆盖。 新运行在第一组最大输入的首次写入和重复刷新完成后、单独验证正文前记录一次进程峰值内存。
 - **IngestFile** 仍用生成文本，每批为 4 × 128 或 2 × 8,192 个码元。每组七轮，每轮在隔离测试目录中新建一个临时 WAL 文件库。计时包括正常事务提交，各进程的 SQLite 同步级别须一致。关闭后以只读方式重开验证，准备、校验和清理都不计时。持久性设置、存储卷速度和后台读写可能主导结果。不会写入活动库或系统剪贴板。 新运行同时报告写入线程的百万 CPU 周期，不能把它换算成用户等待的毫秒数。
+- **Pack** 单独测量 SQLite 的 `wc_pack` 调用。把 8,388,608 个 UTF-16 单元的生成文本转为 UTF-8，每进程测七次，参数绑定后开始计时，语句返回时结束。同时记录线程周期。在首次压缩完成、独立验证帧之前记录一次进程峰值。逐帧比对完整原文。这个结果不含查重、建索引和提交事务的耗时。
 
 ## 查看记录
 

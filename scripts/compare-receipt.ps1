@@ -1,8 +1,9 @@
-function Get-IngestFilter([string]$Workload) {
+function Get-ComparisonFixtureFilter([string]$Workload) {
     switch -CaseSensitive ($Workload) {
         'Ingest' { 'performance replay isolated ingest' }
         'IngestFile' { 'performance replay isolated file ingest' }
-        default { throw 'Expected a generated ingest workload.' }
+        'Pack' { 'performance replay isolated pack' }
+        default { throw 'Expected a generated workload.' }
     }
 }
 
@@ -10,7 +11,7 @@ function Read-ComparisonReceipt {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][string]$Root,
-        [Parameter(Mandatory)][ValidateSet('Search','Capture','Ingest','IngestFile', IgnoreCase=$false)][string]$Workload,
+        [Parameter(Mandatory)][ValidateSet('Search','Capture','Ingest','IngestFile','Pack', IgnoreCase=$false)][string]$Workload,
         [Parameter(Mandatory)][ValidateSet('A','B', IgnoreCase=$false)][string]$Arm,
         [Parameter(Mandatory)][string]$WorkerId,
         [Parameter(Mandatory)][string]$ExpectedSha256
@@ -74,9 +75,9 @@ function Read-ComparisonReceipt {
         if ($worker -eq [guid]::Empty -or $WorkerId -ne $worker.ToString() -or
             $ExpectedSha256 -cnotmatch '\A[0-9A-Fa-f]{64}\z') { throw 'Invalid identity.' }
         $run = "out/checks/$worker"
-        $ingest = $Workload -in 'Ingest','IngestFile'
+        $ingest = $Workload -in 'Ingest','IngestFile','Pack'
         $check = if ($ingest) { 'Regression' } elseif ($Workload -eq 'Search') { 'Performance' } else { 'FreshPage' }
-        $filter = if ($ingest) { Get-IngestFilter $Workload } else { '' }
+        $filter = if ($ingest) { Get-ComparisonFixtureFilter $Workload } else { '' }
         $request = Read-ReceiptJson (Read-ReceiptFile "$run/request.json") @('check','skipBuild','enforceBudgets','filter','sourceFile')
         if ($request.check -isnot [string] -or !$check.Equals($request.check) -or
             $request.filter -isnot [string] -or !$filter.Equals($request.filter) -or
@@ -106,8 +107,8 @@ function Read-ComparisonReceipt {
         if ($ingest) {
             $stage = 'ingest'
             $fileIngest = $Workload -ceq 'IngestFile'
-            $marker = if ($fileIngest) { 'ingest-file-samples' } else { 'ingest-samples' }
-            $samples = @($lines -match '\[ingest(?:-file)?-samples\]')
+            $marker = @{Ingest='ingest-samples';IngestFile='ingest-file-samples';Pack='pack-samples'}[$Workload]
+            $samples = @($lines -match '\[(?:ingest(?:-file)?|pack)-samples\]')
             $profiles = @($lines -match '\[ingest-file-profile\]')
             $cases = @($lines -match '\[doctest\] test cases:')
             $pass = @($lines -match '\[fixtures\] PASS')
@@ -115,13 +116,22 @@ function Read-ComparisonReceipt {
                 $pass.Count -ne 1 -or $pass[0] -cne '[fixtures] PASS; executed=1; passed=1; failed=0' -or
                 $cases.Count -ne 1 -or $cases[0] -cnotmatch '^\[doctest\] test cases:\s*1\s*\|\s*1 passed\s*\|\s*0 failed\s*\|\s*[0-9]+ skipped\s*$' -or
                 $samples.Count -ne 1 -or $samples[0] -cnotmatch ("^\[$marker\] " + '(\{.*\})$')) { throw 'Invalid fixture result.' }
-            $cohort = if ($fileIngest) { 128,8192 } else { 128,8192,262144,2097152 }
-            $keys = foreach ($size in $cohort) {
-                "insert_$($size)_ms"; "repeat_$($size)_ms"
-                if ($fileIngest) { "insert_$($size)_mcycles"; "repeat_$($size)_mcycles" }
+            if ($Workload -ceq 'Pack') {
+                $keys = 'pack_ms','pack_mcycles','peak_working_set_bytes','peak_commit_bytes'
+                $values = Read-ReceiptJson $Matches[1] (@('units','bytes','frame') + $keys)
+                $cohort = $values.units,$values.bytes,$values.frame
+                foreach ($size in $cohort) {
+                    if (!(Test-FreshPageInteger $size) -or !$size) { throw 'Missing packing inputs.' }
+                }
+            } else {
+                $cohort = if ($fileIngest) { 128,8192 } else { 128,8192,262144,2097152 }
+                $keys = foreach ($size in $cohort) {
+                    "insert_$($size)_ms"; "repeat_$($size)_ms"
+                    if ($fileIngest) { "insert_$($size)_mcycles"; "repeat_$($size)_mcycles" }
+                }
+                if (!$fileIngest) { $keys += 'peak_working_set_bytes','peak_commit_bytes' }
+                $values = Read-ReceiptJson $Matches[1] $keys
             }
-            if (!$fileIngest) { $keys += 'peak_working_set_bytes','peak_commit_bytes' }
-            $values = Read-ReceiptJson $Matches[1] $keys
             if ($fileIngest) {
                 if ($profiles.Count -ne 1 -or $profiles[0] -cnotmatch '^\[ingest-file-profile\] wal ([0-3]) 4 2$') {
                     throw 'Missing WAL and synchronization evidence.'
@@ -139,7 +149,7 @@ function Read-ComparisonReceipt {
         } else {
             # Only the generated folder name comes from the log. Reconstruct the complete marker locally.
             $stage = 'report path'
-            if ($lines -match '\[(?:fixtures|doctest|ingest(?:-file)?-samples|ingest-file-profile|test mode)\]' -or $published.Count -ne 1 -or
+            if ($lines -match '\[(?:fixtures|doctest|ingest(?:-file)?-samples|pack-samples|ingest-file-profile|test mode)\]' -or $published.Count -ne 1 -or
                 $published[0] -cnotmatch '[\\/]([0-9]{8}-[0-9]{6}-[0-9a-f]{32})[\\/][^\\/]+$') { throw 'Missing unique report.' }
             $report = $Matches[1]
             $dir = "out/performance/$report"

@@ -12,7 +12,7 @@ function New-Record($Workload, $Cohort, $Metrics, [switch]$Archive) {
         format='WinClipboardX.compare.1'; status='complete'; workload=$Workload; pairs=1
         order='alternating'; scope='active-read-only'; sources=@{}; warmups=@(); runs=@()
     }
-    if ($Workload -eq 'Ingest') { $record.scope = 'isolated-memory' }
+    if ($Workload -in 'Ingest','Pack') { $record.scope = 'isolated-memory' }
     if ($Workload -eq 'IngestFile') { $record.scope = 'isolated-file-wal' }
     if ($Archive) { $record.archive = $true; $record.experiment = 'P9876'; $record.order = 'recorded' }
     foreach ($arm in 'A','B') {
@@ -153,5 +153,11 @@ foreach ($run in $disk.warmups + $disk.runs) {
 }
 $null = Get-ComparisonSummary $disk
 Assert-Rejected $disk 'incomplete cycle counts' { param($r) $r.warmups[1].metrics.Remove('repeat_8192_mcycles') }
+$packed = New-Record Pack @(8388608,9000000,20000) @{
+    pack_ms=@(1..7); pack_mcycles=@(2..8); peak_working_set_bytes=@(8192); peak_commit_bytes=@(16384)
+}
+$null = Get-ComparisonSummary $packed
+Assert-Rejected $packed 'mismatched packed size' { param($r) $r.runs[1].cohort[2] = 12345 }
+Assert-Rejected $packed 'unprofitable frame' { param($r) foreach ($run in $r.runs + $r.warmups) { $run.cohort[2] = 9000000 } }
 
 '[comparison integrity] PASS'
