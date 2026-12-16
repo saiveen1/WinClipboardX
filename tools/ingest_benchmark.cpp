@@ -262,7 +262,8 @@ TEST_CASE("performance replay isolated pack") {
         if (rep == 0) frameBytes = frame.size();
         REQUIRE((!frame.empty() && frame.size() == frameBytes));
         REQUIRE((frameBytes < utf8.size() && frameBytes < original.size() * sizeof(wchar_t)));
-        REQUIRE(BodyFrameEquals(frame, original, {}));
+        // Keep the common fixture buildable before streamed equality was introduced.
+        REQUIRE(bool(DecodeBodyPreview(frame, {}) == original));
         REQUIRE_FALSE(pack.Step());
     }
 

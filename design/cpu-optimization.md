@@ -19,7 +19,7 @@ The [indexer](../src/core/SearchNormalizer.cpp), [fingerprint encoder](../src/co
 
 Share the same C++17 interfaces and output rules across Windows targets. Each native architecture needs its own executable. Keep all x86-specific headers, detection and assembly out of native ARM64 builds.
 
-## Results through P200
+## Performance results and tradeoffs
 
 P159–P200 covered 42 numbered experiments. The work moved from instruction selection to repeated passes over text, database binding and temporary memory as the measurements identified their costs. Four performance commits changed the product.
 
@@ -67,6 +67,45 @@ P220 compared three standard Release builds in all six orders, seven searches pe
 | Last key to long preview | 93.94 / 153.92 | 95.95 / 135.33 | 88.78 / 140.97 |
 
 First-page median improved in five of six comparisons with the original. One process exceeded the 200 ms target with a 229.20 ms first page, including 118.61 ms waiting to enter the repository. Earlier wake-up cannot guarantee that background work has finished. An independent strict run passed all five budgets. Mixed-cadence checks observed about four more process handles while in use and seven extra timer messages in 42 searches. After warm-up the handle count returned to 190 after each group of 24 destroyed test windows, including a separate run with timer creation forced to fail.
+
+### P221–P248 · Capture, compression and search
+
+Use the [method catalog and replay guide](../benchmarks/README.md) to inspect individual decisions. The Git history keeps the key figures and conditions for retrying a method. Routine sample files stay in the local comparison directory. The measurements below cover different operations and baselines. Do not add their savings.
+
+| Experiment | Baseline → candidate | Measured result |
+| --- | --- | --- |
+| P222–P223 · streamed equality | `b344112` → `c21ccbb` | For two long stored texts the exact lookup median fell from 75.97 to 68.12 ms. The new build won 11 of 14 paired comparisons. The stream still reaches EOF and validates the checksum and UTF-16 after a mismatch. |
+| P237–P238 · statements and transaction | `c21ccbb` → `60853f8` | In memory, 64 generated first inserts fell from 39.06 to 13.92 ms and repeats from 8.71 to 3.30 ms. Both won 12 of 12 pairs. One 2,097,152-unit first insert rose from 202.58 to 214.64 ms. |
+| P241–P242 · conversion scratch | `60853f8` → `980350b` | On 8,388,608 generated UTF-16 units, the isolated UTF-8 packing call fell from 64.09 to 51.85 ms. Peak process working set fell from 99.50 to 83.53 MiB and commit from 91.44 to 75.45 MiB. All three improved in 12 of 12 comparisons. |
+| P243–P244 · compression output | `980350b` → `a206bbd` | Writing only the produced bytes reduced peak working set from 83.52 to 74.42 MiB in 12 of 12 isolated comparisons. Peak commit was unchanged and timing improved in only 7 pairs. The full capture tests in P239 and P245–P246 did not reproduce lower process peaks. |
+| P248 · cumulative read-only comparison | `54cc5b2` → `a206bbd` | Fingerprint plus exact lookup fell from 212.46 to 169.28 ms, ordered terms from 219.18 to 140.13 ms and masks from 179.15 to 81.65 ms. All three won four of four pairs on two long stored texts. Peak working set during the first lookup pair fell from 171.49 to 56.29 MiB and peak commit from 158.58 to 42.91 MiB. |
+
+P234 ran out of observation time during file-backed warm-up. P235 and P236 used smaller groups on temporary WAL files with SQLite synchronous level 2 (FULL). In P236, four short inserts and repeats used 29.4% and 20.6% fewer thread cycles. Only two of four insert comparisons had a lower elapsed median. The storage volume and concurrent I/O can dominate latency. Each file was reopened read-only to check the generated contents. No writes were tested on the active store.
+
+P240 recorded a 214.60 ms first search that spent 101.68 ms waiting for the worker. P247 then observed 12 first searches with the original scheduling policy. Eight still had a prime in progress at the first checkpoint after dispatch. CPU accounting could not reliably isolate preemption. Normal worker priority, cancellation and complete validation were retained.
+
+### P249–P255 · Limit the destination without retrying
+
+A smaller initial buffer saved committed memory on ordinary text, but replaying compression after it filled raised the median on 12 MiB of generated high-entropy ASCII from 271.02 to 484.33 ms. The first streaming alternative avoided a second pass but changed one reference frame. Both were discarded.
+
+When the original source is at least 3 MiB smaller than its UTF-16 representation, the retained implementation limits the destination to the original size. If the stream fills the buffer, raw text is already at least as compact. The input stays alive and unchanged throughout compression. P254 and P255 measured 75.42 → 67.48 MiB peak commit in the isolated pack process, improving in all eight pairs. The difficult input took 243.93 → 241.30 ms with five wins. The pinned static zstd 1.5.6 library exposes `ZSTD_c_stableInBuffer` as experimental. Recheck complete compressed bytes, raw fallback and boundary cases before upgrading it.
+
+### P256 · Direct comparison of the combined encoder changes
+
+The clean `Pack` workload compared `60853f8` with all three buffer changes. Each of the six pairs used seven calls per build on the same generated text. Every frame decoded to the complete original. Median / P95 fell from 72.08 / 90.47 to 57.50 / 65.39 ms. Median thread cycles fell from 207.18 to 155.76 million, peak working set from 99.49 to 74.42 MiB and peak commit from 91.44 to 67.47 MiB. All four metrics improved in six of six pairs. These peaks belong to the isolated compression process.
+
+### P258–P259 · Cumulative in-memory writes
+
+Compare the initial 0.5.0 source `54cc5b2` to the final capture and compression code. P257 failed to compile the shared test on the older revision and contributed no samples. The corrected fixture used the same decoder API in both builds. P258 and P259 used identical binaries, reversing the starting arm for 12 pairs in total. Each cell reports the median for a whole batch in ms, pooled over 84 samples per build and group.
+
+| Generated batch, UTF-16 units | First insert, initial → final | Repeat, initial → final | Faster pairs, first / repeat |
+| --- | ---: | ---: | ---: |
+| 64 × 128 | 25.017 → 7.735 | 7.747 → 1.844 | 12 / 12 |
+| 8 × 8,192 | 7.091 → 4.933 | 2.008 → 0.929 | 12 / 12 |
+| 1 × 262,144 | 16.489 → 13.662 | 3.331 → 2.218 | 12 / 12 |
+| 1 × 2,097,152 | 133.363 → 112.084 | 24.542 → 15.827 | 11 / 12 |
+
+For the largest group, first-insert P95 fell from 165.48 to 136.09 ms and repeat P95 from 32.79 to 21.75 ms. Whole-process peaks changed by less than 0.2%. This workload excludes system clipboard events and disk synchronization. Comparing to the initial source answers a different question from P237 and P238, which isolated the statement and transaction changes.
 
 ## Selecting an implementation safely
 

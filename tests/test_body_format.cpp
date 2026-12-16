@@ -49,6 +49,7 @@ std::string checkedFrame(std::wstring_view body) {
     // Encode code units directly so malformed UTF-16 still has a valid frame and checksum.
     std::unique_ptr<ZSTD_CCtx, decltype(&ZSTD_freeCCtx)> ctx(ZSTD_createCCtx(), ZSTD_freeCCtx);
     REQUIRE(ctx != nullptr);
+    REQUIRE_FALSE(ZSTD_isError(ZSTD_CCtx_setParameter(ctx.get(), ZSTD_c_compressionLevel, 3)));
     REQUIRE_FALSE(ZSTD_isError(ZSTD_CCtx_setParameter(ctx.get(), ZSTD_c_checksumFlag, 1)));
     const size_t n = body.size() * sizeof(wchar_t);
     std::string frame(ZSTD_compressBound(n), '\0');
@@ -160,6 +161,62 @@ TEST_CASE("body format: UTF-8 packing requires lossless SQLite projection of non
     checkUtf8Body(head + "\xef\xb7\x90", wide + wchar_t(0xfdd0), true);
     checkUtf8Body(head + "\xef\xbf\xbe", wide + wchar_t(0xfffe), true);
     checkUtf8Body(head + "\xef\xbf\xbf", wide + wchar_t(0xffff), true);
+}
+
+TEST_CASE("body format: UTF-8 packing uses the complete frame and both byte limits on large inputs") {
+    const auto check = [](const std::wstring& body) {
+        std::string bytes(3 * body.size(), '\0');
+        const int n = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, body.data(), static_cast<int>(body.size()),
+                                          bytes.data(), static_cast<int>(bytes.size()), nullptr, nullptr);
+        REQUIRE(n > 0);
+        bytes.resize(n);
+        const auto reference = checkedFrame(body);
+        const auto logicalBytes = body.size() * sizeof(wchar_t);
+        const bool beneficial = reference.size() < bytes.size() && reference.size() < logicalBytes;
+        INFO("source=" << bytes.size() << ", logical=" << logicalBytes << ", frame=" << reference.size());
+
+        auto db = Database::OpenInMemory({DatabaseOpenMode::ReadWriteCreate, false});
+        db->Execute("PRAGMA encoding='UTF-8'; CREATE TABLE bodies(body TEXT, frame BLOB)");
+        REQUIRE(scalar(*db, L"SELECT encoding='UTF-8' FROM pragma_encoding") == 1);
+        auto insert = db->Prepare(L"INSERT INTO bodies(body) VALUES(CAST(? AS TEXT))");
+        insert.BindBlob(1, bytes);
+        insert.Execute();
+        db->Execute("UPDATE bodies SET frame=wc_pack(body)");
+        auto row = db->Prepare(L"SELECT CAST(body AS BLOB), frame IS NULL, frame, "
+                               L"CASE WHEN frame IS NULL THEN body ELSE wc_unpack(frame) END FROM bodies");
+        REQUIRE(row.Step());
+        REQUIRE(bool(row.ColumnBlob(0) == bytes));
+        REQUIRE((row.ColumnInt(1) == 0) == beneficial);
+        if (beneficial) CHECK(bool(row.ColumnBlob(2) == reference));
+        CHECK(bool(row.ColumnText(3) == body));
+    };
+
+    // Include a low-compressibility payload. The exact ratio depends on zstd.
+    unsigned state = 123;
+    const auto next = [&] {
+        state = state * 1664525u + 1013904223u;
+        return state >> 16;
+    };
+    std::wstring mixed(4 * 1024 * 1024, L'x');
+    for (auto& c : mixed) c = static_cast<wchar_t>(next() >> 9);
+    for (size_t i = 0; i < mixed.size(); i += 4096)
+        mixed.replace(i, 5, L"\0\u00e9\u6f22\U00010400", 5);
+    check(mixed);
+    constexpr size_t threshold = 3 * 1024 * 1024;
+    for (size_t units : {threshold - 1, threshold, threshold + 1}) check(std::wstring(units, L'x'));
+    std::wstring varied(5 * 1024 * 1024, L' ');
+    for (size_t i = 0; i + 4 < varied.size(); i += 43) {
+        varied[i] = static_cast<wchar_t>(L'a' + next() % 26);
+        varied[i + 1] = static_cast<wchar_t>(L'0' + next() % 10);
+        varied[i + 2] = L'\0';
+        varied[i + 3] = L'\u6587';
+    }
+    check(varied);
+
+    // Three UTF-8 bytes per BMP scalar make the logical UTF-16 size the tighter limit.
+    std::wstring wide(256 * 1024, L'x');
+    for (auto& c : wide) c = static_cast<wchar_t>(0x800 + next() % 0xd000);
+    check(wide);
 }
 
 TEST_CASE("body format: packing only returns complete beneficial frames") {

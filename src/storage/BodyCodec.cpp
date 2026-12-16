@@ -17,6 +17,8 @@
 #if defined(__SSE2__) || defined(_M_X64)
 #include <emmintrin.h>
 #endif
+// Stable input is exposed by the pinned static zstd headers.
+#define ZSTD_STATIC_LINKING_ONLY
 #include <zstd.h>
 
 namespace winclipboardx {
@@ -126,9 +128,27 @@ PackedFrame Pack(std::wstring_view text, size_t sourceBytes) {
     Checked(Z(CCtx_setParameter)(ctx.get(), kLevel, 3));
     Checked(Z(CCtx_setParameter)(ctx.get(), kSize, 1));
     Checked(Z(CCtx_setParameter)(ctx.get(), kChecksum, 1));
-    const auto capacity = Checked(Z(compressBound)(bytes));
+    // Stream only when limiting the destination saves at least 3 MiB.
+    const bool bounded = bytes >= sourceBytes + 3u * 1024 * 1024;
+    const size_t capacity = bounded ? sourceBytes : Checked(Z(compressBound)(bytes));
     // Leave the buffer uninitialized. Only the prefix written by zstd goes to SQLite.
     std::unique_ptr<unsigned char[]> frame(new unsigned char[capacity]);
+    if (bounded) {
+        // Keep the input alive and unchanged across calls. Buffering copied
+        // chunks instead can change the encoded bytes at window boundaries.
+        Checked(Z(CCtx_setParameter)(ctx.get(), ZSTD_c_stableInBuffer, 1));
+        InputBuffer src{text.data(), bytes, 0};
+        OutputBuffer dst{frame.get(), capacity, 0};
+        for (;;) {
+            const auto before = src.pos + dst.pos;
+            const auto more = Checked(Z(compressStream2)(ctx.get(), &dst, &src, ZSTD_e_end));
+            if (dst.pos == capacity) return {}; // Keep raw TEXT without recompressing.
+            if (!more) break;
+            Require(src.pos + dst.pos > before, "Stalled body frame encoder");
+        }
+        Require(src.pos == bytes && dst.pos, "Incomplete body frame");
+        return {std::move(frame), dst.pos};
+    }
     const auto used = Checked(Z(compress2)(ctx.get(), frame.get(), capacity, text.data(), bytes));
     if (used >= std::min(bytes, sourceBytes)) return {};
     return {std::move(frame), used};
