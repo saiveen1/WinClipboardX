@@ -53,6 +53,7 @@ public:
     void SetVisible(bool visible);
     void MarkDirty();
     void EnsureFresh();
+    bool CanResumeHistory(int selection) const noexcept;
     bool IsRestoringHistorySelection() const noexcept;
     std::optional<int> TakeRestoredHistoryIndex();
 

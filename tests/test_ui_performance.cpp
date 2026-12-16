@@ -310,6 +310,142 @@ TEST_CASE("native UI windows release owned handles and preserve borrowed platfor
     ::DestroyWindow(borrowed);
 }
 
+TEST_CASE("history popup reopen reuses settled rows and repairs stale list state") {
+    struct ReopenLoader : PagedLoader {
+        using PagedLoader::PagedLoader;
+        mutable int firstPageReads = 0;
+        HistoryPageResult LoadHistoryPage(const ClipboardPageRequest& request) const override {
+            auto page = PagedLoader::LoadHistoryPage(request);
+            if (request.offset == 0) {
+                // Same IDs and lengths on reload, different glyph widths and ellipsis positions.
+                const auto glyph = ++firstPageReads == 1 ? L'W' : L'i';
+                for (auto& item : page.items) item.textContent.append(240, glyph);
+            }
+            return page;
+        }
+    };
+    auto calls = std::make_shared<std::atomic<int>>(0);
+    ReopenLoader actions(calls);
+    MainWindowContentModel model(actions, ClipboardPageRequest{0, 50});
+    int updates = 0;
+    MainWindowPlatformHooks hooks;
+    hooks.applyVisibilityRequest = [](const MainWindowVisibilityRequest&) { return true; };
+    hooks.getForegroundWindow = []() -> HWND { return nullptr; };
+    PreviewWindowPlatformHooks previewHooks;
+    previewHooks.applyVisibilityRequest = [](const PreviewWindowVisibilityRequest&) { return true; };
+    PreviewWindow preview({}, previewHooks);
+    MainWindow window({}, hooks);
+    window.SetAutoHideOnFocusLoss(false);
+    REQUIRE(preview.Create(::GetModuleHandleW(nullptr)));
+    REQUIRE(window.Create(::GetModuleHandleW(nullptr)));
+    const auto list = ::FindWindowExW(window.Handle(), nullptr, WC_LISTVIEWW, nullptr);
+    REQUIRE(list != nullptr);
+    REQUIRE(::SetWindowSubclass(list, CountNativeListUpdates, 77, reinterpret_cast<DWORD_PTR>(&updates)));
+    model.EnableAsync([calls] { return std::make_unique<ReopenLoader>(calls); }, [] {});
+    model.SetVisible(false);
+    window.AttachContentModel(&model);
+    window.AttachPreviewWindow(&preview);
+    MemorySurface surface;
+    const auto show = [&] {
+        REQUIRE(window.RouteCommand(MainWindowCommand::ToggleVisibility));
+        const auto deadline = ::GetTickCount64() + 3000;
+        do {
+            while (model.IsLoading() && ::GetTickCount64() < deadline) {
+                model.DrainAsyncResults();
+                if (model.IsLoading()) ::Sleep(1);
+            }
+            surface.Print(list); // A paint can request pages missing from the viewport.
+        } while (model.IsLoading() && ::GetTickCount64() < deadline);
+        REQUIRE_FALSE(model.IsLoading());
+        REQUIRE(bool(model.Search() == window.State().Search()));
+        REQUIRE(model.LastError().empty());
+        REQUIRE(window.State().IsVisible());
+        REQUIRE(preview.IsVisible());
+        REQUIRE_FALSE(::IsWindowVisible(window.Handle()));
+        REQUIRE_FALSE(::IsWindowVisible(preview.Handle()));
+        REQUIRE(model.IsHistoryItemResident(0, 1));
+        REQUIRE(ListView_GetItemCount(list) == 500);
+    };
+    int selection = 0;
+    bool stable = false;
+    SUBCASE("settled search with the third result selected") {
+        window.SetSearch(L"synthetic");
+        selection = 2;
+        stable = true;
+    }
+    show();
+    if (selection) {
+        window.SetSelectedIndex(selection);
+        surface.Print(list);
+    }
+    SUBCASE("settled first row keeps its pixels and restores the preview") { stable = true; }
+    SUBCASE("a different visible selection survives reopening") {
+        selection = 2;
+        stable = true;
+        window.SetSelectedIndex(selection);
+        surface.Print(list);
+    }
+    SUBCASE("a wheel scroll left the selected row offscreen") {
+        REQUIRE(ListView_EnsureVisible(list, 35, FALSE));
+        REQUIRE(ListView_GetTopIndex(list) > 0);
+    }
+    SUBCASE("the native column width changed") { REQUIRE(ListView_SetColumnWidth(list, 0, 100)); }
+    SUBCASE("the native list lost its focused item") {
+        ListView_SetItemState(list, 0, 0, LVIS_FOCUSED);
+        REQUIRE(ListView_GetNextItem(list, -1, LVNI_FOCUSED) == -1);
+    }
+    REQUIRE(::GetPixel(surface.dc, 25, 25) != RGB(255, 0, 255));
+    const auto before = surface.Pixels();
+    const int loads = calls->load(), shows = preview.PlatformState().showRequestCount;
+    REQUIRE(window.RouteCommand(MainWindowCommand::ToggleVisibility));
+    REQUIRE_FALSE(window.State().IsVisible());
+    REQUIRE_FALSE(preview.IsVisible());
+    bool reload = false;
+    SUBCASE("hidden refresh replaces the same IDs") {
+        model.MarkDirty();
+        model.MarkDirty();
+        reload = true;
+    }
+    SUBCASE("the first page was trimmed without notification") {
+        model.PrimeVisibleRange(250, 257);
+        REQUIRE_FALSE(model.IsHistoryItemResident(0, 1));
+        reload = true;
+    }
+    CHECK(calls->load() == loads);
+    window.SetAutoFocusSearch(true);
+    updates = 0;
+    show();
+    CHECK(window.State().FocusTarget() == PopupFocusTarget::Search);
+    CHECK(window.State().SelectedIndex() == selection);
+    CHECK(ListView_GetSelectedCount(list) == 1);
+    CHECK(ListView_GetNextItem(list, -1, LVNI_SELECTED) == selection);
+    CHECK(ListView_GetNextItem(list, -1, LVNI_FOCUSED) == selection);
+    CHECK(ListView_GetTopIndex(list) == 0);
+    RECT row{}, client{};
+    REQUIRE(ListView_GetItemRect(list, 0, &row, LVIR_BOUNDS));
+    REQUIRE(::GetClientRect(list, &client));
+    CHECK((row.top >= 0 && row.top <= 4 && row.bottom <= client.bottom));
+    CHECK(ListView_GetColumnWidth(list, 0) == client.right - 8);
+    CHECK((::GetWindowLongPtrW(list, GWL_STYLE) & WS_HSCROLL) == 0);
+    const auto expected = L"Synthetic row " + std::to_wstring(selection) + std::wstring(240, reload ? L'i' : L'W');
+    CHECK(bool(preview.Content().Body() == expected));
+    const auto edit = ::FindWindowExW(preview.Handle(), nullptr, L"EDIT", nullptr);
+    wchar_t text[512]{};
+    REQUIRE(edit != nullptr);
+    REQUIRE(::GetWindowTextW(edit, text, 512) > 0);
+    CHECK(bool(expected == text));
+    CHECK(preview.PlatformState().showRequestCount > shows);
+    CHECK((updates == 0) == stable);
+    if (reload) CHECK(calls->load() > loads);
+    else CHECK(calls->load() == loads);
+    const bool samePixels = surface.Pixels() == before;
+    CHECK(samePixels == !reload);
+    model.StopAsync();
+    ::RemoveWindowSubclass(list, CountNativeListUpdates, 77);
+    window.AttachPreviewWindow(nullptr);
+    window.AttachContentModel(nullptr);
+}
+
 TEST_CASE("async history prefetch repaints only when the extra page affects the native viewport") {
     enum class Scenario { Below, Visible, ChangedCount, Error } scenario = Scenario::Below;
     SUBCASE("extra page below the client area") {}

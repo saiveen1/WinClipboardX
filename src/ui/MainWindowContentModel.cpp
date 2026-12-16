@@ -171,6 +171,19 @@ void MainWindowContentModel::SetVisible(const bool visible) {
     }
     visible_ = visible;
 }
+
+// SetVisible(true) and EnsureFresh must leave the existing rows intact.
+// Check residency without requesting a page while the popup is hidden.
+bool MainWindowContentModel::CanResumeHistory(const int selection) const noexcept {
+    return async_ && !visible_ && !dirty_ && !replaceCachesOnResult_ &&
+        activeTab_ == PopupTab::History && request_.historySortMode == HistorySortMode::ListOrder &&
+        !InHistoryContext() && !restoreHistoryId_ && !restoredHistoryIndex_ && !failedRestoreHistoryId_ &&
+        pendingPages_.empty() && failedPages_.empty() && lastError_.empty() &&
+        historyCache_.countKnown && selection >= 0 && selection < historyCache_.totalCount &&
+        historyCache_.ItemAt(0, 0) &&
+        historyCache_.ItemAt(PageIndexForRow(selection), selection - PageOffsetForRow(selection));
+}
+
 bool MainWindowContentModel::IsRestoringHistorySelection() const noexcept { return restoreHistoryId_.has_value(); }
 std::optional<int> MainWindowContentModel::TakeRestoredHistoryIndex() {
     return std::exchange(restoredHistoryIndex_, std::nullopt);

@@ -735,6 +735,14 @@ void HideListHeaderWindow(const HWND listControl) {
 
 enum class TopAlignment { RepairClipping, ForceTop, AfterSelection };
 
+bool FirstRowFitsAtOrigin(HWND list, const SCROLLINFO& scroll, RECT& client) {
+    RECT bounds{};
+    return scroll.nPos == scroll.nMin && ListView_GetItemRect(list, 0, &bounds, LVIR_BOUNDS) &&
+        ::GetClientRect(list, &client) && bounds.top >= 0 && bounds.top <= 4 &&
+        bounds.bottom > bounds.top && bounds.bottom <= client.bottom &&
+        !(::GetWindowLongPtrW(list, GWL_STYLE) & WS_HSCROLL);
+}
+
 bool NormalizeListTopOffset(const HWND listControl, TopAlignment alignment = TopAlignment::RepairClipping) {
     if (listControl == nullptr || ::IsWindow(listControl) == FALSE || ListView_GetItemCount(listControl) <= 0) {
         return false;
@@ -750,14 +758,11 @@ bool NormalizeListTopOffset(const HWND listControl, TopAlignment alignment = Top
     }
 
     const bool forceTopCommand = alignment != TopAlignment::RepairClipping;
-    if (alignment == TopAlignment::AfterSelection && topIndex == 0 && hasScrollInfo &&
-        scrollInfo.nPos == scrollInfo.nMin) {
+    if (alignment == TopAlignment::AfterSelection && topIndex == 0 && hasScrollInfo) {
         // EnsureVisible may already have restored the exact origin. A top index
         // of zero alone does not rule out a clipped row after a layout change.
-        RECT bounds{}, client{};
-        if (ListView_GetItemRect(listControl, 0, &bounds, LVIR_BOUNDS) && ::GetClientRect(listControl, &client) &&
-            bounds.top >= 0 && bounds.top <= 4 && bounds.bottom > bounds.top && bounds.bottom <= client.bottom &&
-            !(::GetWindowLongPtrW(listControl, GWL_STYLE) & WS_HSCROLL)) return false;
+        RECT client{};
+        if (FirstRowFitsAtOrigin(listControl, scrollInfo, client)) return false;
     }
     if (forceTopCommand) {
         ::SendMessageW(listControl, WM_VSCROLL, SB_TOP, 0);
@@ -1683,15 +1688,48 @@ bool MainWindow::RouteCharacterInput(const wchar_t character) {
     return true;
 }
 
+bool MainWindow::CanResumeHistoryList() const {
+    const auto selection = state_.SelectedIndex();
+    if (state_.IsVisible() || !platformState_.hideRequestCount || pendingSearch_ || state_.ActiveTab() != PopupTab::History ||
+        !contentModel_ || state_.Search() != contentModel_->Search() || !contentModel_->CanResumeHistory(selection) ||
+        platformHooks_.syncListContent || listView_.RowCount() != contentModel_->RowCount() ||
+        listView_.SelectedIndex() != selection || !listView_.Rows().empty() || !::IsWindow(listControl_))
+        return false;
+
+    // A wheel scroll can leave the selection outside the visible rows. Let
+    // the normal update repair the layout if the list is no longer at the top.
+    constexpr auto required = WS_VISIBLE | LVS_REPORT | LVS_OWNERDATA | LVS_SINGLESEL;
+    constexpr auto selected = LVIS_SELECTED | LVIS_FOCUSED;
+    if ((::GetWindowLongPtrW(listControl_, GWL_STYLE) & (required | LVS_TYPEMASK)) != required ||
+        ListView_GetItemCount(listControl_) != listView_.RowCount() ||
+        ListView_GetItemState(listControl_, selection, selected) != selected || ListView_GetTopIndex(listControl_) != 0)
+        return false;
+    SCROLLINFO scroll{sizeof(scroll), SIF_POS | SIF_RANGE};
+    RECT client{}, bounds{};
+    if (!::GetScrollInfo(listControl_, SB_VERT, &scroll) || !FirstRowFitsAtOrigin(listControl_, scroll, client) ||
+        client.right <= 8 || ListView_GetColumnWidth(listControl_, 0) != client.right - 8) return false;
+    return !selection || (ListView_GetItemRect(listControl_, selection, &bounds, LVIR_BOUNDS) &&
+        bounds.top >= 0 && bounds.bottom > bounds.top && bounds.bottom <= client.bottom);
+}
+
 void MainWindow::ShowPopup() {
+    const bool resume = CanResumeHistoryList();
     if (contentModel_) contentModel_->SetVisible(true);
     if (!state_.IsVisible()) {
         state_.ToggleVisible();
     }
     state_.SetFocusTarget(autoFocusSearch_ ? PopupFocusTarget::Search : PopupFocusTarget::List);
 
-    RefreshContentModel();
-    SyncSelectionFromState();
+    if (resume) {
+        // Keep existing row layouts. Repaint normally so hover, images and the
+        // current selection are drawn again, even on a different monitor.
+        PruneResolvedHistoryRows();
+        ::RedrawWindow(listControl_, nullptr, nullptr, RDW_INVALIDATE | RDW_NOERASE);
+        SyncPreviewWindow();
+    } else {
+        RefreshContentModel();
+        SyncSelectionFromState();
+    }
     EmitShowRequest();
 }
 
@@ -2903,8 +2941,8 @@ void MainWindow::ClearResolvedRowCache() const {
 }
 
 void MainWindow::PruneResolvedHistoryRows(int firstChanged, int lastChanged) const {
-    // A single added page leaves the other resident rows and their title layouts
-    // intact. Drop replacements even when their IDs match, and purge evicted pages.
+    // With no replacement range, keep only matching resident rows. A new page
+    // invalidates its entire range even when identical IDs are reused.
     const auto stale = [&](int index) {
         const auto row = resolvedRowCache_.find(index);
         if (row == resolvedRowCache_.end()) return true;
