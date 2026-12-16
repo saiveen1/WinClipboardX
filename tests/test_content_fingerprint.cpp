@@ -4,6 +4,7 @@
 
 #include <set>
 #include <string>
+#include <string_view>
 #include <vector>
 
 using winclipboardx::ContentFingerprint;
@@ -79,11 +80,12 @@ TEST_CASE("streamed fingerprints match across UTF8 chunk and surrogate boundarie
     }
 }
 
+static void CheckFingerprintBytes(std::wstring_view text, std::string_view bytes) {
+    const auto digest = ContentFingerprint::Sha256(bytes);
+    CHECK(ContentFingerprint::ForText(text) == L"text:sha256:" + std::wstring(digest.begin(), digest.end()));
+}
+
 TEST_CASE("streamed fingerprints keep every ASCII lane and mixed block boundary exact") {
-    const auto verify = [](const std::wstring& text, const std::string& bytes) {
-        const auto digest = ContentFingerprint::Sha256(bytes);
-        CHECK(ContentFingerprint::ForText(text) == L"text:sha256:" + std::wstring(digest.begin(), digest.end()));
-    };
     std::wstring ascii;
     std::string bytes;
     for (size_t i = 0; i < 3 * 4096 + 7; ++i) {
@@ -92,7 +94,7 @@ TEST_CASE("streamed fingerprints keep every ASCII lane and mixed block boundary 
     }
     for (size_t n : {4095u, 4096u, 4097u, 8192u, 8193u, 12295u}) {
         CAPTURE(n);
-        verify(ascii.substr(0, n), bytes.substr(0, n));
+        CheckFingerprintBytes(ascii.substr(0, n), bytes.substr(0, n));
     }
     // Include both valid and unpaired surrogates. The latter keep their WTF-8 encoding.
     std::wstring mixed = L"\U0001f600\u0080\u07ff\u0800\uffff";
@@ -106,8 +108,59 @@ TEST_CASE("streamed fingerprints keep every ASCII lane and mixed block boundary 
             CAPTURE(block);
             CAPTURE(lane);
             const auto at = block + lane;
-            verify(ascii.substr(0, at) + mixed + ascii.substr(at),
-                   bytes.substr(0, at) + encoded + bytes.substr(at));
+            CheckFingerprintBytes(ascii.substr(0, at) + mixed + ascii.substr(at),
+                                  bytes.substr(0, at) + encoded + bytes.substr(at));
         }
     }
+}
+
+TEST_CASE("streamed fingerprints resume ASCII runs after isolated Unicode and lone surrogates") {
+    const struct {
+        std::wstring units;
+        const char* bytes;
+    } interruptions[] = {
+        {L"\U0001f600", "\xf0\x9f\x98\x80"},
+        {L"\u0080", "\xc2\x80"},
+        {L"\u4e2d", "\xe4\xb8\xad"},
+        {std::wstring(1, 0xd800), "\xed\xa0\x80"},
+        {std::wstring(1, 0xdc00), "\xed\xb0\x80"},
+        {L"\U0010ffff", "\xf4\x8f\xbf\xbf"},
+    };
+    for (size_t lane = 0; lane < 16; ++lane) {
+        CAPTURE(lane);
+        std::wstring text(lane, L'a');
+        std::string bytes(lane, 'a');
+        for (size_t repeat = 0; repeat < 32; ++repeat) {
+            for (const auto& item : interruptions) {
+                text += item.units;
+                bytes += item.bytes;
+                // Three full groups and a partial one, with embedded NULs.
+                for (size_t j = 0; j < 48 + lane; ++j) {
+                    const auto c = (j * 13 + repeat) % 128;
+                    text.push_back(static_cast<wchar_t>(c));
+                    bytes.push_back(static_cast<char>(c));
+                }
+            }
+        }
+        CheckFingerprintBytes(text, bytes);
+    }
+
+    // Leave the retry loop at each possible scalar flush position. Exercise
+    // failed and successful retries immediately before a dense CJK suffix.
+    for (size_t offset : {4092u, 4093u, 4094u, 4095u, 4096u}) {
+        for (size_t gap : {0u, 15u, 16u, 17u}) {
+            CAPTURE(offset);
+            CAPTURE(gap);
+            auto text = L"\u4e2d" + std::wstring(offset - 3, L'b') + L"\U0001f600" + std::wstring(gap, L'c');
+            auto bytes = "\xe4\xb8\xad" + std::string(offset - 3, 'b') + "\xf0\x9f\x98\x80" + std::string(gap, 'c');
+            text.append(4096, L'\u7cd6');
+            for (size_t j = 0; j < 4096; ++j) bytes += "\xe7\xb3\x96";
+            CheckFingerprintBytes(text, bytes);
+        }
+    }
+
+    // The low surrogate is in the backing string, outside the hashed view.
+    const auto backing = L"\u0080" + std::wstring(4094, L'a') + L"\U0001f600";
+    CheckFingerprintBytes(std::wstring_view(backing).substr(0, 4096),
+                          "\xc2\x80" + std::string(4094, 'a') + "\xed\xa0\xbd");
 }

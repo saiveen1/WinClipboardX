@@ -64,7 +64,19 @@ private:
     BCRYPT_HASH_HANDLE hash_{};
 };
 
-void AppendUtf8(BYTE*& out, const std::uint32_t codepoint) {
+constexpr size_t kMaxUtf8Bytes = 4;
+
+inline void AppendUtf8(BYTE*& out, std::wstring_view text, size_t& i) {
+    auto codepoint = static_cast<std::uint32_t>(text[i++]);
+    if constexpr (sizeof(wchar_t) == 2) {
+        if (codepoint >= 0xd800 && codepoint <= 0xdbff && i < text.size()) {
+            const auto low = static_cast<std::uint32_t>(text[i]);
+            if (low >= 0xdc00 && low <= 0xdfff) {
+                codepoint = 0x10000 + ((codepoint - 0xd800) << 10) + low - 0xdc00;
+                ++i;
+            }
+        }
+    }
     if (codepoint <= 0x7f) {
         *out++ = static_cast<std::uint8_t>(codepoint);
     } else if (codepoint <= 0x7ff) {
@@ -85,19 +97,20 @@ void AppendUtf8(BYTE*& out, const std::uint32_t codepoint) {
 }
 
 #if defined(__SSE2__) || defined(_M_X64)
-// Only fully ASCII lanes have identical UTF-8 bytes. Leave the entire
-// first mixed group for the scalar encoder, including any surrogate pair.
-size_t PackAsciiPrefix(const wchar_t* input, std::array<BYTE, 4096>& buffer) {
-    for (size_t i = 0; i < buffer.size(); i += 16) {
+constexpr size_t kAsciiGroup = sizeof(__m128i); // One output byte per ASCII unit.
+
+size_t PackAsciiPrefix(const wchar_t* input, BYTE* out, size_t available) {
+    size_t i = 0;
+    for (; i + kAsciiGroup <= available; i += kAsciiGroup) {
         __m128i lo, hi;
         std::memcpy(&lo, input + i, sizeof(lo));
-        std::memcpy(&hi, input + i + 8, sizeof(hi));
+        std::memcpy(&hi, input + i + kAsciiGroup / 2, sizeof(hi));
         const auto highBits = _mm_srli_epi16(_mm_or_si128(lo, hi), 7);
         if (_mm_movemask_epi8(_mm_cmpeq_epi16(highBits, _mm_setzero_si128())) != 0xffff) return i;
         const auto ascii = _mm_packus_epi16(lo, hi);
-        std::memcpy(buffer.data() + i, &ascii, sizeof(ascii));
+        std::memcpy(out + i, &ascii, sizeof(ascii));
     }
-    return buffer.size();
+    return i;
 }
 #endif
 
@@ -106,30 +119,33 @@ size_t PackAsciiPrefix(const wchar_t* input, std::array<BYTE, 4096>& buffer) {
 std::wstring ContentFingerprint::ForText(const std::wstring_view text) {
     Sha256State state;
     std::array<BYTE, 4096> buffer;
+    const auto* const lastStart = buffer.data() + buffer.size() - kMaxUtf8Bytes;
     size_t i = 0;
     while (i < text.size()) {
         auto* out = buffer.data();
 #if defined(__SSE2__) || defined(_M_X64)
         if (sizeof(wchar_t) == 2 && text.size() - i >= buffer.size()) {
-            const auto used = PackAsciiPrefix(text.data() + i, buffer);
-            out += used;
-            i += used;
+            auto packed = PackAsciiPrefix(text.data() + i, out, buffer.size());
+            // Retry only after packing a complete group. Dense and alternating
+            // input fall straight through to the original scalar loop.
+            while (packed) {
+                out += packed;
+                i += packed;
+                // Leave room for the mixed group, a four-byte scalar and a retry.
+                if (out > lastStart - 2 * kAsciiGroup) break;
+
+                // The failed group guarantees a non-ASCII unit within it.
+                // Consume its whole code point even if the pair spans groups.
+                while (text[i] < 0x80u) *out++ = static_cast<BYTE>(text[i++]);
+                AppendUtf8(out, text, i);
+
+                // Keep the scalar flush boundary. Every encoded span uses
+                // at least as many bytes as it consumes UTF-16 units.
+                packed = PackAsciiPrefix(text.data() + i, out, lastStart + 1 - out);
+            }
         }
 #endif
-        // Keep four bytes available for the next complete code point.
-        while (i < text.size() && out <= buffer.data() + buffer.size() - 4) {
-            auto codepoint = static_cast<std::uint32_t>(text[i++]);
-            if constexpr (sizeof(wchar_t) == 2) {
-                if (codepoint >= 0xd800 && codepoint <= 0xdbff && i < text.size()) {
-                    const auto low = static_cast<std::uint32_t>(text[i]);
-                    if (low >= 0xdc00 && low <= 0xdfff) {
-                        codepoint = 0x10000 + ((codepoint - 0xd800) << 10) + low - 0xdc00;
-                        ++i;
-                    }
-                }
-            }
-            AppendUtf8(out, codepoint);
-        }
+        while (i < text.size() && out <= lastStart) AppendUtf8(out, text, i);
         state.Add(buffer.data(), out - buffer.data());
     }
     return state.Finish<wchar_t>(L"text:sha256:");
