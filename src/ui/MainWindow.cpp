@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <exception>
 #include <memory>
+#include <new>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -52,6 +53,11 @@ constexpr UINT kDispatchSearchMessage = WM_APP + 38;
 constexpr UINT kSearchBurstWindowMillis = 120;
 constexpr UINT kMinSearchDelayMillis = 50;
 constexpr size_t kDisplayTextLimit = 512;
+ULONGLONG SearchTimerMillis() {
+    using namespace std::chrono;
+    return static_cast<ULONGLONG>(duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
+}
+
 const wchar_t* DataBusyText() { return UiText(L"Clipboard data is busy. Please try again.", L"剪贴板数据正在处理中，请稍后重试。"); }
 const wchar_t* HistoryLoadErrorText() { return UiText(L"Loading failed. F5 or reopen to retry.", L"加载失败，按 F5 或重新打开后重试。"); }
 constexpr UINT kFavoriteGroupMenuAllId = 4100;
@@ -1359,10 +1365,63 @@ bool MainWindow::ListPaintBuffer::Ensure(const int width, const int height) {
     return true;
 }
 
+// WM_TIMER can arrive a full tick late. Wake the UI close to the deadline
+// without changing the system clock resolution. The ordinary window timer
+// remains armed if this optional wake is unavailable or the post fails.
+struct MainWindow::SearchWake {
+    explicit SearchWake(HWND window) {
+        // Older systems reject CREATE_WAITABLE_TIMER_HIGH_RESOLUTION.
+        constexpr DWORD highResolution = 0x00000002;
+        timer = ::CreateWaitableTimerExW(nullptr, nullptr, highResolution, TIMER_MODIFY_STATE | SYNCHRONIZE);
+        if (timer) wait = ::CreateThreadpoolWait(&Ready, window, nullptr);
+    }
+
+    SearchWake(const SearchWake&) = delete;
+    SearchWake& operator=(const SearchWake&) = delete;
+    ~SearchWake() {
+        Cancel();
+        if (wait) {
+            ::WaitForThreadpoolWaitCallbacks(wait, TRUE);
+            ::CloseThreadpoolWait(wait);
+        }
+        if (timer) ::CloseHandle(timer);
+    }
+
+    void Arm(UINT delayMillis) const {
+        if (!wait) return;
+        LARGE_INTEGER due{};
+        due.QuadPart = -10000LL * delayMillis;
+        if (::SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE))
+            ::SetThreadpoolWait(wait, timer, nullptr);
+    }
+
+    void Cancel() const {
+        if (!wait) return;
+        ::SetThreadpoolWait(wait, nullptr, nullptr);
+        ::CancelWaitableTimer(timer);
+    }
+
+private:
+    // Never touch MainWindow from a pool thread. The existing UI-side elapsed
+    // check also rejects an old wake that races a new edit or cancellation.
+    static void CALLBACK Ready(PTP_CALLBACK_INSTANCE, void* target, PTP_WAIT, TP_WAIT_RESULT result) {
+        if (result == WAIT_OBJECT_0)
+            ::PostMessageW(static_cast<HWND>(target), WM_TIMER, kSearchDebounceTimer, 0);
+    }
+    HANDLE timer{};
+    PTP_WAIT wait{};
+};
+
+void MainWindow::CancelSearchTimer() {
+    if (searchWake_) searchWake_->Cancel();
+    if (hwnd_) ::KillTimer(hwnd_, kSearchDebounceTimer);
+}
+
 MainWindow::MainWindow(MainWindowCallbacks callbacks, MainWindowPlatformHooks platformHooks)
     : callbacks_(std::move(callbacks)), platformHooks_(std::move(platformHooks)) {}
 
 MainWindow::~MainWindow() {
+    searchWake_.reset();
     AsyncImageCache::Shared().Cancel(imageClientId_);
     contentModel_ = nullptr;
     previewWindow_ = nullptr;
@@ -1371,7 +1430,7 @@ MainWindow::~MainWindow() {
         ::RemoveWindowSubclass(listControl_, ListControlSubclassProc, 2);
     }
     if (hwnd_ != nullptr && ::IsWindow(hwnd_)) {
-        ::KillTimer(hwnd_, kSearchDebounceTimer);
+        CancelSearchTimer();
         if (ownsWindow_) ::DestroyWindow(hwnd_);
         else ::RemoveWindowSubclass(hwnd_, MainWindowSubclassProc, 1);
     }
@@ -1665,7 +1724,7 @@ void MainWindow::HidePopup() {
     if (pendingSearch_) {
         state_.SetSearch(std::move(*pendingSearch_));
         pendingSearch_.reset();
-        if (hwnd_ != nullptr) ::KillTimer(hwnd_, kSearchDebounceTimer);
+        CancelSearchTimer();
     }
     state_.Hide();
     if (contentModel_) contentModel_->SetVisible(false);
@@ -1724,14 +1783,14 @@ void MainWindow::ScheduleSearch(std::wstring text) {
     if (text == state_.Search()) {
         if (pendingSearch_) {
             pendingSearch_.reset();
-            if (hwnd_) ::KillTimer(hwnd_, kSearchDebounceTimer);
+            CancelSearchTimer();
             SyncPreviewWindow();
         }
         return;
     }
     if (!hwnd_ || !::IsWindow(hwnd_)) { SetSearch(std::move(text), false); return; }
     if (pendingSearch_ == text) return;
-    const auto tick = platformHooks_.searchTickMillis();
+    const auto tick = platformHooks_.searchTickMillis ? platformHooks_.searchTickMillis() : ::GetTickCount64();
     if (pendingSearch_ && !searchDelayMillis_ && pendingSearch_->size() > 2 &&
         text.size() > pendingSearch_->size() && text.compare(0, pendingSearch_->size(), *pendingSearch_) == 0) {
         // The posted wake reads pendingSearch_ when delivered; don't turn a queued suffix into a timer.
@@ -1757,22 +1816,36 @@ void MainWindow::ScheduleSearch(std::wstring text) {
     }
     pendingSearch_ = std::move(text);
     if (!searchDelayMillis_) {
-        ::KillTimer(hwnd_, kSearchDebounceTimer);
+        CancelSearchTimer();
         if (::PostMessageW(hwnd_, kDispatchSearchMessage, 0, 0)) {
             if (platformHooks_.onSearchScheduled) platformHooks_.onSearchScheduled(*pendingSearch_, 0);
             return;
         }
         searchDelayMillis_ = kMinSearchDelayMillis;
     }
+    // Preserve native inter-key timing. Both timer sources check the same
+    // precise start time so a queued wake cannot publish an earlier edit.
+    searchTimerStart_ = platformHooks_.searchTickMillis ? tick : SearchTimerMillis();
     if (platformHooks_.onSearchScheduled) platformHooks_.onSearchScheduled(*pendingSearch_, searchDelayMillis_);
-    if (!::SetTimer(hwnd_, kSearchDebounceTimer, searchDelayMillis_, nullptr)) ApplyPendingSearch();
+    if (!pendingSearch_) return;
+    if (!::SetTimer(hwnd_, kSearchDebounceTimer, searchDelayMillis_, nullptr)) {
+        ApplyPendingSearch();
+        return;
+    }
+    if (pendingSearch_->size() > 2) {
+        if (!searchWake_) searchWake_.reset(new (std::nothrow) SearchWake(hwnd_));
+        if (searchWake_) searchWake_->Arm(searchDelayMillis_);
+    } else if (searchWake_) {
+        searchWake_->Cancel();
+    }
 }
 
 void MainWindow::DispatchScheduledSearch(const bool timer) {
     if (!pendingSearch_ || timer != (searchDelayMillis_ != 0)) return;
     // KillTimer does not remove a timer message already in the queue.
     if (timer) {
-        const auto elapsed = platformHooks_.searchTickMillis() - lastSearchEditTick_;
+        const auto now = platformHooks_.searchTickMillis ? platformHooks_.searchTickMillis() : SearchTimerMillis();
+        const auto elapsed = now - searchTimerStart_;
         if (elapsed < searchDelayMillis_ && ::SetTimer(hwnd_, kSearchDebounceTimer,
                 static_cast<UINT>(searchDelayMillis_ - elapsed), nullptr)) return;
     }
@@ -1790,6 +1863,7 @@ void MainWindow::OnAsyncImageReady(const ULONG_PTR client) {
 }
 
 void MainWindow::OnNativeWindowDestroyed() {
+    searchWake_.reset();
     listPaintBuffer_.Reset();
     AsyncImageCache::Shared().Cancel(imageClientId_);
     pendingSearch_.reset();
@@ -1826,7 +1900,7 @@ void MainWindow::SetSearch(std::wstring value, const bool syncSearchControl) {
     AsyncImageCache::Shared().Cancel(imageClientId_);
     pendingSearch_.reset();
     if (syncSearchControl) lastSearchEditTick_ = 0;
-    if (hwnd_ != nullptr) ::KillTimer(hwnd_, kSearchDebounceTimer);
+    CancelSearchTimer();
     state_.SetSearch(std::move(value));
     RefreshContentModel();
     SyncSelectionFromState();
@@ -1864,7 +1938,7 @@ bool MainWindow::ShowSelectedHistoryContext(const HistorySortMode sortMode) try 
 bool MainWindow::ReturnFromHistoryContext() try {
     if (!contentModel_ || !contentModel_->InHistoryContext()) return false;
     pendingSearch_.reset();
-    if (hwnd_) ::KillTimer(hwnd_, kSearchDebounceTimer);
+    CancelSearchTimer();
     refreshingContentModel_ = true;
     const bool changed = contentModel_->ReturnFromHistoryContext();
     refreshingContentModel_ = false;

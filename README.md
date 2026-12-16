@@ -62,6 +62,8 @@ In a separate comparison against the 0.5.0 source (`54cc5b2`), scanning ASCII wo
 
 **Checking for duplicates during capture.** If a fingerprint has one candidate, the app verifies the full text without sorting. A large compressed entry is compared in chunks through the final checksum. Ambiguous keys still use the ordered SQLite query. Against `1495704`, the median for 276 lookups of existing texts fell from **151.11 to 96.99 ms**. In a separate control using the same texts with a NUL appended in memory to produce misses, it fell from **30.01 to 8.46 ms**. Both comparisons used 28 paired read-only connections. These are batch lookup times after fingerprinting, excluding clipboard access and writes.
 
+**Search scheduling.** Delayed searches keep the 50–120 ms typing policy. For queries longer than two characters, Windows can also wake the UI with a one-shot high-resolution timer. The ordinary timer stays armed. Both use the latest edit's deadline. In six alternating three-build comparisons, the median time from last key to first page went from **70.04 to 61.15 ms** versus the original 0.5.0 source. P95 rose from 105.26 to 108.87 ms. See the [timing results and limitations](design/cpu-optimization.md).
+
 ## Build from source
 
 The [Windows CPU optimization plan](design/cpu-optimization.md) calls for one portable x64 EXE for Intel and AMD processors, including machines without AVX2. It describes how the app would select future SIMD and assembly optimizations at run time.

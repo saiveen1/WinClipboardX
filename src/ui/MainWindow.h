@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <memory>
 #include <functional>
 #include <deque>
 #include <optional>
@@ -171,7 +172,8 @@ struct MainWindowPlatformHooks {
     std::function<void(HWND, const MainWindowShowRequest&)> showWindow;
     std::function<void(HWND)> hideWindow;
     std::function<void(const std::wstring&)> onSearchDispatch;
-    std::function<ULONGLONG()> searchTickMillis = ::GetTickCount64;
+    // Optional deterministic clock for both edit spacing and elapsed-time checks.
+    std::function<ULONGLONG()> searchTickMillis;
     std::function<void(const std::wstring&, UINT)> onSearchScheduled;
     std::function<void(const std::wstring&)> onSearchApplying;
 };
@@ -293,6 +295,8 @@ private:
     TitleCut* RetainedTitleCut(int index, const CachedResolvedRow& row) const;
 
     bool SearchEditHasFocus() const;
+    struct SearchWake;
+    void CancelSearchTimer();
     void ScheduleSearch(std::wstring text);
     bool BeginDataAction();
     void SelectAllSearchText() const;
@@ -370,8 +374,10 @@ private:
     int windowHeight_ = 640;
     std::wstring windowAnchorMode_ = L"bottom_right";
     bool syncingSearchControl_ = false;
+    std::unique_ptr<SearchWake> searchWake_;
     std::optional<std::wstring> pendingSearch_;
     ULONGLONG lastSearchEditTick_ = 0;
+    ULONGLONG searchTimerStart_ = 0;
     UINT searchDelayMillis_ = 0;
     ULONG_PTR imageClientId_ = AsyncImageCache::NewClientId();
     std::wstring activityText_;

@@ -54,6 +54,20 @@ Keep the ordinary Release flags. In four alternating process pairs, link-time op
 
 The portable indexer now keeps each scratch string exactly as long as the current chunk. Its terminator bounds an ASCII segment while the outer scan continues after embedded NUL. Against `21196ac`, median / P95 for 565 inputs fell from 184.45 / 226.95 to 177.99 / 213.17 ms. A pair of smaller side frames had a higher P95 (15.56 → 17.82 ms). All 15,820 outputs agreed. The paired comparisons have different baselines.
 
+### P209–P220 · Search scheduling
+
+The 50–120 ms adaptive delay still depends on the interval between edits. Windows sometimes delivers a normal timer several milliseconds after it expires. For delayed queries longer than two characters, the app also arms a high-resolution one-shot when available. Its callback only posts a message. The UI checks elapsed time on a monotonic clock and applies the latest pending search once. Cancellation disarms both timers. Window teardown drains callbacks before releasing the handles. The app leaves system-wide timer resolution unchanged.
+
+P220 compared three standard Release builds in all six orders, seven searches per process at 35 ms between keys. Each build returned 199 matches on all 42 searches with one model dispatch and one first-page request. All numbers below are median / P95 in milliseconds.
+
+| Operation | Original `54cc5b2` | Before timer `72fabae` | With auxiliary wake |
+| --- | ---: | ---: | ---: |
+| Extra time after scheduled delay | 6.69 / 12.19 | 7.69 / 12.57 | 0.42 / 1.28 |
+| Last key to first page | 70.04 / 105.26 | 72.47 / 104.75 | 61.15 / 108.87 |
+| Last key to long preview | 93.94 / 153.92 | 95.95 / 135.33 | 88.78 / 140.97 |
+
+First-page median improved in five of six comparisons with the original. One process exceeded the 200 ms target with a 229.20 ms first page, including 118.61 ms waiting to enter the repository. Earlier wake-up cannot guarantee that background work has finished. An independent strict run passed all five budgets. Mixed-cadence checks observed about four more process handles while in use and seven extra timer messages in 42 searches. After warm-up the handle count returned to 190 after each group of 24 destroyed test windows, including a separate run with timer creation forced to fail.
+
 ## Selecting an implementation safely
 
 Keep a portable C++ reference. On x64, reuse the existing SSE2 implementation where available. Resolve CPU and OS capabilities once, thread-safely, in baseline code. Select per operation and keep the size check outside the inner loop. Unknown capabilities, omitted kernels and short inputs all use the baseline.

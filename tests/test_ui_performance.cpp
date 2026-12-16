@@ -605,6 +605,89 @@ TEST_CASE("uninterrupted typing coalesces across fast ordinary and slower cadenc
     CHECK(fixture.loader.queries == std::vector<std::wstring>{word});
 }
 
+TEST_CASE("duplicate search wakes respect replacement, cancellation and the latest deadline") {
+    ULONGLONG tick = 2000;
+    UINT wait = 0;
+    int applied = 0;
+    auto hooks = WithSearchClock(tick);
+    hooks.onSearchScheduled = [&](const std::wstring&, UINT ms) { wait = ms; };
+    hooks.onSearchApplying = [&](const std::wstring&) { ++applied; };
+    HiddenWindow fixture(std::move(hooks));
+    const auto hwnd = fixture.window.Handle();
+    const auto edit = ::FindWindowExW(hwnd, nullptr, L"EDIT", nullptr);
+    REQUIRE(edit);
+    fixture.loader.queries.clear();
+    const auto type = [&](const wchar_t* value) {
+        ::SetWindowTextW(edit, value);
+        fixture.window.RouteControlNotification(edit, EN_CHANGE);
+    };
+    type(L"a");
+    tick += 35;
+    type(L"abc");
+    REQUIRE(wait == 52);
+    QueueSearchTimer(hwnd);
+    tick += 35;
+    type(L"abcd");
+    tick += wait - 1;
+    QueueSearchTimer(hwnd);
+    PumpWindowMessages(hwnd);
+    CHECK(applied == 0);
+    CHECK(fixture.loader.queries.empty());
+
+    SUBCASE("two wakes can commit only once") {
+        ++tick;
+        QueueSearchTimer(hwnd);
+        QueueSearchTimer(hwnd);
+        PumpWindowMessages(hwnd);
+        CHECK(applied == 1);
+        CHECK(fixture.loader.queries == std::vector<std::wstring>{L"abcd"});
+    }
+    SUBCASE("restoring the original text disarms both wakes") {
+        type(L"");
+        tick += 200;
+        QueueSearchTimer(hwnd);
+        PumpWindowMessages(hwnd);
+        CHECK(applied == 0);
+        CHECK(fixture.loader.queries.empty());
+    }
+    SUBCASE("a new broad prefix still waits for its entire quiet period") {
+        type(L"x");
+        REQUIRE(wait == 120);
+        tick += 119;
+        QueueSearchTimer(hwnd);
+        PumpWindowMessages(hwnd);
+        CHECK(applied == 0);
+        ++tick;
+        QueueSearchTimer(hwnd);
+        PumpWindowMessages(hwnd);
+        CHECK(applied == 1);
+        CHECK(fixture.loader.queries == std::vector<std::wstring>{L"x"});
+    }
+}
+
+TEST_CASE("destroying a window with a pending search cannot publish to the next window") {
+    int applied = 0;
+    for (int round = 0; round < 4; ++round) {
+        MainWindowPlatformHooks hooks;
+        hooks.onSearchApplying = [&](const std::wstring&) { ++applied; };
+        HiddenWindow fixture(std::move(hooks));
+        const auto hwnd = fixture.window.Handle();
+        const auto edit = ::FindWindowExW(hwnd, nullptr, L"EDIT", nullptr);
+        REQUIRE(edit);
+        for (auto text : {L"x", L"xy", L"xyz", L"xyzz"}) {
+            ::SetWindowTextW(edit, text);
+            fixture.window.RouteControlNotification(edit, EN_CHANGE);
+        }
+        QueueSearchTimer(hwnd);
+    }
+    HiddenWindow next;
+    next.loader.queries.clear();
+    PumpWindowMessages(next.window.Handle());
+    CHECK(applied == 0);
+    CHECK(next.model.Search().empty());
+    CHECK(next.loader.queries.empty());
+}
+
 TEST_CASE("a queued isolated search serves appended input without rearming a debounce") {
     ULONGLONG tick = 1000;
     UINT armed = 0;
