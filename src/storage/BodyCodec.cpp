@@ -12,7 +12,7 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
-#include <vector>
+#include <utility>
 
 #if defined(__SSE2__) || defined(_M_X64)
 #include <emmintrin.h>
@@ -108,7 +108,13 @@ void Validate(std::wstring_view text) {
     ValidateChunk(text, high);
     RequireText(!high, "Invalid trailing UTF-16 surrogate");
 }
-std::vector<unsigned char> Pack(std::wstring_view text, size_t sourceBytes) {
+
+struct PackedFrame {
+    std::unique_ptr<unsigned char[]> data;
+    size_t used = 0;
+};
+
+PackedFrame Pack(std::wstring_view text, size_t sourceBytes) {
     const size_t bytes = text.size() * 2;
     RequireText(bytes <= kMaxBytes, "Body text exceeds codec limit");
     Validate(text);
@@ -120,11 +126,12 @@ std::vector<unsigned char> Pack(std::wstring_view text, size_t sourceBytes) {
     Checked(Z(CCtx_setParameter)(ctx.get(), kLevel, 3));
     Checked(Z(CCtx_setParameter)(ctx.get(), kSize, 1));
     Checked(Z(CCtx_setParameter)(ctx.get(), kChecksum, 1));
-    std::vector<unsigned char> frame(Checked(Z(compressBound)(bytes)));
-    const auto used = Checked(Z(compress2)(ctx.get(), frame.data(), frame.size(), text.data(), bytes));
+    const auto capacity = Checked(Z(compressBound)(bytes));
+    // Leave the buffer uninitialized. Only the prefix written by zstd goes to SQLite.
+    std::unique_ptr<unsigned char[]> frame(new unsigned char[capacity]);
+    const auto used = Checked(Z(compress2)(ctx.get(), frame.get(), capacity, text.data(), bytes));
     if (used >= std::min(bytes, sourceBytes)) return {};
-    frame.resize(used);
-    return frame;
+    return {std::move(frame), used};
 }
 std::wstring_view DecodeInto(Frame frame, wchar_t* output, size_t bytes) {
     Require(Checked(Z(decompress)(output, bytes, frame.p, frame.n)) == bytes, "Body frame size mismatch");
@@ -363,7 +370,7 @@ void CheckUtf8Projection(const char* p, int n, std::wstring_view remaining) {
     }
     Require(remaining.empty(), "Invalid UTF-8 body");
 }
-std::vector<unsigned char> PackUtf8(sqlite3_value* value, const char* p, int n) {
+PackedFrame PackUtf8(sqlite3_value* value, const char* p, int n) {
     if (!n) return {};
     const int units = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, p, n, nullptr, 0);
     if (!units && GetLastError() != ERROR_NO_UNICODE_TRANSLATION) throw std::runtime_error("UTF-8 conversion failed");
@@ -383,7 +390,7 @@ std::vector<unsigned char> PackUtf8(sqlite3_value* value, const char* p, int n) 
     RequireText(Text(projection.get()) == std::wstring_view(text), "Lossy SQLite UTF-8 body conversion");
     return Pack(text, static_cast<size_t>(n));
 }
-std::vector<unsigned char> PackValue(sqlite3_value* value) {
+PackedFrame PackValue(sqlite3_value* value) {
     const auto& api = Sql();
     Require(api.value_type(value) == 3, "Body codec requires TEXT");
     const int enc = api.value_encoding ? api.value_encoding(value) : 0;
@@ -586,7 +593,7 @@ template<Op op> void Evaluate(sqlite3_context* ctx, int, sqlite3_value** argv) n
     try {
         if constexpr (op == Op::Pack || op == Op::PackLegacy) {
             const auto frame = PackValue(argv[0]);
-            if (!frame.empty()) api.result_blob(ctx, frame.data(), static_cast<int>(frame.size()), reinterpret_cast<Destroy>(-1));
+            if (frame.used) api.result_blob(ctx, frame.data.get(), static_cast<int>(frame.used), reinterpret_cast<Destroy>(-1));
             // Unset scalar result is SQL NULL: leave the original SQLite value alone.
         } else if constexpr (op == Op::Utf16Bytes) {
             // Text() obtains value_text16 before value_bytes16, so NUL is data, not a terminator.
