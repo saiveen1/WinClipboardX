@@ -214,13 +214,8 @@ long long HistoryRepository::InsertText(
 }
 
 long long HistoryRepository::InsertText(const FingerprintedText& text, const bool pinned, const long long timestamp) {
-    auto idle = db_.TakeIdleHistoryTextInsert();
-    auto insert = idle ? std::move(*idle) : db_.Prepare(
-        L"INSERT INTO history_items ("
-        L"item_kind, text_content, image_rel_path, thumb_rel_path, legacy_content_type, source_app, "
-        L"dedup_key, search_terms, is_pinned, paste_count, order_rank, created_at, updated_at, "
-        L"imported_legacy_id, imported_legacy_uuid"
-        L") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)");
+    auto write = db_.TakeHistoryWrite(Database::HistoryWrite::InsertText);
+    auto& insert = write.statement;
     insert.Bind(1, std::wstring(ToStorageValue(ItemKind::Text)));
     insert.Bind(2, text.body);
     insert.Bind(3, nullptr);
@@ -237,7 +232,7 @@ long long HistoryRepository::InsertText(const FingerprintedText& text, const boo
     insert.Bind(14, nullptr);
     insert.Execute();
     const auto id = db_.LastInsertRowId();
-    db_.ReturnHistoryTextInsert(std::move(insert));
+    db_.ReturnHistoryWrite(std::move(write));
     return id;
 }
 
@@ -332,12 +327,12 @@ std::shared_ptr<const std::wstring> HistoryRepository::LoadSharedPreviewText(con
 }
 
 void HistoryRepository::RefreshCapturedText(const long long id, const long long timestamp) {
-    auto statement = db_.Prepare(
-        L"UPDATE history_items SET order_rank = ?, updated_at = ? WHERE id = ? AND item_kind = 'text'");
-    statement.Bind(1, timestamp);
-    statement.Bind(2, timestamp);
-    statement.Bind(3, id);
-    statement.Execute();
+    auto write = db_.TakeHistoryWrite(Database::HistoryWrite::RefreshCapturedText);
+    write.statement.Bind(1, timestamp);
+    write.statement.Bind(2, timestamp);
+    write.statement.Bind(3, id);
+    write.statement.Execute();
+    db_.ReturnHistoryWrite(std::move(write));
 }
 
 long long HistoryRepository::InsertImage(

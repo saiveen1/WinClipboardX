@@ -114,6 +114,40 @@ TEST_CASE("history text inserts follow the current connection after database mov
     CHECK_FALSE(HistoryRepository(*old).FindExactText(L"replacement"));
 }
 
+TEST_CASE("history text refreshes rebind after inserts and recover from a rejected update") {
+    auto db = Database::OpenInMemory();
+    HistoryRepository history(*db);
+    const auto first = history.InsertText(L"first", L"", false, 10);
+    history.RefreshCapturedText(first, 20);
+    const auto second = history.InsertText(L"second", L"", false, 30);
+    history.RefreshCapturedText(second, 40);
+
+    const auto checkRows = [&](long long firstTime, long long secondTime) {
+        const auto page = history.ListPage(0, 3, L"");
+        REQUIRE(page.size() == 2);
+        const auto& a = page[firstTime > secondTime ? 0 : 1];
+        const auto& b = page[firstTime > secondTime ? 1 : 0];
+        CHECK(a.id == first);
+        CHECK(a.textContent == L"first");
+        CHECK(a.createdAt == 10);
+        CHECK(a.orderRank == firstTime);
+        CHECK(a.updatedAt == firstTime);
+        CHECK(b.id == second);
+        CHECK(b.textContent == L"second");
+        CHECK(b.createdAt == 30);
+        CHECK(b.orderRank == secondTime);
+        CHECK(b.updatedAt == secondTime);
+    };
+    checkRows(20, 40);
+    db->Execute("CREATE TRIGGER reject_refresh BEFORE UPDATE OF order_rank ON history_items "
+                "BEGIN SELECT RAISE(ABORT, 'synthetic failure'); END");
+    REQUIRE_THROWS_AS(history.RefreshCapturedText(first, 50), std::runtime_error);
+    checkRows(20, 40);
+    db->Execute("DROP TRIGGER reject_refresh");
+    history.RefreshCapturedText(first, 4'294'967'301LL);
+    checkRows(4'294'967'301LL, 40);
+}
+
 TEST_CASE("exact text lookup distinguishes whitespace case newlines Unicode and embedded NUL") {
     auto db = Database::OpenInMemory();
     HistoryRepository history(*db);

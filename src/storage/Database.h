@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <chrono>
 #include <memory>
 #include <functional>
@@ -137,8 +138,13 @@ public:
 
 private:
     friend class HistoryRepository;
-    std::optional<Statement> TakeIdleHistoryTextInsert();
-    void ReturnHistoryTextInsert(Statement insert) noexcept;
+    enum class HistoryWrite { InsertText, RefreshCapturedText };
+    struct PendingHistoryWrite {
+        const HistoryWrite kind;
+        Statement statement;
+    };
+    PendingHistoryWrite TakeHistoryWrite(HistoryWrite kind);
+    void ReturnHistoryWrite(PendingHistoryWrite write) noexcept;
 
     static std::unique_ptr<Database> OpenAndInitialize(
         const std::wstring& location,
@@ -158,8 +164,8 @@ private:
     // Keep the callback slot stable across moves and replacement of the active job.
     std::shared_ptr<DatabaseCancellation> cancellation_ = std::make_shared<DatabaseCancellation>();
     std::shared_ptr<InspectionFiles> inspection_;
-    std::mutex historyTextInsertMutex_;
-    std::optional<Statement> idleHistoryTextInsert_;
+    std::mutex historyWriteMutex_;
+    std::array<std::optional<Statement>, 2> idleHistoryWrites_{};
 };
 
 }  // namespace winclipboardx
