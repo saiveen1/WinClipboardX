@@ -556,6 +556,70 @@ TEST_CASE("index normalization keeps mixed lanes, short tails and whitespace bou
     }
 }
 
+TEST_CASE("index CJK keys preserve both pairs on an exact tagged hash collision") {
+    using winclipboardx::SearchNormalizer;
+    // The 32-bit mixer gives 0x26848f84 and 0xa6848f84 respectively.
+    // Setting the CJK tag makes the hashes identical in the compact table.
+    const std::wstring a = L"\u7900\u4e00";
+    const std::wstring b = L"\uf900\u3657";
+    const auto text = L"a ab " + a + wchar_t{} + b + L" C++ " + a + b;
+    const std::wstring expected = L"a ab \u7900 \u4e00 \u7900\u4e00 \uf900 \u3657 \uf900\u3657 c cpp \u4e00\uf900";
+    CHECK(bool(SearchNormalizer::BuildIndexTerms(text) == expected));
+    CHECK(bool(SearchNormalizer::BuildCombinedIndexTerms(text, b + a, a) == expected + L" \u3657\u7900"));
+    CHECK(bool(SearchNormalizer::BuildQueryPlan(text).ftsQuery ==
+               L"a* ab* \u7900\u4e00 \uf900\u3657 cpp* \u4e00\uf900"));
+}
+
+TEST_CASE("index CJK first occurrences survive table growth across all supported ranges") {
+    using winclipboardx::SearchNormalizer;
+    std::wstring run;
+    const auto extend = [&](unsigned first, unsigned last) {
+        for (auto ch = first; ch <= last; ++ch) run.push_back(static_cast<wchar_t>(ch));
+    };
+    extend(0x3400, 0x4dbf);
+    extend(0x4e00, 0x9fff);
+    extend(0xf900, 0xfaff);
+    // Every unit occurs once. The reversed field contributes only new pairs.
+    std::wstring expected;
+    for (auto ch : run) {
+        if (!expected.empty()) expected.push_back(L' ');
+        expected.push_back(ch);
+    }
+    const auto appendPairs = [&](const std::wstring& field) {
+        for (size_t i = 1; i < field.size(); ++i) {
+            expected.push_back(L' ');
+            expected.push_back(field[i - 1]);
+            expected.push_back(field[i]);
+        }
+    };
+    appendPairs(run);
+    const auto repeated = run + wchar_t{} + run;
+    CHECK(bool(SearchNormalizer::BuildIndexTerms(repeated) == expected));
+    const std::wstring reversed(run.rbegin(), run.rend());
+    appendPairs(reversed);
+    CHECK(bool(SearchNormalizer::BuildCombinedIndexTerms(run, reversed, repeated) == expected));
+}
+
+TEST_CASE("index CJK runs retain first-seen order in sparse and mixed long fields") {
+    using winclipboardx::SearchNormalizer;
+    // Let the scalar ASCII path supply the current locale's casing for I.
+    const std::wstring latin = L"Ｉ/Ａb++ C.#";
+    const auto words = SearchNormalizer::BuildIndexTerms(latin);
+    const auto phrase = L"甲乙甲 " + latin + wchar_t{} + L"甲丙乙 乙甲 ";
+    const auto expected = L"甲 乙 甲乙 乙甲 " + words + L" 丙 甲丙 丙乙";
+    std::wstring mixed;
+    for (int i = 0; i < 1024; ++i) mixed += phrase;
+    CHECK(bool(SearchNormalizer::BuildIndexTerms(mixed) == expected));
+    for (size_t offset = 4080; offset <= 4096; ++offset) {
+        CAPTURE(offset);
+        const auto sparse = std::wstring(offset, L' ') + L"甲乙甲\u4dc0乙\ua000甲" +
+                            static_cast<wchar_t>(0xd800) + L"丙" + std::wstring(4096, L' ') + L"甲乙";
+        CHECK(bool(SearchNormalizer::BuildIndexTerms(sparse) == L"甲 乙 甲乙 乙甲 丙"));
+        CHECK(bool(SearchNormalizer::BuildCombinedIndexTerms(sparse, mixed, phrase) ==
+                   L"甲 乙 甲乙 乙甲 丙 " + words + L" 甲丙 丙乙"));
+    }
+}
+
 TEST_CASE("a near-capacity trim does not step over all retained history rows") {
     auto db = winclipboardx::Database::OpenInMemory();
     db->Execute("WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<10000) "

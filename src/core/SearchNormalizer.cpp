@@ -66,38 +66,52 @@ struct QueryTerms {
     }
 };
 
-// Index terms never contain spaces. Store one-based offsets into the final
-// string so reallocating it cannot invalidate a token or a temporary alias.
+// OffsetSet compares the complete hash before calling the equality predicate.
+// Reserve the high hash bit for CJK so a packed key can never be read as an
+// ASCII offset. Both use the original slot size and the same low probe bits.
 template<class Size>
 struct IndexTerms {
     explicit IndexTerms(size_t slots) : seen(slots) {}
     std::wstring joined;
     OffsetSet<Size> seen;
+    static constexpr Size kCjkTag = Size{1} << (std::numeric_limits<Size>::digits - 1);
 
-    // Single characters and CJK pairs fit in a register. Full equality below
-    // is required even when a longer word happens to share the hash.
-    static Size TokenHash(std::wstring_view token) {
-        if (token.size() <= 2) {
-            std::uint32_t word = static_cast<std::uint32_t>(token[0]);
-            if (token.size() == 2) word |= static_cast<std::uint32_t>(token[1]) << 16;
-            word *= 0x9e3779b1u;
-            return word ^ (word >> 16);
-        }
-        return static_cast<Size>(std::hash<std::wstring_view>{}(token));
+    static std::uint32_t ShortKey(std::wstring_view token) {
+        std::uint32_t word = static_cast<std::uint32_t>(token[0]);
+        if (token.size() == 2) word |= static_cast<std::uint32_t>(token[1]) << 16;
+        return word;
+    }
+
+    static Size MixShortKey(std::uint32_t word) {
+        word *= 0x9e3779b1u;
+        return word ^ (word >> 16);
+    }
+
+    void Append(std::wstring_view token) {
+        if (!joined.empty()) joined.push_back(L' ');
+        joined.append(token);
+    }
+
+    void AddCjk(std::wstring_view token) {
+        // IsCjkCharacter admits only nonzero BMP units. Zero in the upper
+        // half denotes a single, and the whole key is never the empty slot.
+        const auto key = ShortKey(token);
+        if (seen.Insert(MixShortKey(key) | kCjkTag, key, [key](Size stored) { return stored == key; }))
+            Append(token);
     }
 
     void Add(std::wstring_view token) {
         if (token.empty()) return;
+        const Size hash = token.size() <= 2 ? MixShortKey(ShortKey(token))
+                                            : static_cast<Size>(std::hash<std::wstring_view>{}(token));
         const auto start = joined.size() + (joined.empty() ? 1 : 2);
-        const bool inserted = seen.Insert(TokenHash(token), static_cast<Size>(start), [&](Size stored) {
+        const bool inserted = seen.Insert(hash & ~kCjkTag, static_cast<Size>(start), [&](Size stored) {
             const auto rest = std::wstring_view(joined).substr(stored - 1);
             // Check the entire word and its boundary, even on a hash match.
             return rest.size() >= token.size() && (rest.size() == token.size() || rest[token.size()] == L' ') &&
                    rest.substr(0, token.size()) == token;
         });
-        if (!inserted) return;
-        if (!joined.empty()) joined.push_back(L' ');
-        joined.append(token);
+        if (inserted) Append(token);
     }
 };
 
@@ -182,11 +196,20 @@ void AddTerms(std::wstring& text, Terms& terms) {
     for (size_t i = 0; i < normalized.size();) {
         const auto start = i++;
         if (IsCjkCharacter(normalized[start])) {
-            while (i < normalized.size() && IsCjkCharacter(normalized[i])) ++i;
-            if (!query || i == start + 1) {
-                for (auto j = start; j < i; ++j) terms.Add(normalized.substr(j, 1));
+            if constexpr (query) {
+                while (i < normalized.size() && IsCjkCharacter(normalized[i])) ++i;
+                if (i == start + 1) terms.Add(normalized.substr(start, 1));
+                for (auto j = start; j + 1 < i; ++j) terms.Add(normalized.substr(j, 2));
+            } else {
+                // Emit singles while finding the end, then pairs in a second
+                // pass. Both loops establish the exact view lengths.
+                i = start;
+                do {
+                    terms.AddCjk({normalized.data() + i, 1});
+                    ++i;
+                } while (i < normalized.size() && IsCjkCharacter(normalized[i]));
+                for (auto j = start; j + 1 < i; ++j) terms.AddCjk({normalized.data() + j, 2});
             }
-            for (auto j = start; j + 1 < i; ++j) terms.Add(normalized.substr(j, 2));
         } else if (IsAsciiSegmentChar(normalized[start])) {
             if constexpr (query) {
                 while (i < normalized.size() && IsAsciiSegmentChar(normalized[i])) ++i;
