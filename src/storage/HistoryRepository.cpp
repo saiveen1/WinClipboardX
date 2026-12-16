@@ -214,7 +214,8 @@ long long HistoryRepository::InsertText(
 }
 
 long long HistoryRepository::InsertText(const FingerprintedText& text, const bool pinned, const long long timestamp) {
-    auto insert = db_.Prepare(
+    auto idle = db_.TakeIdleHistoryTextInsert();
+    auto insert = idle ? std::move(*idle) : db_.Prepare(
         L"INSERT INTO history_items ("
         L"item_kind, text_content, image_rel_path, thumb_rel_path, legacy_content_type, source_app, "
         L"dedup_key, search_terms, is_pinned, paste_count, order_rank, created_at, updated_at, "
@@ -235,7 +236,9 @@ long long HistoryRepository::InsertText(const FingerprintedText& text, const boo
     insert.Bind(13, nullptr);
     insert.Bind(14, nullptr);
     insert.Execute();
-    return db_.LastInsertRowId();
+    const auto id = db_.LastInsertRowId();
+    db_.ReturnHistoryTextInsert(std::move(insert));
+    return id;
 }
 
 std::optional<HistoryItem> HistoryRepository::FindExactText(const std::wstring& text) const {
@@ -247,7 +250,10 @@ std::optional<HistoryItem> HistoryRepository::FindExactText(const std::wstring& 
 }
 
 std::optional<long long> HistoryRepository::FindExactTextId(const FingerprintedText& text) const {
-    const auto snapshot = PinPageSnapshot(db_);
+    // An explicit transaction (including capture's BEGIN IMMEDIATE) already
+    // keeps the schema check, candidate lookup and side-frame read together.
+    std::optional<Database::Statement> snapshot;
+    if (db_.IsAutocommit()) snapshot.emplace(PinPageSnapshot(db_));
     const bool packed = HasPackedBodies(db_);
     if (packed) {
         // Verify short raw text in SQLite. For a longer body, leave the comparison

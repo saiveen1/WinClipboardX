@@ -78,6 +78,32 @@ TEST_CASE("exact capture retains case whitespace line endings and differences be
     CHECK(history.ListPage(0, 1, L"").totalCount == static_cast<int>(values.size()));
 }
 
+TEST_CASE("exact capture lookup respects an uncommitted pinned duplicate and caller rollback") {
+    auto database = Database::OpenInMemory();
+    ClipboardCaptureService capture(*database);
+    HistoryRepository history(*database);
+    std::wstring body(180000, L'x');
+    body[512] = L'\0';
+    const FingerprintedText content(body);
+    const auto original = capture.IngestText(body, 10);
+    REQUIRE(original.inserted);
+
+    database->Execute("BEGIN DEFERRED");
+    REQUIRE(history.FindExactTextId(content) == original.historyId);
+    REQUIRE_FALSE(database->IsAutocommit());
+    const auto pinned = history.InsertText(content, true, 5);
+    REQUIRE(pinned != original.historyId);
+    CHECK(history.FindExactTextId(content) == pinned);
+    REQUIRE_FALSE(database->IsAutocommit());
+    database->Execute("ROLLBACK");
+
+    REQUIRE(history.FindExactTextId(content) == original.historyId);
+    const auto repeat = capture.IngestText(body, 20);
+    CHECK(repeat.updatedExisting);
+    CHECK(repeat.historyId == original.historyId);
+    CHECK(database->IsAutocommit());
+}
+
 TEST_CASE("disabled duplicate suppression still inserts identical full text") {
     auto database = Database::OpenInMemory();
     ClipboardCaptureOptions options;

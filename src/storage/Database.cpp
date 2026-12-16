@@ -471,6 +471,7 @@ Database::Database(sqlite3* handle, std::wstring location, const bool uriLocatio
 Database::~Database() { Close(); }
 
 void Database::Close() noexcept {
+    idleHistoryTextInsert_.reset(); // sqlite3_close requires even idle statements to be finalized.
     if (handle_ != nullptr) {
         GetApi().progress_handler(handle_, 0, nullptr, nullptr);
         cancellation_.reset();
@@ -490,7 +491,8 @@ Database::Database(Database&& other) noexcept
       location_(std::move(other.location_)),
       uriLocation_(std::exchange(other.uriLocation_, false)),
       cancellation_(std::move(other.cancellation_)),
-      inspection_(std::move(other.inspection_)) {}
+      inspection_(std::move(other.inspection_)),
+      idleHistoryTextInsert_(std::exchange(other.idleHistoryTextInsert_, std::nullopt)) {}
 
 Database& Database::operator=(Database&& other) noexcept {
     if (this != &other) {
@@ -501,6 +503,7 @@ Database& Database::operator=(Database&& other) noexcept {
         uriLocation_ = std::exchange(other.uriLocation_, false);
         cancellation_ = std::move(other.cancellation_);
         inspection_ = std::move(other.inspection_);
+        idleHistoryTextInsert_ = std::exchange(other.idleHistoryTextInsert_, std::nullopt);
     }
     return *this;
 }
@@ -635,6 +638,23 @@ Database::Statement Database::Prepare(const std::wstring& sql) const {
         throw MakeError(handle_, "Failed to prepare SQLite statement");
     }
     return Statement(*this, statement);
+}
+
+std::optional<Database::Statement> Database::TakeIdleHistoryTextInsert() {
+    // Hold the lock only for ownership transfer. A nested insert can prepare its own statement.
+    const std::lock_guard<std::mutex> lock(historyTextInsertMutex_);
+    return std::exchange(idleHistoryTextInsert_, std::nullopt);
+}
+
+void Database::ReturnHistoryTextInsert(Statement insert) noexcept {
+    try {
+        insert.Reset(); // End execution and clear every binding before reuse.
+        const std::lock_guard<std::mutex> lock(historyTextInsertMutex_);
+        if (!idleHistoryTextInsert_ && insert.databaseHandle_ == handle_)
+            idleHistoryTextInsert_.emplace(std::move(insert));
+    } catch (...) {
+        // Execute already returned SQLITE_DONE. Discard the statement without inviting a duplicate write.
+    }
 }
 
 void Database::Execute(const char* sql) const {

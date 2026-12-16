@@ -35,6 +35,9 @@ pwsh -NoProfile -File ./scripts/run-check.ps1 Replay -Manifest ./benchmarks/repl
 | [P223](replays/P223.json) | Reverse the builds. The new **A** wins 7 of 8 lookup pairs | staged tree `df0330af` → `b344112` |
 | [P224](replays/P224.json) | Full generated ingest, including slower short controls | `b344112` → staged tree `6727748d` |
 | [P225](replays/P225.json) | Same binaries, B measured first. Large repeats split 4 of 8 | `b344112` → staged tree `6727748d` |
+| [P226](replays/P226.json), [P227](replays/P227.json) | Reuse the explicit transaction snapshot, then reverse measurement order | `c21ccbb` → staged tree `66569930` |
+| [P228](replays/P228.json) | Reuse the prepared insert only, clearing all bound values | `c21ccbb` → staged tree `2a7ac7a7` |
+| [P229](replays/P229.json) | Combine both changes, B measured first | `c21ccbb` → staged tree `dc0d1719` |
 
 Archived measurements retain unrounded numeric samples at the precision recorded by each probe. P199 and P220 preserve the relative order of the outer builds in six three-build permutations. Worker identities in these exports are digests of local logs. Only the listed archives support offline recalculation here. The experiment notes and commit history cover other trials. Checksums detect accidental changes. They cannot establish authenticity if someone replaces both files.
 

@@ -3,6 +3,7 @@
 #include <chrono>
 #include <memory>
 #include <functional>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -135,6 +136,10 @@ public:
     bool UsesUriLocation() const noexcept;
 
 private:
+    friend class HistoryRepository;
+    std::optional<Statement> TakeIdleHistoryTextInsert();
+    void ReturnHistoryTextInsert(Statement insert) noexcept;
+
     static std::unique_ptr<Database> OpenAndInitialize(
         const std::wstring& location,
         const char* failureContext,
@@ -153,6 +158,8 @@ private:
     // Keep the callback slot stable across moves and replacement of the active job.
     std::shared_ptr<DatabaseCancellation> cancellation_ = std::make_shared<DatabaseCancellation>();
     std::shared_ptr<InspectionFiles> inspection_;
+    std::mutex historyTextInsertMutex_;
+    std::optional<Statement> idleHistoryTextInsert_;
 };
 
 }  // namespace winclipboardx

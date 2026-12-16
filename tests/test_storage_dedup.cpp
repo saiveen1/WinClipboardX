@@ -2,6 +2,7 @@
 
 #include "LegacySchemaFixture.h"
 #include "core/ContentFingerprint.h"
+#include "core/SearchNormalizer.h"
 #include "storage/Database.h"
 #include "storage/FavoritesRepository.h"
 #include "storage/HistoryRepository.h"
@@ -9,6 +10,7 @@
 
 #include <string>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 using namespace winclipboardx;
@@ -33,6 +35,83 @@ TEST_CASE("history text keys are bounded exact fingerprints independent of calle
     CHECK(same != id);
     CHECK(history.ListPage(0, 10, L"").totalCount == 2);
     CHECK(history.GetById(same)->dedupKey == stored->dedupKey);
+}
+
+TEST_CASE("history text inserts rebind the full body, index terms, pin and timestamps") {
+    using namespace std::string_literals;
+    auto db = Database::OpenInMemory();
+    HistoryRepository history(*db);
+    struct Input { std::wstring body; bool pinned; long long timestamp; };
+    const Input inputs[]{
+        {L"plain", false, 10},
+        {L"\uFEFFsame\0left"s, true, 4'294'967'301LL},
+        {L"\uFEFFsame\0right"s, false, 20},
+    };
+    for (const auto& [body, pinned, timestamp] : inputs) {
+        const auto id = history.InsertText(FingerprintedText(body), pinned, timestamp);
+        const auto item = history.FindExactText(body);
+        REQUIRE(item);
+        CHECK(item->id == id);
+        CHECK((item->textContent == body));
+        CHECK(item->pinned == pinned);
+        CHECK(item->orderRank == timestamp);
+        CHECK(item->createdAt == timestamp);
+        CHECK(item->updatedAt == timestamp);
+        auto terms = db->Prepare(L"SELECT search_terms FROM history_items WHERE id=?");
+        terms.Bind(1, id);
+        REQUIRE(terms.Step());
+        CHECK((terms.ColumnText(0) == SearchNormalizer::BuildIndexTerms(body)));
+    }
+    CHECK(ReadScalar(*db, L"SELECT count(*) FROM history_items") == 3);
+}
+
+TEST_CASE("history text inserts honor a new trigger and retry after rollback") {
+    auto db = Database::OpenInMemory();
+    HistoryRepository history(*db);
+    history.InsertText(L"first", L"", false, 10);
+    db->Execute("CREATE TRIGGER reject_text BEFORE INSERT ON history_items "
+                "BEGIN SELECT RAISE(ABORT, 'synthetic failure'); END");
+    db->Execute("BEGIN IMMEDIATE");
+    REQUIRE_THROWS_AS(history.InsertText(L"retry", L"", true, 20), std::runtime_error);
+    REQUIRE_FALSE(db->IsAutocommit());
+    db->Execute("ROLLBACK");
+    db->Execute("DROP TRIGGER reject_text");
+    CHECK_FALSE(history.FindExactText(L"retry"));
+    db->Execute("BEGIN IMMEDIATE");
+    const auto id = history.InsertText(L"retry", L"", false, 30);
+    db->Execute("COMMIT");
+    const auto item = history.FindExactText(L"retry");
+    REQUIRE(item);
+    CHECK(item->id == id);
+    CHECK_FALSE(item->pinned);
+    CHECK(item->createdAt == 30);
+    CHECK(ReadScalar(*db, L"SELECT count(*) FROM history_items") == 2);
+}
+
+TEST_CASE("history text inserts follow the current connection after database moves") {
+    auto db = Database::OpenInMemory();
+    HistoryRepository history(*db);
+    history.InsertText(L"old", L"", false, 10);
+    auto old = db->Clone(); // Keep the original in-memory store observable after replacement.
+    REQUIRE(old);
+
+    auto source = Database::OpenInMemory();
+    HistoryRepository(*source).InsertText(L"source", L"", false, 20);
+    Database moved(std::move(*source));
+    source.reset();
+    HistoryRepository(moved).InsertText(L"moved", L"", false, 30);
+    *db = std::move(moved);
+    const auto id = history.InsertText(L"replacement", L"", true, 40);
+
+    CHECK(history.FindExactText(L"source"));
+    CHECK(history.FindExactText(L"moved"));
+    const auto item = history.FindExactText(L"replacement");
+    REQUIRE(item);
+    CHECK(item->id == id);
+    CHECK_FALSE(history.FindExactText(L"old"));
+    CHECK(ReadScalar(*db, L"SELECT count(*) FROM history_items") == 3);
+    CHECK(ReadScalar(*old, L"SELECT count(*) FROM history_items") == 1);
+    CHECK_FALSE(HistoryRepository(*old).FindExactText(L"replacement"));
 }
 
 TEST_CASE("exact text lookup distinguishes whitespace case newlines Unicode and embedded NUL") {
