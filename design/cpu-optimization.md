@@ -107,6 +107,14 @@ Compare the initial 0.5.0 source `54cc5b2` to the final capture and compression 
 
 For the largest group, first-insert P95 fell from 165.48 to 136.09 ms and repeat P95 from 32.79 to 21.75 ms. Whole-process peaks changed by less than 0.2%. This workload excludes system clipboard events and disk synchronization. Comparing to the initial source answers a different question from P237 and P238, which isolated the statement and transaction changes.
 
+### P261–P265 · What the final build did on the active store
+
+P261 compared `54cc5b2` and the packaged `5d38d40` source in eight pairs, 56 searches per build. All processes met the budgets. The pooled first-page median **rose** from 72.65 to 77.15 ms and P95 fell from 103.71 to 97.72 ms. Preview median rose from 93.41 to 96.95 ms and P95 fell from 130.32 to 124.36 ms. Each search dispatched exactly once.
+
+The most common requested delay was 50 ms, used in 44 of 56 baseline searches and 31 of 56 candidate searches. Within that group, median paint fell from 71.96 to 58.92 ms. This difference in group sizes matters when comparing medians. It does not establish what caused the change. P263 rejected an input mismatch before timing. P264 and P265 tested smoothing the delay for rapid one-character appends. The standard median improved but P95 rose. Across seven typing speeds, first-page P95 rose from 139.63 to 203.89 ms and three candidate processes exceeded budget. The packaged build keeps the original delay calculation.
+
+In a separate four-pair read-only control, P262, fingerprint plus exact lookup fell from 210.43 to 164.74 ms, terms from 225.87 to 145.20 ms and masks from 185.33 to 82.91 ms. All three improved in four of four pairs. Fingerprinting alone had a higher P95. The two-text diagnostic's peak working set fell from 171.50 to 56.28 MiB and its peak commit fell from 158.55 to 43.69 MiB. These numbers describe the test process during capture calculations.
+
 ## Selecting an implementation safely
 
 Keep a portable C++ reference. On x64, reuse the existing SSE2 implementation where available. Resolve CPU and OS capabilities once, thread-safely, in baseline code. Select per operation and keep the size check outside the inner loop. Unknown capabilities, omitted kernels and short inputs all use the baseline.

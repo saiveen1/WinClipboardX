@@ -89,25 +89,40 @@ TEST_CASE("history text inserts honor a new trigger and retry after rollback") {
 }
 
 TEST_CASE("history text inserts follow the current connection after database moves") {
+    // Exercise all three idle statements before replacing either handle.
+    const auto warm = [](Database& connection, const std::wstring& body, long long time) {
+        HistoryRepository rows(connection);
+        const FingerprintedText content(body);
+        const auto id = rows.InsertText(content, false, time);
+        REQUIRE(rows.FindExactTextId(content) == id);
+        rows.RefreshCapturedText(id, time + 1);
+        const auto refreshed = rows.GetById(id);
+        REQUIRE(refreshed);
+        CHECK(refreshed->updatedAt == time + 1);
+    };
     auto db = Database::OpenInMemory();
     HistoryRepository history(*db);
-    history.InsertText(L"old", L"", false, 10);
+    warm(*db, L"old", 10);
     auto old = db->Clone(); // Keep the original in-memory store observable after replacement.
     REQUIRE(old);
 
     auto source = Database::OpenInMemory();
-    HistoryRepository(*source).InsertText(L"source", L"", false, 20);
+    warm(*source, L"source", 20);
     Database moved(std::move(*source));
     source.reset();
-    HistoryRepository(moved).InsertText(L"moved", L"", false, 30);
+    warm(moved, L"moved", 30);
     *db = std::move(moved);
-    const auto id = history.InsertText(L"replacement", L"", true, 40);
+    const std::wstring replacement = L"replacement";
+    const auto id = history.InsertText(replacement, L"", true, 40);
+    REQUIRE(history.FindExactTextId(FingerprintedText(replacement)) == id);
+    history.RefreshCapturedText(id, 41);
 
     CHECK(history.FindExactText(L"source"));
     CHECK(history.FindExactText(L"moved"));
     const auto item = history.FindExactText(L"replacement");
     REQUIRE(item);
     CHECK(item->id == id);
+    CHECK(item->updatedAt == 41);
     CHECK_FALSE(history.FindExactText(L"old"));
     CHECK(ReadScalar(*db, L"SELECT count(*) FROM history_items") == 3);
     CHECK(ReadScalar(*old, L"SELECT count(*) FROM history_items") == 1);
