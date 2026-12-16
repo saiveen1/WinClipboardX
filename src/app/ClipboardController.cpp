@@ -106,7 +106,7 @@ bool ClipboardController::PasteHistoryItem(const long long id, const bool moveTo
 }
 
 bool ClipboardController::PasteFavoriteItem(const std::wstring& favoriteId) {
-    auto favorite = favorites_.GetById(favoriteId);
+    auto favorite = favorites_.GetForPaste(favoriteId);
     if (!favorite.has_value()) {
         return false;
     }

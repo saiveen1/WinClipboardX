@@ -52,6 +52,8 @@ public:
         int textPreviewLength = 0) const;
     void IncrementPasteCount(const std::wstring& id, long long now);
     std::optional<FavoriteItem> GetById(const std::wstring& id) const;
+    // Only identity, kind, full text and image paths are populated.
+    std::optional<FavoriteItem> GetForPaste(const std::wstring& id) const;
     std::optional<FavoriteItem> GetBySourceHistoryId(long long historyId) const;
 
 private:

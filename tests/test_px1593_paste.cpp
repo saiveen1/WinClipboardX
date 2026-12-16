@@ -82,6 +82,81 @@ TEST_CASE("px1593 moved favorite passes its original text buffer to the writer")
     CHECK(sends == 1);
 }
 
+TEST_CASE("favorite paste reads the current complete body without copying the saved title") {
+    using namespace winclipboardx;
+    PasteFixture fixture;
+    std::wstring original(150000, L'x');
+    original[2048] = L'\0';
+    original += L"\u4e2d\U0001f642a";
+    const auto historyId = fixture.history.InsertText(original, L"", false, 100);
+    fixture.favorites.ToggleFromHistory(fixture.history, historyId, 200);
+    const auto saved = fixture.favorites.GetBySourceHistoryId(historyId);
+    REQUIRE(saved.has_value());
+    REQUIRE(bool(saved->title == original));
+    REQUIRE(bool(saved->textContent == original));
+    const auto& id = saved->id;
+
+    // Keep the old title and the previously read body alive. Only the last
+    // code unit changes, beyond both the list prefix and the embedded NUL.
+    auto edited = original;
+    edited.back() = L'b';
+    REQUIRE(fixture.favorites.UpdateTitleAndNote(id, original, L"note", edited, L"group"));
+    REQUIRE(fixture.favorites.SetPinned(id, true));
+    const auto payload = fixture.favorites.GetForPaste(id);
+    REQUIRE(payload.has_value());
+    CHECK(payload->id == id);
+    CHECK(payload->kind == ItemKind::Text);
+    CHECK(bool(payload->textContent == edited));
+    CHECK((payload->title.empty() && payload->note.empty() && payload->groupName.empty()));
+
+    PasteService service(fixture.history, fixture.watcher,
+        [&](const HistoryItem& item) {
+            ++fixture.writes;
+            CHECK(item.kind == ItemKind::Text);
+            CHECK(bool(item.textContent == edited));
+            return true;
+        },
+        [&] { ++fixture.sends; return true; });
+    ClipboardController controller(fixture.history, fixture.favorites, service);
+    REQUIRE(controller.PasteFavoriteItem(id));
+    const auto full = controller.GetFavoriteItemById(id);
+    REQUIRE(full.has_value());
+    CHECK(bool(full->title == original));
+    CHECK(bool(full->textContent == edited));
+    CHECK((full->pinned && full->note == L"note" && full->groupName == L"group"));
+    CHECK(full->pasteCount == 1);
+    REQUIRE(fixture.favorites.DeleteById(id));
+    CHECK_FALSE(controller.PasteFavoriteItem(id));
+    CHECK(fixture.writes == 1);
+    CHECK(fixture.sends == 1);
+}
+
+TEST_CASE("favorite paste rejects a corrupt packed body before writing or sending") {
+    PasteFixture fixture;
+    fixture.favorites.InsertText(L"bad", L"never paste the title", L"", std::wstring(150000, L'x'), L"", 100);
+    auto corrupt = fixture.db->Prepare(L"UPDATE favorites SET text_z=X'01' WHERE id='bad' AND text_content IS NULL");
+    REQUIRE(corrupt.ExecuteChanges() == 1);
+    CHECK_THROWS_AS(fixture.controller.PasteFavoriteItem(L"bad"), std::runtime_error);
+    CHECK(fixture.writes == 0);
+    CHECK(fixture.sends == 0);
+}
+
+TEST_CASE("favorite paste keeps both image paths and the stored favorite identity") {
+    using namespace winclipboardx;
+    PasteFixture fixture;
+    const auto source = fixture.history.InsertImage(L"image.png", L"thumb.png", L"image-key", false, 100);
+    fixture.favorites.ToggleFromHistory(fixture.history, source, 200);
+    const auto saved = fixture.favorites.GetBySourceHistoryId(source);
+    REQUIRE(saved.has_value());
+    const auto payload = fixture.favorites.GetForPaste(saved->id);
+    REQUIRE(payload.has_value());
+    CHECK(payload->id == saved->id);
+    CHECK(payload->kind == ItemKind::Image);
+    CHECK(payload->textContent.empty());
+    CHECK(payload->imageRelPath == L"image.png");
+    CHECK(payload->thumbRelPath == L"thumb.png");
+}
+
 TEST_CASE("px1593 favorite paste stays successful when its statistics update fails") {
     PasteFixture fixture;
     fixture.favorites.InsertText(L"favorite", L"Title", L"", L"favorite text", L"", 100);

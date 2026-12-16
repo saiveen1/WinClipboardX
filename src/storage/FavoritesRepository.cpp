@@ -447,6 +447,25 @@ std::optional<FavoriteItem> FavoritesRepository::GetById(const std::wstring& id)
     return ReadFavoriteItem(statement);
 }
 
+std::optional<FavoriteItem> FavoritesRepository::GetForPaste(const std::wstring& id) const {
+    // ToggleFromHistory initializes the title with the entire text. Avoid
+    // loading that second copy even when the body has since been edited.
+    const auto snapshot = PinPageSnapshot(db_);
+    auto row = db_.Prepare(
+        L"SELECT id, item_kind, " + ProjectBodySql(HasPackedBodies(db_), BodyStore::Favorite, 0) +
+        L", COALESCE(image_rel_path, ''), COALESCE(thumb_rel_path, '') FROM favorites WHERE id = ?");
+    row.Bind(1, id);
+    if (!row.Step()) return std::nullopt;
+
+    FavoriteItem item;
+    item.id = row.ColumnText(0);
+    item.kind = ItemKindFromStorage(row.ColumnText(1));
+    item.textContent = row.ColumnText(2);
+    item.imageRelPath = row.ColumnText(3);
+    item.thumbRelPath = row.ColumnText(4);
+    return item;
+}
+
 std::optional<FavoriteItem> FavoritesRepository::GetBySourceHistoryId(const long long historyId) const {
     const auto snapshot = PinPageSnapshot(db_);
     auto statement = SelectFavoriteBySource(db_, BaseFavoriteSelectSql(HasPackedBodies(db_), HasFavoritePins(db_), 0), historyId);
