@@ -182,9 +182,18 @@ size_t AddIndexSegment(std::wstring& source, size_t offset, IndexTerms<Size>& te
     }
     if (written > 2 && written != i) terms.Add(std::wstring_view(text, written));
     if (written && (last == L'#' || (last == L'+' && prev == L'+'))) {
-        std::wstring alias(text, written);
-        alias += last == L'#' ? L"sharp" : L"pp";
-        terms.Add(alias);
+        const std::wstring_view suffix = last == L'#' ? L"sharp" : L"pp";
+        // Reuse only consumed punctuation. A short '#' suffix can leave too
+        // little space before the next token or the string terminator.
+        if (suffix.size() <= i - written) {
+            std::char_traits<wchar_t>::copy(text + written, suffix.data(), suffix.size());
+            terms.Add({text, written + suffix.size()});
+        } else {
+            std::wstring alias;
+            alias.reserve(written + suffix.size());
+            alias.append(text, written).append(suffix);
+            terms.Add(alias);
+        }
     }
     return i;
 }
@@ -263,6 +272,20 @@ bool TryLowerAsciiBlock(const wchar_t* input, wchar_t* out) {
 }
 #endif
 
+// Borrow only complete chunks with the exact spelling
+// that the normalizer would produce. A cache hit proves one code unit, not
+// its low byte. Collisions merely repeat the locale check.
+bool UnchangedCjkRun(std::wstring_view field) {
+    std::array<wchar_t, 256> unchanged{};
+    for (const auto ch : field) {
+        auto& known = unchanged[static_cast<unsigned char>(ch)];
+        if (ch && known == ch) continue;
+        if (!IsCjkCharacter(ch) || NormalizeCodepoint(ch) != ch) return false;
+        known = ch;
+    }
+    return true;
+}
+
 template<class Size>
 void AddIndexField(std::wstring_view input, IndexTerms<Size>& terms) {
     // Split only at whitespace. A compound or CJK run can span the target
@@ -282,10 +305,23 @@ void AddIndexField(std::wstring_view input, IndexTerms<Size>& terms) {
     std::wstring part;
     while (!input.empty()) {
         const auto end = IndexChunkEnd(input, std::min(chunk, input.size()));
+        const auto field = input.substr(0, end);
+        input.remove_prefix(end + (end < input.size()));
+        if (end >= 64 * 1024) {
+            if (IsCjkCharacter(field.front()) && UnchangedCjkRun(field)) {
+                // Keep every first-seen single before the first pair.
+                for (size_t i = 0; i < end; ++i) terms.AddCjk(field.substr(i, 1));
+                for (size_t i = 1; i < end; ++i) terms.AddCjk(field.substr(i - 1, 2));
+                continue;
+            }
+            if (std::all_of(field.begin(), field.end(), IsAsciiWordChar)) {
+                terms.Add(field);
+                continue;
+            }
+        }
         // Keep the terminator at the used length, including after a shorter chunk.
         part.resize(end);
         auto* out = part.data();
-        const auto field = input.substr(0, end);
         if (mapAscii) {
             for (size_t i = 0; i < end;) {
                 auto stop = end;
@@ -308,7 +344,6 @@ void AddIndexField(std::wstring_view input, IndexTerms<Size>& terms) {
             for (auto ch : field) *out++ = NormalizeCodepoint(ch);
         }
         AddTerms(part, terms);
-        input.remove_prefix(end + (end < input.size()));
     }
 }
 

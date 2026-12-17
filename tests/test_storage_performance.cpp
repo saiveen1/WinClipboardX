@@ -595,6 +595,9 @@ TEST_CASE("index CJK first occurrences survive table growth across all supported
     appendPairs(run);
     const auto repeated = run + wchar_t{} + run;
     CHECK(bool(SearchNormalizer::BuildIndexTerms(repeated) == expected));
+    // Run the complete alphabet through the long-span path. The only new
+    // pair is where the last and first supported ranges meet.
+    CHECK(bool(SearchNormalizer::BuildIndexTerms(run + run + run) == expected + L" \ufaff\u3400"));
     const std::wstring reversed(run.rbegin(), run.rend());
     appendPairs(reversed);
     CHECK(bool(SearchNormalizer::BuildCombinedIndexTerms(run, reversed, repeated) == expected));
@@ -617,6 +620,66 @@ TEST_CASE("index CJK runs retain first-seen order in sparse and mixed long field
         CHECK(bool(SearchNormalizer::BuildIndexTerms(sparse) == L"甲 乙 甲乙 乙甲 丙"));
         CHECK(bool(SearchNormalizer::BuildCombinedIndexTerms(sparse, mixed, phrase) ==
                    L"甲 乙 甲乙 乙甲 丙 " + words + L" 甲丙 丙乙"));
+    }
+}
+
+TEST_CASE("index unbroken CJK runs keep late singles before pairs across fields and separators") {
+    using winclipboardx::SearchNormalizer;
+    constexpr size_t span = 64 * 1024;
+    // Include both ends of all three ranges, two units sharing a low byte,
+    // and the two pairs that collide in the compact tagged hash table.
+    const std::wstring pattern = L"\u3400\u4dbf\u4e00\u9fff\uf900\ufaff\u7900\u4e00\uf900\u3657";
+    std::wstring run;
+    while (run.size() < 1024 * 1024) run += pattern;
+    run += L"甲";
+    const std::wstring singles = L"\u3400 \u4dbf \u4e00 \u9fff \uf900 \ufaff \u7900 \u3657 甲";
+    auto expected = singles;
+    for (size_t i = 0; i < pattern.size(); ++i) expected += L" " + run.substr(i, 2);
+    expected += L" \u3657甲";
+    CHECK(bool(SearchNormalizer::BuildIndexTerms(run) == expected));
+    const auto field = L"C++" + run + L"Ｆoo－BAR.#";
+    CHECK(bool(SearchNormalizer::BuildCombinedIndexTerms(L"C++", field, run) ==
+               L"c cpp " + expected + L" foo bar foobar foobarsharp"));
+
+    for (const auto separator : {wchar_t{}, wchar_t(0x33ff), wchar_t(0x4dc0), wchar_t(0x4dff),
+                                 wchar_t(0xa000), wchar_t(0xf8ff), wchar_t(0xfb00),
+                                 wchar_t(0xd800), wchar_t(0xdfff)}) {
+        CAPTURE(static_cast<unsigned>(separator));
+        const auto left = std::wstring(span + 1, L'甲') + separator;
+        CHECK(bool(SearchNormalizer::BuildIndexTerms(left + L"乙丙") == L"甲 甲甲 乙 丙 乙丙"));
+    }
+}
+
+TEST_CASE("index long fields preserve locale, aliases and surrogate boundaries") {
+    using winclipboardx::SearchNormalizer;
+    constexpr size_t span = 64 * 1024;
+    const std::wstring fragment = L"Ｉ/Ｂ.c+./+、。甲乙甲\U00020000丙丁C.#";
+    // The small path applies the current locale, including any special casing of I.
+    const auto terms = SearchNormalizer::BuildIndexTerms(fragment);
+    const auto query = SearchNormalizer::BuildQueryPlan(fragment);
+    for (size_t split = 0; split <= fragment.size(); ++split) {
+        CAPTURE(split);
+        const auto text = std::wstring(span - split, L',') + fragment + wchar_t{} + L"tail";
+        CHECK(bool(SearchNormalizer::BuildIndexTerms(text) == terms + L" tail"));
+        CHECK(bool(SearchNormalizer::BuildQueryPlan(text).ftsQuery == query.ftsQuery + L" tail*"));
+    }
+    const std::wstring word(span + 31, L'a');
+    const auto path = L"b-" + word + L"+。+";
+    const auto compound = L"b" + word;
+    const auto input = path + std::wstring(span + 1, L'甲') + L"C.#";
+    CHECK(bool(SearchNormalizer::BuildIndexTerms(input) ==
+               L"b " + word + L" " + compound + L" " + compound + L"pp 甲 甲甲 c csharp"));
+    // The same spelling as an owned word, a borrowed word and part of an alias.
+    CHECK(bool(SearchNormalizer::BuildIndexTerms(word) == word));
+    const auto upper = std::wstring(word.size(), L'A');
+    const auto borrowed = word + L" " + word + L"_1";
+    CHECK(bool(SearchNormalizer::BuildCombinedIndexTerms(upper, borrowed, word + L"#") ==
+               word + L" " + word + L"_1 " + word + L"sharp"));
+    for (size_t dots = 0; dots <= 5; ++dots) {
+        const auto sharp = word + std::wstring(dots, L'.') + L"#";
+        const auto source = sharp + L"甲乙" + sharp + wchar_t{} + L"C++";
+        CHECK(bool(SearchNormalizer::BuildIndexTerms(source) ==
+                   word + L" " + word + L"sharp 甲 乙 甲乙 c cpp"));
     }
 }
 
