@@ -18,7 +18,7 @@ try {
     $log.WriteLine("worker_pid=$PID"); Stage 'preflight'
     $package=Join-Path $root "out/portable/$PackageId"; $app=Join-Path $package 'staging/WinClipboardX.exe'; $report=Get-Content -LiteralPath (Join-Path $package 'report.json') -Raw|ConvertFrom-Json
     $daily=Join-Path $root 'out/release/WinClipboardX.exe'; $helper=Join-Path $root 'out/build/local/release/upgrade_current_store.exe'
-    if (!(Test-Path -LiteralPath $helper -PathType Leaf) -or (Hash $app) -ine $ExeSha256 -or $ExeSha256 -ine $report.sha256 -or $report.version -ne '0.5.0.0' -or $report.files.Count -ne 1 -or $report.files[0] -cne 'WinClipboardX.exe') {throw 'artifact preflight'}
+    if (!(Test-Path -LiteralPath $helper -PathType Leaf) -or (Hash $app) -ine $ExeSha256 -or $ExeSha256 -ine $report.sha256 -or $report.version -ne '0.5.1.0' -or $report.files.Count -ne 1 -or $report.files[0] -cne 'WinClipboardX.exe') {throw 'artifact preflight'}
     if ((Get-Process -Name WinClipboardX,WinClipboardX-portable -ErrorAction SilentlyContinue)) {throw 'application running'}
     $local=[Environment]::GetFolderPath('LocalApplicationData'); $reuse=$ExistingRollbackId -and $ExistingRollbackId -ne [guid]::Empty
     $rollbackId=if($reuse){$ExistingRollbackId.ToString('N')}else{$id}; $backupDir=Join-Path $local "WinClipboardX-Rollback-$rollbackId"; $dbBackupDir=Join-Path $backupDir 'database'; $backup=Join-Path $dbBackupDir $(if($reuse){'before-v6.db'}else{'before-v7.db'})

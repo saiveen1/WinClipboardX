@@ -16,9 +16,9 @@ Native Windows views captured during a UI test with sample clipboard entries.
 
 ## Run and use
 
-**WinClipboardX 0.5.0** improves search, history paging, long-text previews and index generation. Reopening unchanged history reuses the visible list when its layout still fits. Capturing screenshots and pasting PNGs use fewer full-image copies. On compatible format 7 stores, the app can compress a new long text before writing it to reduce temporary disk usage. The portable build is a single `WinClipboardX.exe` with no installer or companion DLL.
+**WinClipboardX 0.5.1** uses less memory to index and preview long text. When you extend a search and return to the same page, the app can reuse verified excerpts. On compatible format 7 stores, it tries to compress long text before saving history entries and favorites to reduce temporary disk usage. The portable build is a single `WinClipboardX.exe` with no installer or companion DLL.
 
-**Upgrading from 0.4.1?** Stores already on format 7 need no migration or index rebuild. Before running 0.5.0, use the old version to export a private backup and close all instances. The first writable open upgrades earlier formats to format 7. Replacing the EXE alone will not roll back a migration. See the [upgrade and rollback instructions](resources/UPGRADE.txt).
+**Upgrading from 0.4.1 or 0.5.0?** Stores already on format 7 need no migration or index rebuild. Before running 0.5.1, use the old version to export a private backup and close all instances. The first writable open upgrades earlier formats to format 7. Replacing the EXE alone will not roll back a migration. See the [upgrade and rollback instructions](resources/UPGRADE.txt).
 
 1. Run `WinClipboardX.exe`. The default shortcut is **Win+V**. If Windows still owns that shortcut, the app asks before disabling the system clipboard history shortcut and restarting Explorer. Declining that startup prompt stops the app from starting.
 2. Copy some text or an image. Open history with the shortcut or the tray icon, then use the search box to narrow the list.
@@ -81,16 +81,16 @@ To produce and verify the standalone EXE **without launching it**, use `pwsh -No
 
 ### Publish a version
 
-Keep the numeric and string file/product versions in [app.rc](resources/app.rc), the [application manifest](resources/app.manifest), the [upgrade package check](scripts/upgrade-current-store.ps1) and the [upgrade notes](resources/UPGRADE.txt) in sync. Commit and push the release commit to `main` first. When ready to publish version `0.5.0.0`, create and push **only that version tag**.
+Keep the numeric and string file/product versions in [app.rc](resources/app.rc), the [application manifest](resources/app.manifest), the [upgrade package check](scripts/upgrade-current-store.ps1) and the [upgrade notes](resources/UPGRADE.txt) in sync. Commit and push the release commit to `main` first. When ready to publish version `0.5.1.0`, create and push **only that version tag**.
 
 ```sh
-git tag v0.5.0 main
-git push origin refs/tags/v0.5.0
+git tag v0.5.1 main
+git push origin refs/tags/v0.5.1
 ```
 
 Run the example when local `main` points to the intended release commit. A normal push to `main` does not publish. A new stable `vX.Y.Z` tag triggers the [release workflow](.github/workflows/release.yml): it checks that the tagged commit is on `main`, builds a Windows x64 EXE, and verifies its version (`X.Y.Z.0`), dependencies, and embedded resources. Only then does it publish a GitHub Release with `WinClipboardX.exe` and `SHA256SUMS.txt`. No clipboard database is needed. To verify a download on Windows, compare `(Get-FileHash .\WinClipboardX.exe -Algorithm SHA256).Hash` with the checksum file.
 
-If CI failed before publishing, fix the workflow on `main` and run `gh workflow run release.yml --ref main -f tag=v0.5.0` with the existing tag. This rebuilds the tagged source. Do not move the tag.
+If CI failed before publishing, fix the workflow on `main` and run `gh workflow run release.yml --ref main -f tag=v0.5.1` with the existing tag. This rebuilds the tagged source. Do not move the tag.
 
 ## Verify a change
 

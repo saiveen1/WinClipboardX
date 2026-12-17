@@ -16,9 +16,9 @@ WinClipboardX 是一款 Windows x64 原生剪贴板历史工具。复制过的�
 
 ## 开始使用
 
-**WinClipboardX 0.5.0** 改进了搜索、历史翻页、长文本预览和索引生成。重开历史窗口时，内容和布局未变就能复用当前列表。采集截图和粘贴 PNG 减少了整图复制。对于结构兼容的格式 7 数据库，程序可以在写入新的长文本前先压缩，减少临时磁盘占用。便携版只有一个 `WinClipboardX.exe`，不需要安装程序或额外的 DLL。
+**WinClipboardX 0.5.1** 减少了长文本索引和预览的内存占用。搜索词变长后，返回同一页时可以复用已核对的摘要。对于结构兼容的格式 7 数据库，程序会在写入长文本历史记录和收藏前尝试压缩正文，减少临时磁盘占用。便携版只有一个 `WinClipboardX.exe`，不需要安装程序或额外的 DLL。
 
-**从 0.4.1 升级？** 已使用格式 7 的数据库无需迁移或重建索引。运行 0.5.0 前，请在旧版中导出备份，保存到私有位置，并退出所有实例。首次以可写方式打开早于格式 7 的数据库时，程序会将其升级到格式 7。仅换回旧版 EXE 无法撤销迁移。详见[升级与回退说明](resources/UPGRADE.txt)。
+**从 0.4.1 或 0.5.0 升级？** 已使用格式 7 的数据库无需迁移或重建索引。运行 0.5.1 前，请在旧版中导出备份，保存到私有位置，并退出所有实例。首次以可写方式打开早于格式 7 的数据库时，程序会将其升级到格式 7。仅换回旧版 EXE 无法撤销迁移。详见[升级与回退说明](resources/UPGRADE.txt)。
 
 1. 运行 `WinClipboardX.exe`。默认快捷键是 **Win+V**。如果 Windows 仍占用该快捷键，程序会先询问是否停用系统剪贴板历史快捷键并重启资源管理器；拒绝后，本次不会启动。
 2. 复制一段文字或一张图片，用快捷键或托盘图标打开历史面板。在搜索框输入关键词即可筛选条目。
@@ -81,16 +81,16 @@ pwsh -NoProfile -File ./scripts/build-release.ps1
 
 ### 发布新版本
 
-保持 [app.rc](resources/app.rc) 中文件版本和产品版本的数值与字符串、[应用清单](resources/app.manifest)、[升级包版本检查](scripts/upgrade-current-store.ps1)和[升级说明](resources/UPGRADE.txt)中的版本一致。先把版本提交推到 `main`。准备正式发布 `0.5.0.0` 时，才创建并推送**这一个版本标签**。
+保持 [app.rc](resources/app.rc) 中文件版本和产品版本的数值与字符串、[应用清单](resources/app.manifest)、[升级包版本检查](scripts/upgrade-current-store.ps1)和[升级说明](resources/UPGRADE.txt)中的版本一致。先把版本提交推到 `main`。准备正式发布 `0.5.1.0` 时，才创建并推送**这一个版本标签**。
 
 ```sh
-git tag v0.5.0 main
-git push origin refs/tags/v0.5.0
+git tag v0.5.1 main
+git push origin refs/tags/v0.5.1
 ```
 
 执行示例前，确认本地 `main` 正指向要发布的提交。普通 `main` 推送不会发布。新建的正式标签 `vX.Y.Z` 会触发[发布工作流](.github/workflows/release.yml)：先确认标签提交属于 `main`，再构建 Windows x64 EXE，核对其版本（`X.Y.Z.0`）、依赖和内嵌资源。全部通过后，GitHub Release 才会公开 `WinClipboardX.exe` 和 `SHA256SUMS.txt`，全程不需要剪贴板数据库。下载后可用 `(Get-FileHash .\WinClipboardX.exe -Algorithm SHA256).Hash` 对照校验文件。
 
-如果 CI 在发布前失败，在 `main` 修复工作流后可用原标签运行 `gh workflow run release.yml --ref main -f tag=v0.5.0` 补发。它构建的是原标签的源码，不要移动标签。
+如果 CI 在发布前失败，在 `main` 修复工作流后可用原标签运行 `gh workflow run release.yml --ref main -f tag=v0.5.1` 补发。它构建的是原标签的源码，不要移动标签。
 
 ## 验证改动
 
