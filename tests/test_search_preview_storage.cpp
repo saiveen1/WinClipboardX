@@ -341,6 +341,99 @@ TEST_CASE("packed inline excerpts require a matching first hit and an unchanged 
     check(L"cat", 0);
 }
 
+TEST_CASE("[history-read-next] returning to an inline page reuses one moved first hit") {
+    auto db = Database::OpenInMemory();
+    HistoryPageTimings timing;
+    HistoryRepository history(*db, &timing);
+    const std::wstring gap(32000, L'界');
+    const auto body = L"console " + gap + L" 🍬 CoNfigUration " + gap + L" confirm " + gap;
+    const auto id = history.InsertText(body, L"", false, 20);
+    history.InsertText(L"configuration confirm", L"", false, 10);
+    REQUIRE(db->Prepare(L"SELECT 1 FROM history_items WHERE order_rank=20 AND "
+                        L"typeof(text_z)='blob' AND length(text_z)>0").Step());
+    auto reference = db->Prepare(L"SELECT substr(?2,1,512), " + test::ReferenceSearchPreviewSql({L"?2"}));
+    const auto check = [&](const std::wstring& word, size_t reused) {
+        const auto page = history.ListPage(0, 1, word, {}, 512);
+        REQUIRE(page.totalCount == 2);
+        REQUIRE(page.size() == 1);
+        CHECK(page.front().id == id);
+        CHECK(timing.sparse.reusedInlineExcerpts == reused);
+        CHECK(timing.sparse.reusedFrameExcerpts == 0);
+        reference.Bind(1, word);
+        reference.Bind(2, body);
+        REQUIRE(reference.Step());
+        CHECK(bool(page.front().textContent == reference.ColumnText(0)));
+        CHECK(bool(page.front().searchPreview == reference.ColumnText(1)));
+        reference.Reset();
+    };
+    check(L"con", 0);
+    REQUIRE(timing.sparse.sharedInlineRows == 1);
+    check(L"config", 0);
+    REQUIRE(history.ListPage(1, 1, L"config", {}, 512).size() == 1);
+    check(L"config", 1);
+    check(L"configuration", 1);
+    check(L"con", 1);
+    check(L"confirm", 0);
+    check(L"confirm", 1);
+    check(L"config", 0); // Only one alternate survives.
+    check(L"con", 1);
+    check(L"config", 1);
+
+    db->Execute("UPDATE history_items SET source_app=hex(zeroblob(3650)) WHERE order_rank=20");
+    check(L"con", 0);
+    check(L"config", 0);
+    check(L"config", 0); // The extra excerpt would exceed the 8192-unit row cap.
+    check(L"con", 1);
+    db->Execute("UPDATE history_items SET source_app=NULL,image_rel_path='legacy/config.png' WHERE order_rank=20");
+    check(L"con", 0);
+    check(L"config", 0);
+    check(L"config", 0);
+}
+
+TEST_CASE("[history-read-next] inline alternates require a displayed body match in the current snapshot") {
+    auto db = Database::OpenInMemory();
+    HistoryPageTimings timing;
+    HistoryRepository history(*db, &timing);
+    const std::wstring gap(4096, L' ');
+    auto body = L"console con-alias " + gap + L" CoNfig " + gap;
+    const auto id = history.InsertText(body, L"", false, 1);
+    const auto check = [&](const std::wstring& word, size_t hits) {
+        const auto page = history.ListPage(0, 1, word, {}, 512);
+        REQUIRE(page.size() == 1);
+        CHECK(page.front().id == id);
+        CHECK(timing.sparse.reusedInlineExcerpts == hits);
+        auto expected = db->Prepare(L"SELECT " + test::ReferenceSearchPreviewSql({L"?2"}));
+        expected.Bind(1, word);
+        expected.Bind(2, body);
+        REQUIRE(expected.Step());
+        CHECK(bool(page.front().searchPreview == expected.ColumnText(0)));
+    };
+    check(L"con", 0);
+    check(L"config", 0);
+    check(L"conalias", 0); // Indexed alias, no contiguous literal in the text.
+    check(L"conalias", 0);
+    check(L"config", 1);
+
+    auto writer = db->Clone();
+    REQUIRE(writer != nullptr);
+    const auto replace = [&] {
+        auto row = writer->Prepare(L"UPDATE history_items SET text_content=? WHERE id=?");
+        row.Bind(1, body);
+        row.Bind(2, id);
+        REQUIRE(row.ExecuteChanges() == 1);
+    };
+    body[body.find(L"CoNfig") - 1] = L'!'; // Only the context changes, not the length, terms or metadata.
+    replace();
+    check(L"config", 0);
+    check(L"config", 1);
+    body[1024] = L'\0'; // FTS still matches, but the excerpt cannot display this hit.
+    replace();
+    check(L"con", 0);
+    check(L"config", 0);
+    check(L"config", 0);
+    check(L"con", 1);
+}
+
 TEST_CASE("packed inline excerpts survive adjacent prefetch within the ordinary cache limit") {
     auto db = Database::OpenInMemory();
     db->Execute("WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<100) "

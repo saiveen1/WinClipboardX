@@ -888,7 +888,7 @@ HistoryQueryPage HistoryRepository::ListPage(
             const bool knownFrame = cached && plainWord && cached->first.units;
             const bool knownSide = knownFrame && !cached->inlineHit;
             const bool primary = knownFrame && cached->first.Matches(cached->item.searchPreview, needle);
-            const bool reuse = primary || (knownSide && cached->extended.Matches(cached->extendedPreview, needle));
+            const bool reuse = primary || (knownFrame && cached->extended.Matches(cached->extendedPreview, needle));
             // When the first hit moves, read the known side frame through the cancellable
             // full-row projection rather than materializing its BLOB in the excerpt SQL.
             const bool fromCache = cached && (!knownSide || reuse);
@@ -1005,12 +1005,15 @@ HistoryQueryPage HistoryRepository::ListPage(
             }
             if (!fromCache) {
                 page.items.push_back(ReadHistoryItem(row));
-                if (knownSide && shared && !shared->window.empty())
-                    cached->RememberExtension(needle, page.items.back().searchPreview);
             } else {
                 page.items.push_back(cached->item);
                 page.items.back().searchPreview = row.ColumnText(0);
             }
+            // An inline proof exists only on pathless rows. Its fallback has
+            // validated the frame, so a rendered hit can use the same alternate
+            // slot. Side frames still need a positive body window before reuse.
+            if (knownFrame && (cached->inlineHit || (shared && !shared->window.empty())))
+                cached->RememberExtension(needle, page.items.back().searchPreview);
             if (timings_) {
                 const auto now = Clock::now();
                 rowTiming->materialize += now - segment;
