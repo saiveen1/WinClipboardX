@@ -153,17 +153,20 @@ void AsyncImageCache::QueueDecode(const std::wstring& key) {
 
 void AsyncImageCache::Cancel(ULONG_PTR client) {
     std::lock_guard<std::mutex> lock(mutex_);
-    for (auto& pair : entries_) {
-        auto& subscribers = pair.second.subscribers;
+    if (!active_ && queue_.empty()) return;
+    // Only pending requests have subscribers. Leave resident pixels and failures alone.
+    const auto unsubscribe = [client](Entry& entry) {
+        auto& subscribers = entry.subscribers;
         subscribers.erase(std::remove_if(subscribers.begin(), subscribers.end(),
             [=](const Subscriber& s) { return s.client == client; }), subscribers.end());
-    }
+    };
+    if (active_) unsubscribe(*active_);
     // Discard obsolete queued work while preserving shared requests and explicit prefetches.
     const auto queuedCount = queue_.size();
     for (auto queued = queue_.begin(); queued != queue_.end();) {
         const auto entry = entries_.find(*queued);
-        if (entry != entries_.end() && entry->second.subscribers.empty() &&
-            !entry->second.keepWithoutSubscribers) {
+        unsubscribe(entry->second);
+        if (entry->second.subscribers.empty() && !entry->second.keepWithoutSubscribers) {
             if (entry->second.retryAfter == Clock::time_point::min()) entries_.erase(entry);
             else entry->second.pending = false;
             queued = queue_.erase(queued);
@@ -172,7 +175,7 @@ void AsyncImageCache::Cancel(ULONG_PTR client) {
         }
     }
     if (queue_.size() != queuedCount) ready_.notify_one();
-    if (queue_.empty() && !working_) idle_.notify_all();
+    if (queue_.empty() && !active_) idle_.notify_all();
 }
 
 void AsyncImageCache::Trim() {
@@ -214,8 +217,8 @@ void AsyncImageCache::Run() {
                 if (queued != queue_.end()) {
                     key = std::move(*queued);
                     queue_.erase(queued);
-                    request = entries_.at(key).request;
-                    working_ = true;
+                    active_ = &entries_.at(key);
+                    request = active_->request;
                     break;
                 }
                 if (queue_.empty()) ready_.wait(lock);
@@ -233,9 +236,13 @@ void AsyncImageCache::Run() {
         {
             std::lock_guard<std::mutex> lock(mutex_);
             if (stopping_) return;
-            auto it = entries_.find(key);
-            if (it != entries_.end()) {
-                auto& entry = it->second;
+            auto& entry = *active_;
+            active_ = nullptr;
+            // A new subscriber can still join an in-flight decode after the previous one cancels.
+            // Only discard unclaimed successes. Keep the normal retry and negative-cache rules.
+            if (image && entry.subscribers.empty() && !entry.keepWithoutSubscribers) {
+                entries_.erase(key);
+            } else {
                 entry.image = std::move(image);
                 entry.pending = false;
                 if (entry.image) {
@@ -259,7 +266,6 @@ void AsyncImageCache::Run() {
                 if (entry.image || entry.terminalFailure) entry.subscribers.clear();
                 Trim();
             }
-            working_ = false;
             if (queue_.empty()) idle_.notify_all();
         }
     }
@@ -267,7 +273,7 @@ void AsyncImageCache::Run() {
 
 void AsyncImageCache::WaitForIdle() {
     std::unique_lock<std::mutex> lock(mutex_);
-    idle_.wait(lock, [this] { return queue_.empty() && !working_; });
+    idle_.wait(lock, [this] { return queue_.empty() && !active_; });
 }
 size_t AsyncImageCache::ResidentBytes() const { std::lock_guard<std::mutex> lock(mutex_); return residentBytes_; }
 

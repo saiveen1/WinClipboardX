@@ -78,7 +78,8 @@ private:
     size_t residentBytes_ = 0;
     unsigned long long clock_ = 0;
     bool stopping_ = false;
-    bool working_ = false;
+    // Pending entries cannot be trimmed. Map rehashing preserves their addresses.
+    Entry* active_ = nullptr; // Protected by mutex_, like queue_.
     Decoder decoder_;
     const std::chrono::milliseconds retryDelay_;
     std::thread worker_;

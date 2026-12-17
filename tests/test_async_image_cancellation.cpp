@@ -105,6 +105,131 @@ TEST_CASE("image cancellation skips obsolete queued decodes and preserves shared
     CHECK(cache.Request({L"obsolete"}, nullptr, 0) != nullptr);
 }
 
+TEST_CASE("image cancellation discards unclaimed active pixels without evicting a ready preview") {
+    ImageDecodeGate gate;
+    ImageNotificationWindow window;
+    REQUIRE(window.window != nullptr);
+    bool thumbnailReady = false;
+    AsyncImageCache cache(sizeof(std::uint32_t), [&](const ImageDecodeRequest& request) {
+        auto image = gate.Decode(request);
+        image->pixels[0] = thumbnailReady ? 0xff112233 : 0xff445566;
+        return image;
+    });
+    ReleaseImageGate release{gate};
+    const auto client = AsyncImageCache::NewClientId();
+    const ImageDecodeRequest next{L"active", L"original"};
+    SUBCASE("quick return to the previous selection") {
+        cache.Request({L"previous"}, nullptr, 0);
+        cache.WaitForIdle();
+        const auto previous = cache.Request({L"previous"}, window.window, client);
+        REQUIRE(previous);
+        cache.Request(next, window.window, client);
+        REQUIRE(gate.WaitForStart());
+        cache.Cancel(client);
+        gate.Release();
+        cache.WaitForIdle();
+        CHECK(ReadImageNotifications(window.window).empty());
+        CHECK(cache.ResidentBytes() == sizeof(std::uint32_t));
+        CHECK(cache.Request({L"previous"}, nullptr, 0) == previous);
+        cache.WaitForIdle();
+        CHECK(gate.decoded == std::vector<std::wstring>{L"previous", L"active"});
+    }
+    SUBCASE("a thumbnail becomes available after the original fallback was abandoned") {
+        cache.Request(next, window.window, client);
+        REQUIRE(gate.WaitForStart());
+        cache.Cancel(client);
+        gate.Release();
+        cache.WaitForIdle();
+        CHECK(cache.ResidentBytes() == 0);
+        CHECK(ReadImageNotifications(window.window).empty());
+        thumbnailReady = true;
+        CHECK_FALSE(cache.Request(next, window.window, client));
+        cache.WaitForIdle();
+        const auto image = cache.Request(next, window.window, client);
+        REQUIRE(image);
+        CHECK(image->pixels.front() == 0xff112233);
+        CHECK(gate.decoded.size() == 2);
+        CHECK(ReadImageNotifications(window.window) == std::vector<ULONG_PTR>{client});
+    }
+}
+
+TEST_CASE("image cancellation preserves an active decode claimed by another window or prefetch") {
+    ImageDecodeGate gate;
+    ImageNotificationWindow first, second;
+    REQUIRE((first.window && second.window));
+    AsyncImageCache cache(1024, [&](const ImageDecodeRequest& request) {
+        auto image = gate.Decode(request);
+        image->pixels[0] = request.background;
+        return image;
+    });
+    ReleaseImageGate release{gate};
+    const auto old = AsyncImageCache::NewClientId();
+    const auto current = AsyncImageCache::NewClientId();
+    const ImageDecodeRequest request{L"active", L"fallback", L"root", 520, 420, RGB(244, 247, 251)};
+    cache.Request(request, first.window, old);
+    REQUIRE(gate.WaitForStart());
+    bool notify = true;
+    SUBCASE("existing subscriber survives queue churn") {
+        cache.Request(request, second.window, current);
+        for (int i = 0; i < 80; ++i) cache.Request({std::to_wstring(i)}, first.window, old);
+        cache.Cancel(old);
+    }
+    SUBCASE("new subscriber joins before completion") {
+        cache.Cancel(old);
+        cache.Request(request, second.window, current);
+    }
+    SUBCASE("explicit prefetch survives cancellation") {
+        notify = false;
+        cache.Request(request, nullptr, 0);
+        cache.Cancel(old);
+    }
+    gate.Release();
+    cache.WaitForIdle();
+    CHECK(gate.decoded.size() == 1);
+    CHECK(ReadImageNotifications(first.window).empty());
+    CHECK(ReadImageNotifications(second.window) ==
+          (notify ? std::vector<ULONG_PTR>{current} : std::vector<ULONG_PTR>{}));
+    const auto image = cache.Request(request, nullptr, 0);
+    REQUIRE(image);
+    CHECK(image->pixels.front() == request.background);
+    auto other = request;
+    other.background = RGB(255, 255, 255);
+    CHECK_FALSE(cache.Request(other, nullptr, 0));
+    cache.WaitForIdle();
+    const auto white = cache.Request(other, nullptr, 0);
+    REQUIRE(white);
+    CHECK(white->pixels.front() == other.background);
+    CHECK(cache.Request(request, nullptr, 0) == image);
+    CHECK(gate.decoded.size() == 2);
+}
+
+TEST_CASE("image cancellation keeps the failed attempt when an active decode has no subscribers left") {
+    ImageDecodeGate gate;
+    ImageNotificationWindow window;
+    REQUIRE(window.window != nullptr);
+    int calls = 0;
+    AsyncImageCache cache(1024, [&](const ImageDecodeRequest& request) -> std::shared_ptr<DecodedImage> {
+        if (++calls == 1) gate.Decode(request);
+        return {};
+    }, std::chrono::milliseconds::zero());
+    ReleaseImageGate release{gate};
+    const auto client = AsyncImageCache::NewClientId();
+    const ImageDecodeRequest request{L"active"};
+    cache.Request(request, window.window, client);
+    REQUIRE(gate.WaitForStart());
+    cache.Cancel(client);
+    gate.Release();
+    cache.WaitForIdle();
+    REQUIRE(calls == 1);
+    for (int i = 0; i < 3; ++i) {
+        CHECK_FALSE(cache.Request(request, window.window, client));
+        cache.WaitForIdle();
+        CHECK(calls == 2);
+    }
+    CHECK(cache.ResidentBytes() == 0);
+    CHECK(ReadImageNotifications(window.window).empty());
+}
+
 TEST_CASE("px1593 image cache retries once and notifies the subscriber without another paint") {
     for (const bool recovers : {false, true}) {
         ImageNotificationWindow window;
