@@ -4,10 +4,12 @@
 #include "storage/BodyCodec.h"
 #include "storage/SearchCandidates.h"
 #include "storage/SearchPreview.h"
+#include "storage/Schema.h"
 
 #include <chrono>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <objbase.h>
 
@@ -62,6 +64,96 @@ long long CurrentUnixTimestampMillis() {
 
 bool HasFavoritePins(Database& db) {
     return db.Prepare(L"SELECT 1 FROM main.sqlite_master WHERE type='table' AND name='favorite_pins'").Step();
+}
+
+// Keep overflow-page BOM interpretation and extreme SQLite record sizes on
+// the original path. A history favorite can also have a body-sized title.
+bool CanPackFields(std::wstring_view body, std::wstring_view id, std::wstring_view title,
+                   std::wstring_view note, std::wstring_view group, std::wstring_view terms) {
+    if (body.size() <= 131072 || body.size() > 32u * 1024 * 1024) return false;
+    size_t remaining = 128u * 1024 * 1024; // UTF-16 units across all new fields.
+    for (const auto field : {body, id, title, note, group, terms}) {
+        if (field.size() > remaining || (!field.empty() && (field.front() == 0xfeff || field.front() == 0xfffe)))
+            return false;
+        remaining -= field.size();
+    }
+    return true;
+}
+
+// Try the same lossless projection and compression as the trigger. No writes
+// precede a fallback. Once writing starts, errors must unwind the whole save.
+template<class Save>
+bool TryPackedFavorite(Database& db, const std::wstring& body, const std::wstring* editId, Save save) {
+    const bool own = db.IsAutocommit();
+    db.Execute(own ? "BEGIN IMMEDIATE" : "SAVEPOINT winclipboardx_pack_favorite");
+    try {
+        bool saved = false;
+        if (CanWritePackedFavorite(db)) {
+            auto pack = db.Prepare(editId
+                ? L"SELECT COALESCE(wc_pack_legacy(?1),X''), text_content IS NOT NULL "
+                  L"FROM main.favorites WHERE id=?2 AND item_kind='text'"
+                : L"SELECT COALESCE(wc_pack_legacy(?1),X''), 0");
+            pack.Bind(1, body);
+            if (editId) pack.Bind(2, *editId);
+            if (pack.Step() && !pack.ColumnBlob(0).empty()) {
+                save(pack, pack.ColumnInt(1) != 0);
+                saved = true;
+            }
+        }
+        db.Execute(own ? "COMMIT" : "RELEASE winclipboardx_pack_favorite");
+        return saved;
+    } catch (...) {
+        if (!db.IsAutocommit()) {
+            try {
+                if (own) db.Execute("ROLLBACK");
+                else db.Execute("ROLLBACK TO winclipboardx_pack_favorite; RELEASE winclipboardx_pack_favorite");
+            } catch (...) {}
+        }
+        throw;
+    }
+}
+
+void InsertTextFavorite(Database& db, const std::wstring& id, std::optional<long long> source,
+                        const std::wstring& title, const std::wstring& note, const std::wstring& text,
+                        const std::wstring& groupName, long long timestamp) {
+    const auto terms = SearchNormalizer::BuildCombinedIndexTerms(title, note, text);
+    const auto insertRow = [&](bool packed) {
+        auto insert = db.Prepare(
+            L"INSERT INTO favorites (id, source_history_id, title, note, item_kind, text_content, "
+            L"image_rel_path, thumb_rel_path, group_name, search_terms, order_rank, paste_count, created_at, updated_at) "
+            L"VALUES (?1, ?2, ?3, ?4, 'text', ?5, NULL, NULL, ?6, ?7, ?8, 0, ?8, ?8)");
+        insert.Bind(1, id);
+        if (source) insert.Bind(2, *source);
+        else insert.Bind(2, nullptr);
+        if (packed) insert.Bind(3, std::wstring{});
+        else insert.Bind(3, title);
+        insert.Bind(4, note);
+        if (packed) insert.Bind(5, nullptr);
+        else insert.Bind(5, text);
+        insert.Bind(6, groupName);
+        insert.Bind(7, terms);
+        insert.Bind(8, timestamp);
+        if (packed) {
+            if (insert.ExecuteChanges() != 1) throw std::runtime_error("Favorite was not inserted");
+        } else insert.Execute();
+    };
+
+    const auto save = [&](Database::Statement& pack, bool) {
+        // The INSERT trigger clears any supplied text_z. Insert the final FTS
+        // terms once, then write the frame and the potentially full-size title
+        // together. Neither UPDATE OF text_content nor the FTS update fires.
+        auto finish = db.Prepare(L"UPDATE main.favorites SET title=?1, text_z=?2 "
+                                 L"WHERE fts_id=?3 AND id=?4 AND text_content IS NULL AND text_z IS NULL");
+        finish.BindBlob(2, pack.ColumnBlob(0));
+        pack.Reset(); // Release the bound body before binding the full title.
+        finish.Bind(1, title);
+        finish.Bind(4, id);
+        insertRow(true);
+        finish.Bind(3, db.LastInsertRowId());
+        if (finish.ExecuteChanges() != 1) throw std::runtime_error("Favorite frame was not stored");
+    };
+    if (!CanPackFields(text, id, title, note, groupName, terms) || !TryPackedFavorite(db, text, nullptr, save))
+        insertRow(false);
 }
 
 std::wstring BaseFavoriteSelectSql(bool packed, bool hasPins, const int textPreviewLength, std::wstring_view previewQuery = {}) {
@@ -179,25 +271,7 @@ void FavoritesRepository::InsertText(
     const std::wstring& text,
     const std::wstring& groupName,
     const long long timestamp) {
-    auto insert = db_.Prepare(
-        L"INSERT INTO favorites ("
-        L"id, source_history_id, title, note, item_kind, text_content, image_rel_path, thumb_rel_path, "
-        L"group_name, search_terms, order_rank, paste_count, created_at, updated_at"
-        L") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)");
-    insert.Bind(1, id);
-    insert.Bind(2, nullptr);
-    insert.Bind(3, title);
-    insert.Bind(4, note);
-    insert.Bind(5, std::wstring(ToStorageValue(ItemKind::Text)));
-    insert.Bind(6, text);
-    insert.Bind(7, nullptr);
-    insert.Bind(8, nullptr);
-    insert.Bind(9, groupName);
-    insert.Bind(10, SearchNormalizer::BuildCombinedIndexTerms(title, note, text));
-    insert.Bind(11, timestamp);
-    insert.Bind(12, timestamp);
-    insert.Bind(13, timestamp);
-    insert.Execute();
+    InsertTextFavorite(db_, id, std::nullopt, title, note, text, groupName, timestamp);
 }
 
 bool FavoritesRepository::SetPinned(const std::wstring& id, const bool pinned) {
@@ -241,6 +315,29 @@ bool FavoritesRepository::UpdateTitleAndNote(
     const auto& nextTextContent = textContent ? *textContent : storedText;
     const auto searchTerms = SearchNormalizer::BuildCombinedIndexTerms(title, note, nextTextContent);
     const auto now = CurrentUnixTimestampMillis();
+
+    const auto save = [&](Database::Statement& pack, bool raw) {
+        // On a raw row this is the same internal clear recognized by the
+        // standard trigger. On an already packed row assigning NULL again
+        // would instead be treated as a logical deletion of the body.
+        auto update = db_.Prepare(std::wstring(L"UPDATE main.favorites SET ") +
+            (raw ? L"text_content=NULL, " : L"") +
+            L"title=?1, note=?2, text_z=?3, group_name=COALESCE(?4,group_name), "
+            L"search_terms=?5, updated_at=?6 WHERE id=?7 AND item_kind='text'");
+        update.BindBlob(3, pack.ColumnBlob(0));
+        pack.Reset();
+        update.Bind(1, title);
+        update.Bind(2, note);
+        if (groupName) update.Bind(4, *groupName);
+        else update.Bind(4, nullptr);
+        update.Bind(5, searchTerms);
+        update.Bind(6, now);
+        update.Bind(7, id);
+        if (update.ExecuteChanges() != 1) throw std::runtime_error("Favorite was not updated");
+    };
+    if (textContent && CanPackFields(*textContent, id, title, note,
+                                    groupName ? std::wstring_view(*groupName) : std::wstring_view{}, searchTerms) &&
+        TryPackedFavorite(db_, *textContent, &id, save)) return true;
 
     // Do not repack a favorite (or replace a raw NULL) for a title/note-only edit.
     const std::wstring setBody = textContent ? L"text_content = ?, " : L"";
@@ -286,7 +383,10 @@ void FavoritesRepository::ToggleFromHistory(
             }
 
             const std::wstring empty;
-            const auto& body = item->kind == ItemKind::Text ? item->textContent : empty;
+            if (item->kind == ItemKind::Text) {
+                InsertTextFavorite(db_, favoriteId, historyId, item->textContent, empty, item->textContent, empty, now);
+                return;
+            }
 
             auto insert = db_.Prepare(
                 L"INSERT INTO favorites ("
@@ -295,28 +395,22 @@ void FavoritesRepository::ToggleFromHistory(
                 L") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)");
             insert.Bind(1, favoriteId);
             insert.Bind(2, historyId);
-            insert.Bind(3, body);
+            insert.Bind(3, empty);
             insert.Bind(4, empty);
             insert.Bind(5, std::wstring(ToStorageValue(item->kind)));
-            if (item->kind == ItemKind::Text) {
-                insert.Bind(6, body);
+            insert.Bind(6, nullptr);
+            if (item->imageRelPath.empty()) {
                 insert.Bind(7, nullptr);
+            } else {
+                insert.Bind(7, item->imageRelPath);
+            }
+            if (item->thumbRelPath.empty()) {
                 insert.Bind(8, nullptr);
             } else {
-                insert.Bind(6, nullptr);
-                if (item->imageRelPath.empty()) {
-                    insert.Bind(7, nullptr);
-                } else {
-                    insert.Bind(7, item->imageRelPath);
-                }
-                if (item->thumbRelPath.empty()) {
-                    insert.Bind(8, nullptr);
-                } else {
-                    insert.Bind(8, item->thumbRelPath);
-                }
+                insert.Bind(8, item->thumbRelPath);
             }
             insert.Bind(9, empty);
-            insert.Bind(10, SearchNormalizer::BuildCombinedIndexTerms(body, empty, body));
+            insert.Bind(10, empty);
             insert.Bind(11, now);
             insert.Bind(12, now);
             insert.Bind(13, now);
