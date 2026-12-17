@@ -120,6 +120,7 @@ public:
     void OnAsyncImageReady(ULONG_PTR client);
     void OnNativeWindowDestroyed();
     void OnPageCommand(HWND control);
+    bool OnHiddenTextTimer(UINT_PTR id);
 
 private:
     PreviewWindowClassRequest BuildClassRequest(HINSTANCE instance) const;
@@ -129,6 +130,8 @@ private:
     PreviewWindowVisibilityRequest BuildHideRequest() const;
     void ApplyShow(const std::shared_ptr<const PreviewWindowShowRequest>& request, const wchar_t* caption);
     void ShowTextPage(bool mayKeepFirstPage = false);
+    void CancelHiddenTextTimer();
+    void ReleaseText();
     void CancelImageRequest();
 
     HINSTANCE instance_ = nullptr;
@@ -138,6 +141,7 @@ private:
     HWND nextPageControl_ = nullptr;
     std::vector<size_t> pageStarts_;
     size_t pageEnd_ = 0;
+    UINT_PTR hiddenTextTimer_ = 0;
     bool created_ = false;
     bool ownsWindow_ = false;
     bool visible_ = false;

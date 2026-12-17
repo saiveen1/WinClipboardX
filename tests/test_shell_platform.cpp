@@ -1,6 +1,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <doctest/doctest.h>
@@ -14,6 +15,131 @@
 #include "ui/MainWindow.h"
 #include "ui/PreviewWindow.h"
 #include "ui/UiLanguage.h"
+
+namespace {
+winclipboardx::PreviewWindowPlatformHooks HiddenTextPreviewHooks() {
+    winclipboardx::PreviewWindowPlatformHooks hooks;
+    hooks.applyVisibilityRequest = [](const auto&) { return true; };
+    return hooks;
+}
+}  // namespace
+
+TEST_CASE("hidden text preview drops both owners and the native page after a brief reuse window") {
+    using namespace winclipboardx;
+    int hides = 0;
+    PreviewWindowCallbacks callbacks;
+    callbacks.onHide = [&] { ++hides; };
+    PreviewWindow window(callbacks, HiddenTextPreviewHooks());
+    REQUIRE(window.Create(::GetModuleHandleW(nullptr)));
+    const auto hwnd = window.Handle();
+    auto body = std::make_shared<const std::wstring>(1024 * 1024, L'A');
+    std::weak_ptr<const std::wstring> weak = body;
+    window.ShowText(L"Generated", std::move(body), std::nullopt);
+    const auto edit = ::FindWindowExW(hwnd, nullptr, L"EDIT", nullptr);
+    const auto previous = ::FindWindowExW(hwnd, nullptr, L"BUTTON", UiText(L"Previous", L"上一页"));
+    const auto next = ::FindWindowExW(hwnd, nullptr, L"BUTTON", UiText(L"Next", L"下一页"));
+    REQUIRE(edit);
+    REQUIRE(previous);
+    REQUIRE(next);
+    REQUIRE_FALSE(::IsWindowVisible(hwnd));
+    REQUIRE(::GetWindowTextLengthW(edit) == 4096);
+    window.Hide();
+    window.Hide();
+    REQUIRE_FALSE(weak.expired());
+    window.OnPageCommand(next); // A delayed click must not advance the hidden control.
+    CHECK_FALSE(::IsWindowEnabled(previous));
+    window.ShowText(L"Immediate", weak.lock(), std::nullopt);
+    REQUIRE(window.Content().textBody == weak.lock());
+    REQUIRE(window.Content().Body().size() == 1024 * 1024);
+    window.Hide();
+    CHECK(hides == 2);
+
+    // Dispatch only this hidden HWND's timer, never other tests' posted messages.
+    MSG timer{};
+    const auto deadline = ::GetTickCount64() + 6000;
+    while (::GetTickCount64() < deadline) {
+        if (::PeekMessageW(&timer, hwnd, WM_TIMER, WM_TIMER, PM_REMOVE) && timer.hwnd == hwnd) break;
+        ::Sleep(5);
+    }
+    REQUIRE((timer.hwnd == hwnd && timer.message == WM_TIMER));
+    ::DispatchMessageW(&timer);
+    CHECK(weak.expired());
+    CHECK_FALSE(window.PlatformState().lastShowRequest);
+    CHECK(window.Content().kind == PreviewContentKind::None);
+    CHECK(::GetWindowTextLengthW(edit) == 0);
+    CHECK_FALSE(::SendMessageW(edit, EM_CANUNDO, 0, 0));
+    CHECK(hides == 2);
+
+    window.ShowText(L"New", std::wstring(4096, L'A') + L"new tail");
+    ::SendMessageW(hwnd, WM_TIMER, timer.wParam, 0);
+    REQUIRE(window.IsVisible());
+    window.OnPageCommand(next);
+    wchar_t tail[32]{};
+    REQUIRE(::GetWindowTextW(edit, tail, 32) == 8);
+    CHECK(std::wstring(tail) == L"new tail");
+    window.Hide();
+    CHECK(window.Content().Body().size() == 4104); // No timer for small bodies.
+    window.ShowText(L"Another", std::wstring(65536, L'B'));
+    window.Hide();
+    ::SendMessageW(hwnd, WM_TIMER, timer.wParam, 0);
+    CHECK(window.Content().Body().size() == 65536);
+    CHECK(::GetWindowTextLengthW(edit) == 4096);
+    REQUIRE_FALSE(::IsWindowVisible(hwnd));
+}
+
+TEST_CASE("hidden text preview releases on image switch and native destruction without invalidating snapshots") {
+    using namespace winclipboardx;
+    PreviewWindow window({}, HiddenTextPreviewHooks());
+    REQUIRE(window.Create(::GetModuleHandleW(nullptr)));
+    const auto hwnd = window.Handle();
+    window.ShowText(L"Long", std::wstring(65536, L'X'));
+    const auto edit = ::FindWindowExW(hwnd, nullptr, L"EDIT", nullptr);
+    REQUIRE(edit);
+    auto snapshot = window.PlatformState().lastShowRequest;
+    REQUIRE(snapshot);
+    const std::weak_ptr<const std::wstring> weak = snapshot->textBody;
+    SUBCASE("size-based image") { window.ShowImage(L""); }
+    SUBCASE("anchored image after hide") {
+        window.Hide();
+        window.ShowImage(L"", RECT{1, 1, 80, 80}, 320, 240);
+    }
+    SUBCASE("destroy while hidden") {
+        window.Hide();
+        REQUIRE(::DestroyWindow(hwnd));
+        CHECK_FALSE(window.PlatformState().lastShowRequest);
+        CHECK(window.Content().kind == PreviewContentKind::None);
+    }
+    if (window.Handle()) {
+        CHECK_FALSE(::IsWindowVisible(hwnd));
+        CHECK(window.Content().kind == PreviewContentKind::Image);
+        REQUIRE(window.PlatformState().lastShowRequest);
+        CHECK(window.PlatformState().lastShowRequest->kind == PreviewContentKind::Image);
+    }
+    CHECK(bool(snapshot->Body() == std::wstring(65536, L'X')));
+    snapshot.reset();
+    CHECK(weak.expired());
+}
+
+TEST_CASE("hidden text preview releases headless bodies and preserves a reentrant replacement") {
+    using namespace winclipboardx;
+    PreviewWindow* current = nullptr;
+    PreviewWindowCallbacks callbacks;
+    callbacks.onHide = [&] {
+        CHECK_FALSE(current->PlatformState().lastShowRequest);
+        current->ShowText(L"Next", L"replacement");
+    };
+    PreviewWindow window(callbacks, HiddenTextPreviewHooks());
+    current = &window;
+    REQUIRE(window.Create(nullptr));
+    window.ShowText(L"Initial", std::wstring(65536, L'A'));
+    const std::weak_ptr<const std::wstring> body = window.Content().textBody;
+    window.Hide();
+    CHECK(body.expired());
+    CHECK(window.IsVisible());
+    CHECK(window.Content().Body() == L"replacement");
+    REQUIRE(window.PlatformState().lastShowRequest);
+    CHECK(window.PlatformState().lastShowRequest->Body() == L"replacement");
+}
 
 TEST_CASE("p10 text preview reuses only a pristine first page of the same body") {
     struct SetTextObserver {
@@ -606,13 +732,14 @@ TEST_CASE("px1593 long preview callback and displayed content share an owning sn
 }
 
 TEST_CASE("anchored text preview wraps and scrolls without activation or resetting on move") {
-    winclipboardx::PreviewWindow window;
+    winclipboardx::PreviewWindow window({}, HiddenTextPreviewHooks());
     REQUIRE(window.Create(GetModuleHandleW(nullptr)));
     const RECT anchor{100, 100, 200, 140};
     const std::wstring token(3000, L'x');
     const std::wstring body = L"literal & text\n" + token + L"\nlast line";
     window.ShowText(L"A & B", body, anchor);
     const auto hwnd = window.Handle();
+    REQUIRE_FALSE(::IsWindowVisible(hwnd));
     const auto edit = FindWindowExW(hwnd, nullptr, L"Edit", nullptr);
     REQUIRE(edit != nullptr);
     CHECK((GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_NOACTIVATE) != 0);
@@ -635,11 +762,13 @@ TEST_CASE("anchored text preview wraps and scrolls without activation or resetti
     CHECK((window.PlatformState().lastVisibilityRequest->setWindowPosFlags & SWP_NOACTIVATE) != 0);
     CHECK((window.PlatformState().lastVisibilityRequest->setWindowPosFlags & SWP_NOMOVE) == 0);
     window.ShowImage(L"");
-    CHECK(!IsWindowVisible(edit));
+    CHECK((::GetWindowLongPtrW(edit, GWL_STYLE) & WS_VISIBLE) == 0);
+    CHECK(window.Content().kind == winclipboardx::PreviewContentKind::Image);
+    CHECK_FALSE(window.Content().textBody);
 }
 
 TEST_CASE("large text preview pages preserve boundaries content selection and navigation") {
-    winclipboardx::PreviewWindow window;
+    winclipboardx::PreviewWindow window({}, HiddenTextPreviewHooks());
     REQUIRE(window.Create(GetModuleHandleW(nullptr)));
     const RECT anchor{100, 100, 200, 140};
     std::wstring body(4095, L'a');
@@ -650,13 +779,14 @@ TEST_CASE("large text preview pages preserve boundaries content selection and na
     body += L"\nend\rfinal";
     window.ShowText(L"Paged", body, anchor);
     const auto hwnd = window.Handle();
+    REQUIRE_FALSE(::IsWindowVisible(hwnd));
     const auto edit = FindWindowExW(hwnd, nullptr, L"Edit", nullptr);
     const auto previous = FindWindowExW(hwnd, nullptr, L"Button", winclipboardx::UiText(L"Previous", L"上一页"));
     const auto next = FindWindowExW(hwnd, nullptr, L"Button", winclipboardx::UiText(L"Next", L"下一页"));
     REQUIRE(edit != nullptr);
     REQUIRE(previous != nullptr);
     REQUIRE(next != nullptr);
-    CHECK(IsWindowVisible(previous));
+    CHECK((::GetWindowLongPtrW(previous, GWL_STYLE) & WS_VISIBLE) != 0);
     CHECK(!IsWindowEnabled(previous));
     CHECK(IsWindowEnabled(next));
     auto readPage = [edit]() {
@@ -697,13 +827,13 @@ TEST_CASE("large text preview pages preserve boundaries content selection and na
     CHECK(readPage() == first);
     window.ShowText(L"Small", L"a\nb", anchor);
     CHECK(readPage() == L"a\r\nb");
-    CHECK(!IsWindowVisible(previous));
-    CHECK(!IsWindowVisible(next));
+    CHECK((::GetWindowLongPtrW(previous, GWL_STYLE) & WS_VISIBLE) == 0);
+    CHECK((::GetWindowLongPtrW(next, GWL_STYLE) & WS_VISIBLE) == 0);
     window.ShowText(L"Again", body, anchor);
     CHECK(readPage() == first);
     window.ShowImage(L"");
-    CHECK(!IsWindowVisible(previous));
-    CHECK(!IsWindowVisible(next));
+    CHECK((::GetWindowLongPtrW(previous, GWL_STYLE) & WS_VISIBLE) == 0);
+    CHECK((::GetWindowLongPtrW(next, GWL_STYLE) & WS_VISIBLE) == 0);
 }
 
 TEST_CASE("tray icon builds shell notify requests that can be intercepted headlessly") {

@@ -14,6 +14,8 @@ constexpr int kDefaultPreviewHeight = 240;
 constexpr int kPreviewPadding = 14;
 constexpr int kPreviewGap = 12;
 constexpr size_t kTextPageSize = 4096;
+constexpr UINT kHiddenTextGraceMs = 3000;
+constexpr size_t kReleaseTextUnits = 128u * 1024 / sizeof(wchar_t);
 constexpr COLORREF kPreviewSurface = RGB(244, 247, 251);
 constexpr COLORREF kPreviewBorder = RGB(212, 220, 231);
 constexpr COLORREF kPreviewFallbackText = RGB(95, 108, 127);
@@ -143,6 +145,9 @@ LRESULT CALLBACK PreviewWindowProcedure(HWND hwnd, UINT message, WPARAM wParam, 
         case kAsyncImageReadyMessage:
             window->OnAsyncImageReady(static_cast<ULONG_PTR>(wParam));
             return 0;
+        case WM_TIMER:
+            if (window->OnHiddenTextTimer(wParam)) return 0;
+            break;
         case WM_COMMAND:
             if (HIWORD(wParam) == BN_CLICKED && lParam != 0) {
                 window->OnPageCommand(reinterpret_cast<HWND>(lParam));
@@ -248,6 +253,7 @@ void PreviewWindow::OnAsyncImageReady(const ULONG_PTR client) {
 }
 
 void PreviewWindow::OnNativeWindowDestroyed() {
+    CancelHiddenTextTimer();
     CancelImageRequest();
     textControl_ = nullptr;
     previousPageControl_ = nullptr;
@@ -255,6 +261,7 @@ void PreviewWindow::OnNativeWindowDestroyed() {
     hwnd_ = nullptr;
     visible_ = false;
     ownsWindow_ = false;
+    ReleaseText();
 }
 
 bool PreviewWindow::Create(HINSTANCE instance) {
@@ -360,7 +367,7 @@ void PreviewWindow::ShowTextPage(bool mayKeepFirstPage) {
 }
 
 void PreviewWindow::OnPageCommand(HWND control) {
-    if (Content().kind != PreviewContentKind::Text || pageStarts_.empty()) return;
+    if (!visible_ || Content().kind != PreviewContentKind::Text || pageStarts_.empty()) return;
     if (control == nextPageControl_ && pageEnd_ < Content().Body().size()) {
         pageStarts_.push_back(pageEnd_);
     } else if (control == previousPageControl_ && pageStarts_.size() > 1) {
@@ -394,6 +401,7 @@ void PreviewWindow::ShowText(std::wstring title, std::shared_ptr<const std::wstr
         request->x = position.x;
         request->y = position.y;
     }
+    CancelHiddenTextTimer();
     content_ = request;
     visible_ = true;
 
@@ -446,6 +454,7 @@ void PreviewWindow::ShowText(std::wstring title, std::shared_ptr<const std::wstr
 void PreviewWindow::ApplyShow(const std::shared_ptr<const PreviewWindowShowRequest>& request, const wchar_t* caption) {
     const auto visibilityRequest = BuildVisibilityRequest(*request);
     platformState_.lastShowRequest = request;
+    if (request->kind == PreviewContentKind::Image) CancelHiddenTextTimer();
     ++platformState_.showRequestCount;
     platformState_.lastVisibilityRequest = visibilityRequest;
     if (platformHooks_.applyVisibilityRequest) {
@@ -587,6 +596,27 @@ void PreviewWindow::MoveImage(const RECT& anchorRect, const int maxWidth, const 
     }
 }
 
+void PreviewWindow::CancelHiddenTextTimer() {
+    if (hiddenTextTimer_) ::KillTimer(hwnd_, std::exchange(hiddenTextTimer_, 0));
+}
+
+void PreviewWindow::ReleaseText() {
+    // Both owners share an immutable request. Copies kept by callbacks must stay valid.
+    if (Content().kind == PreviewContentKind::Text) content_.reset();
+    if (platformState_.lastShowRequest && platformState_.lastShowRequest->kind == PreviewContentKind::Text)
+        platformState_.lastShowRequest.reset();
+    std::vector<size_t>{}.swap(pageStarts_);
+    pageEnd_ = 0;
+    if (textControl_) ::SetWindowTextW(textControl_, L""); // The hidden EDIT still owns its formatted page.
+}
+
+bool PreviewWindow::OnHiddenTextTimer(UINT_PTR id) {
+    if (!hiddenTextTimer_ || id != hiddenTextTimer_) return false;
+    CancelHiddenTextTimer();
+    if (!visible_ && Content().kind == PreviewContentKind::Text) ReleaseText();
+    return true;
+}
+
 void PreviewWindow::Hide() {
     if (!visible_) {
         return;
@@ -604,6 +634,16 @@ void PreviewWindow::Hide() {
         ApplyVisibilityRequest(request);
     }
 
+    // Keep the weak snapshot and first page reusable across brief hides. Small bodies need no timer.
+    if (!visible_ && !hiddenTextTimer_ && Content().kind == PreviewContentKind::Text &&
+        Content().Body().size() >= kReleaseTextUnits) {
+        // KillTimer does not retract queued messages. Give each hide its own ID.
+        const auto id = UINT_PTR{0x10000} + static_cast<UINT_PTR>(platformState_.hideRequestCount);
+        if (ownsWindow_ && hwnd_ && ::SetTimer(hwnd_, id, kHiddenTextGraceMs, nullptr))
+            hiddenTextTimer_ = id;
+        else
+            ReleaseText();
+    }
     if (callbacks_.onHide) {
         callbacks_.onHide();
     }
